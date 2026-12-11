@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Live - UI mockup (static, sample data)</title>
+<meta name="claude:search" content="Static mockup of a dark desktop streaming studio, similar to OBS Studio. It shows a top bar with a live indicator and metrics, scene and source lists, a 16:9 preview with an audio mixer and performance panel below, and stream controls on the right. All numbers are sample data. Also called a streaming app UI design or OBS-style dashboard mockup.">
+
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  /* Palette (Yami-like neutral dark + red accent) */
+  :root {
+    --app: #18191B;
+    --panel: #1E1F22;
+    --header: #26272B;
+    --raised: #2E2F34;
+    --hover: #37383E;
+    --border: #34353A;
+    --text: #E3E4E7;
+    --muted: #9A9CA3;
+    --disabled: #5E6066;
+    --accent: #E5484D;
+    --accent-hover: #F0585D;
+    --accent-pressed: #C93A3F;
+    --selection: rgba(229, 72, 77, 0.18);
+    --m-green: #3FB950;
+    --m-amber: #D29922;
+    --m-red: #E5484D;
+    --mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+    --ui: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #0f1011; overflow: hidden; }
+  body { font-family: var(--ui); font-size: 12px; color: var(--text); }
+
+  /* Fixed 1600x900 stage, scaled down to fit the window (never up). */
+  #stage {
+    position: absolute; left: 0; top: 0;
+    width: 1600px; height: 900px;
+    transform-origin: 0 0;
+    background: var(--app);
+    display: grid;
+    grid-template-rows: 32px 1fr 18px;
+  }
+
+  .num { font-family: var(--mono); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .muted { color: var(--muted); }
+  .unavail { color: var(--muted); font-style: italic; font-family: var(--ui); font-size: 11px; }
+
+  /* ---------- Top bar ---------- */
+  #topbar {
+    background: var(--header); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px; padding: 0 8px;
+  }
+  .brand { font-weight: 600; font-size: 13px; letter-spacing: .2px; margin-right: 8px; }
+  .brand b { color: var(--accent); }
+  .select {
+    height: 22px; padding: 0 8px; background: var(--raised); border: 1px solid var(--border);
+    border-radius: 3px; display: inline-flex; align-items: center; gap: 6px; color: var(--text); cursor: default;
+  }
+  .select:hover { background: var(--hover); }
+  .select .lbl { color: var(--muted); font-size: 11px; }
+  .select::after { content: "\25BE"; color: var(--muted); font-size: 10px; }
+  .spacer { flex: 1; }
+  .stat { display: inline-flex; align-items: baseline; gap: 4px; padding: 0 8px; border-left: 1px solid var(--border); height: 18px; align-items: center; }
+  .stat .k { color: var(--muted); font-size: 11px; }
+  .pill-live {
+    display: inline-flex; align-items: center; gap: 6px; height: 20px; padding: 0 8px;
+    background: var(--accent); color: #fff; border-radius: 3px; font-weight: 600; font-size: 11px; letter-spacing: .6px;
+    animation: pulse 2s ease-in-out infinite;
+  }
+  .pill-live .dot { width: 6px; height: 6px; border-radius: 50%; background: #fff; }
+  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(229,72,77,.55); } 50% { box-shadow: 0 0 0 4px rgba(229,72,77,0); } }
+  .sample-tag {
+    font-size: 10px; color: var(--muted); border: 1px dashed var(--disabled); border-radius: 3px; padding: 1px 5px; margin-left: 6px;
+  }
+
+  /* ---------- Main grid ---------- */
+  #main { display: grid; grid-template-columns: 240px 1fr 300px; min-height: 0; }
+  .col { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .col + .col { border-left: 1px solid var(--border); }
+  #center { display: grid; grid-template-rows: 1fr 200px; min-height: 0; }
+
+  /* ---------- Dock panel chrome ---------- */
+  .dock { background: var(--panel); display: flex; flex-direction: column; min-height: 0; border-bottom: 1px solid var(--border); }
+  .dock.grow { flex: 1; }
+  .tabs { height: 26px; background: var(--header); border-bottom: 1px solid var(--border); display: flex; align-items: stretch; flex: none; }
+  .tab {
+    padding: 0 10px; display: flex; align-items: center; color: var(--muted); font-size: 12px; cursor: default;
+    border-right: 1px solid var(--border); user-select: none;
+  }
+  .tab:hover { color: var(--text); background: var(--hover); }
+  .tab.active { color: var(--text); background: var(--panel); font-weight: 600; box-shadow: inset 0 2px 0 var(--accent); }
+  .tabs .menu { margin-left: auto; padding: 0 8px; display: flex; align-items: center; color: var(--muted); }
+  .body { flex: 1; min-height: 0; overflow: hidden; position: relative; }
+  .pane { display: none; height: 100%; }
+  .pane.active { display: flex; flex-direction: column; }
+  .footer {
+    height: 26px; flex: none; border-top: 1px solid var(--border); background: var(--panel);
+    display: flex; align-items: center; gap: 2px; padding: 0 4px;
+  }
+  .ibtn {
+    width: 22px; height: 20px; display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 3px; color: var(--muted); font-size: 13px; cursor: default; border: 0; background: transparent; font-family: var(--ui);
+  }
+  .ibtn:hover { background: var(--hover); color: var(--text); }
+  .ibtn:focus-visible { outline: 1px solid var(--accent); }
+
+  /* ---------- Lists (Scenes / Sources) ---------- */
+  .list { flex: 1; overflow: hidden; padding: 2px 0; }
+  .row {
+    height: 24px; display: flex; align-items: center; gap: 6px; padding: 0 8px 0 10px; cursor: default; position: relative;
+  }
+  .row:hover { background: var(--hover); }
+  .row.active { background: var(--selection); }
+  .row.active::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: var(--accent); }
+  .row .name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .ico { width: 14px; color: var(--muted); text-align: center; font-size: 11px; }
+  .row .tgl { width: 16px; text-align: center; color: var(--muted); font-size: 11px; }
+  .row .tgl.on { color: var(--text); }
+  .row.hidden .name { color: var(--disabled); }
+  .row .badge { font-size: 10px; color: var(--muted); }
+
+  /* ---------- Preview ---------- */
+  #preview-body { background: #000; display: flex; align-items: center; justify-content: center; padding: 10px; }
+  .canvas {
+    position: relative; aspect-ratio: 16 / 9; height: 100%; max-width: 100%;
+    background:
+      radial-gradient(ellipse at 30% 40%, #3a2f3c 0%, transparent 55%),
+      radial-gradient(ellipse at 75% 70%, #23323b 0%, transparent 50%),
+      linear-gradient(160deg, #2b2a30 0%, #191a1d 100%);
+    outline: 1px solid #2a2b2f;
+  }
+  .canvas .label-sample {
+    position: absolute; left: 50%; top: 46%; transform: translate(-50%, -50%);
+    color: rgba(227,228,231,.35); font-size: 13px; letter-spacing: .5px; text-align: center; line-height: 1.6;
+  }
+  .overlay-res {
+    position: absolute; right: 8px; top: 8px; padding: 2px 6px; background: rgba(0,0,0,.55);
+    border: 1px solid rgba(255,255,255,.08); border-radius: 3px; color: var(--muted);
+  }
+  .item { position: absolute; border: 1px solid var(--accent); }
+  .item .h { position: absolute; width: 7px; height: 7px; background: var(--accent); border: 1px solid #fff; }
+  .h.tl { left: -4px; top: -4px; } .h.tr { right: -4px; top: -4px; }
+  .h.bl { left: -4px; bottom: -4px; } .h.br { right: -4px; bottom: -4px; }
+  .h.tm { left: calc(50% - 4px); top: -4px; } .h.bm { left: calc(50% - 4px); bottom: -4px; }
+  .h.ml { left: -4px; top: calc(50% - 4px); } .h.mr { right: -4px; top: calc(50% - 4px); }
+  .item .tag {
+    position: absolute; left: -1px; top: -19px; background: var(--accent); color: #fff; font-size: 10px; padding: 1px 6px; border-radius: 2px 2px 0 0; white-space: nowrap;
+  }
+  .item.cam { background: linear-gradient(160deg, #3b3d44, #24252a); display: flex; align-items: center; justify-content: center; color: rgba(227,228,231,.45); font-size: 11px; }
+  .ghost { position: absolute; border: 1px dashed rgba(154,156,163,.35); color: rgba(154,156,163,.6); font-size: 10px; padding: 2px 4px; }
+
+  /* ---------- Mixer ---------- */
+  .mixer { padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
+  .strip {
+    display: grid; grid-template-columns: 92px 1fr 62px 26px 26px; align-items: center; gap: 8px;
+    background: var(--app); border: 1px solid var(--border); border-radius: 3px; padding: 6px 8px;
+  }
+  .strip .cname { font-weight: 600; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .strip .cdev { color: var(--muted); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meters { display: flex; flex-direction: column; gap: 2px; }
+  .meter { position: relative; height: 6px; background: #111214; border-radius: 1px; overflow: hidden; }
+  .meter .fill {
+    position: absolute; left: 0; top: 0; bottom: 0;
+    /* -60..0 dB scale: amber from -20 dB (66.7%), red from -9 dB (85%) */
+    background: linear-gradient(90deg, var(--m-green) 0%, var(--m-green) 66.6%, var(--m-amber) 66.6%, var(--m-amber) 85%, var(--m-red) 85%, var(--m-red) 100%);
+    background-size: var(--w-inv) 100%;
+  }
+  .meter .peak { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--text); }
+  .ticks { position: relative; height: 10px; }
+  .ticks span { position: absolute; transform: translateX(-50%); font-family: var(--mono); font-size: 9px; color: var(--disabled); }
+  .fader { display: flex; align-items: center; gap: 6px; margin-top: 3px; }
+  .fader .track { position: relative; flex: 1; height: 3px; background: var(--raised); border-radius: 2px; }
+  .fader .val { position: absolute; left: 0; top: 0; bottom: 0; background: var(--muted); border-radius: 2px; }
+  .fader .knob { position: absolute; top: -5px; width: 8px; height: 13px; background: var(--text); border-radius: 2px; transform: translateX(-4px); }
+  .db { text-align: right; }
+  .btn-mute { width: 26px; height: 22px; border-radius: 3px; border: 1px solid var(--border); background: var(--raised); color: var(--text); font-size: 12px; cursor: default; }
+  .btn-mute:hover { background: var(--hover); }
+  .btn-mute.on { background: var(--selection); border-color: var(--accent); color: var(--accent); }
+  .strip.muted-strip .meter .fill { filter: grayscale(1) brightness(.6); }
+  .strip.muted-strip .cname { color: var(--muted); }
+
+  /* ---------- Key/value grids (Performance, Stream Info) ---------- */
+  .perf { display: grid; grid-template-columns: repeat(3, 1fr) 1.2fr; gap: 0; padding: 6px 0; height: 100%; }
+  .perf section { padding: 0 10px; border-right: 1px solid var(--border); }
+  .perf section:last-child { border-right: 0; }
+  .perf h4 { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .6px; margin-bottom: 4px; }
+  .kv { display: grid; grid-template-columns: 1fr auto; row-gap: 3px; column-gap: 8px; align-items: baseline; }
+  .kv .k { color: var(--muted); font-size: 11px; }
+  .kv .v { text-align: right; }
+  .warn { color: var(--m-amber); }
+  .spark { width: 100%; height: 86px; display: block; }
+
+  /* ---------- Transitions ---------- */
+  .trans { padding: 10px; display: grid; grid-template-columns: 90px 200px; row-gap: 8px; column-gap: 10px; align-items: center; }
+
+  /* ---------- Stream controls ---------- */
+  .sc { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .btn {
+    height: 36px; border-radius: 3px; border: 1px solid var(--border); background: var(--raised); color: var(--text);
+    font-family: var(--ui); font-size: 13px; font-weight: 600; cursor: default; width: 100%;
+  }
+  .btn:hover { background: var(--hover); }
+  .btn:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); }
+  .btn.primary:active { background: var(--accent-pressed); }
+  .btn.stop { background: transparent; border-color: var(--accent); color: var(--accent); }
+  .btn.stop:hover { background: var(--selection); }
+  .btn.small { height: 26px; font-size: 12px; font-weight: 400; }
+  .state { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .state .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+  .state .dest { margin-left: auto; }
+  .state-demo { display: flex; gap: 4px; flex-wrap: wrap; }
+  .chip { font-size: 10px; padding: 1px 6px; border-radius: 3px; border: 1px solid var(--border); color: var(--muted); cursor: default; }
+  .chip:hover { background: var(--hover); color: var(--text); }
+  .chip.sel { border-color: var(--accent); color: var(--text); }
+  .err { color: var(--accent); font-size: 11px; }
+
+  /* ---------- Properties ---------- */
+  .props { padding: 8px 10px; display: grid; grid-template-columns: 78px 1fr; row-gap: 6px; column-gap: 8px; align-items: center; overflow: hidden; }
+  .props .k { color: var(--muted); font-size: 11px; }
+  .field {
+    height: 24px; background: var(--raised); border: 1px solid var(--border); border-radius: 3px; padding: 0 6px;
+    display: flex; align-items: center; justify-content: space-between; white-space: nowrap; overflow: hidden;
+  }
+  .field:hover { border-color: var(--hover); }
+  .field.focus { border-color: var(--accent); }
+  .field.disabled { color: var(--disabled); }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .check { display: inline-flex; align-items: center; gap: 6px; }
+  .check i { width: 12px; height: 12px; border-radius: 2px; border: 1px solid var(--border); background: var(--raised); display: inline-block; }
+  .check i.on { background: var(--accent); border-color: var(--accent); }
+  .props .sec { grid-column: 1 / -1; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .6px; border-top: 1px solid var(--border); padding-top: 6px; margin-top: 2px; }
+
+  /* ---------- Empty state ---------- */
+  .empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; color: var(--muted); text-align: center; padding: 12px; }
+  .empty .eico { width: 28px; height: 28px; border: 1px solid var(--border); border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 13px; color: var(--disabled); }
+  .empty .t { color: var(--text); font-size: 12px; }
+  .empty .p { font-size: 11px; }
+
+  /* ---------- Status / legend ---------- */
+  #status {
+    background: var(--header); border-top: 1px solid var(--border); display: flex; align-items: center; gap: 12px; padding: 0 8px; color: var(--muted); font-size: 10px;
+  }
+  #status .legend { color: var(--m-amber); }
+</style>
+</head>
+<body>
+<div id="stage">
+
+  <!-- ===================== TOP BAR ===================== -->
+  <header id="topbar" data-panel="top_bar">
+    <span class="brand">Live<b>.</b></span>
+    <span class="select"><span class="lbl">Collection</span> Valorant</span>
+    <span class="select"><span class="lbl">Workspace</span> Streaming</span>
+    <span class="sample-tag">SAMPLE DATA</span>
+    <span class="spacer"></span>
+    <span class="pill-live" title="Publishing to Twitch (sample)"><span class="dot"></span>LIVE</span>
+    <span class="stat"><span class="k">Uptime</span><span class="num">01:42:17</span></span>
+    <span class="stat"><span class="k">Out</span><span class="num">6 512 kbps</span></span>
+    <span class="stat"><span class="k">Dropped</span><span class="num">0.02%</span></span>
+    <span class="stat"><span class="k">CPU</span><span class="num">7%</span></span>
+    <span class="stat"><span class="k">GPU</span><span class="unavail">Unavailable</span></span>
+  </header>
+
+  <!-- ===================== MAIN ===================== -->
+  <div id="main">
+
+    <!-- ---------- LEFT: Scenes + Sources ---------- -->
+    <div class="col" id="left">
+      <div class="dock" data-panel="scenes" style="height:240px; flex:none;">
+        <div class="tabs"><div class="tab active">Scenes</div><span class="menu">&#8943;</span></div>
+        <div class="body" style="display:flex; flex-direction:column;">
+          <div class="list" id="scene-list">
+            <div class="row active"><span class="name">Gameplay</span><span class="badge">LIVE</span></div>
+            <div class="row"><span class="name">Starting Soon</span></div>
+            <div class="row"><span class="name">BRB</span></div>
+            <div class="row"><span class="name">Just Chatting</span></div>
+            <div class="row"><span class="name">Ending</span></div>
+          </div>
+          <div class="footer">
+            <button class="ibtn" title="Add scene">+</button><button class="ibtn" title="Remove scene">&minus;</button>
+            <button class="ibtn" title="Move up">&uarr;</button><button class="ibtn" title="Move down">&darr;</button>
+          </div>
+        </div>
+      </div>
+      <div class="dock grow" data-panel="sources">
+        <div class="tabs">
+          <div class="tab active" data-tab="src">Sources</div>
+          <div class="tab" data-tab="comp">Components</div>
+          <span class="menu">&#8943;</span>
+        </div>
+        <div class="body">
+          <div class="pane active" data-pane="src">
+            <div class="list" id="source-list">
+              <div class="row"><span class="ico">T</span><span class="name">Rank overlay</span><span class="tgl on" title="Visible">&#9673;</span><span class="tgl" title="Unlocked">&#9675;</span></div>
+              <div class="row active"><span class="ico">&#9673;</span><span class="name">Webcam</span><span class="tgl on">&#9673;</span><span class="tgl">&#9675;</span></div>
+              <div class="row hidden"><span class="ico">&#9638;</span><span class="name">Alerts box</span><span class="tgl" title="Hidden">&#8856;</span><span class="tgl">&#9675;</span></div>
+              <div class="row"><span class="ico">&#9635;</span><span class="name">VALORANT (window)</span><span class="tgl on">&#9673;</span><span class="tgl on" title="Locked">&#9679;</span></div>
+              <div class="row"><span class="ico">&#9834;</span><span class="name">Mic / Aux</span><span class="tgl on">&#9673;</span><span class="tgl">&#9675;</span></div>
+              <div class="row"><span class="ico">&#9834;</span><span class="name">Desktop audio</span><span class="tgl on">&#9673;</span><span class="tgl">&#9675;</span></div>
+            </div>
+            <div class="footer">
+              <button class="ibtn" title="Add source">+</button><button class="ibtn" title="Remove source">&minus;</button>
+              <button class="ibtn" title="Source properties">&#9881;</button>
+              <button class="ibtn" title="Move up">&uarr;</button><button class="ibtn" title="Move down">&darr;</button>
+            </div>
+          </div>
+          <div class="pane" data-pane="comp">
+            <div class="empty"><div class="eico">&#9707;</div><div class="t">Not available yet</div><div class="p">Components &middot; roadmap phase 2</div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ---------- CENTER: Preview + bottom dock ---------- -->
+    <div class="col" id="center">
+      <div class="dock" data-panel="preview" style="border-bottom:1px solid var(--border);">
+        <div class="tabs">
+          <div class="tab active" data-tab="prev">Preview</div>
+          <div class="tab" data-tab="prog">Program</div>
+          <span class="menu">&#8943;</span>
+        </div>
+        <div class="body">
+          <div class="pane active" data-pane="prev" id="preview-body">
+            <div class="canvas">
+              <div class="label-sample">SAMPLE PREVIEW<br><span style="font-size:11px">window capture: VALORANT</span></div>
+              <div class="ghost" style="left:3%; top:5%; width:19%; height:8%;">Rank overlay</div>
+              <div class="item cam" style="left:73%; top:62%; width:24%; height:33%;">
+                <span class="tag">Webcam &middot; 460&times;356</span>
+                Webcam (sample)
+                <span class="h tl"></span><span class="h tr"></span><span class="h bl"></span><span class="h br"></span>
+                <span class="h tm"></span><span class="h bm"></span><span class="h ml"></span><span class="h mr"></span>
+              </div>
+              <div class="overlay-res num">1920&times;1080 &middot; 60 fps</div>
+            </div>
+          </div>
+          <div class="pane" data-pane="prog" style="background:#000; align-items:center; justify-content:center;">
+            <div class="empty"><div class="eico">&#9655;</div><div class="t">Program view</div><div class="p">Studio mode off &middot; Preview shows the live output</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="dock" data-panel="bottom_dock" style="border-bottom:0;">
+        <div class="tabs">
+          <div class="tab active" data-tab="mix">Audio Mixer</div>
+          <div class="tab" data-tab="trans">Transitions</div>
+          <div class="tab" data-tab="perf">Performance</div>
+          <span class="menu">&#8943;</span>
+        </div>
+        <div class="body">
+          <!-- Audio mixer -->
+          <div class="pane active mixer" data-pane="mix">
+            <div class="strip">
+              <div><div class="cname">Mic</div><div class="cdev">Shure MV7 (sample)</div></div>
+              <div>
+                <div class="meters">
+                  <div class="meter"><div class="fill" style="width:72%; --w-inv:139%;"></div><div class="peak" style="left:78%"></div></div>
+                  <div class="meter"><div class="fill" style="width:70%; --w-inv:143%;"></div><div class="peak" style="left:77%"></div></div>
+                </div>
+                <div class="fader"><div class="track"><div class="val" style="width:82%"></div><div class="knob" style="left:82%"></div></div></div>
+              </div>
+              <div class="db num">-16.8 dB</div>
+              <button class="btn-mute" title="Mute">&#128266;&#xFE0E;</button>
+              <button class="ibtn" title="Filters">&#9881;</button>
+            </div>
+            <div class="strip">
+              <div><div class="cname">Desktop</div><div class="cdev">Default output (sample)</div></div>
+              <div>
+                <div class="meters">
+                  <div class="meter"><div class="fill" style="width:88%; --w-inv:114%;"></div><div class="peak" style="left:91%"></div></div>
+                  <div class="meter"><div class="fill" style="width:86%; --w-inv:116%;"></div><div class="peak" style="left:90%"></div></div>
+                </div>
+                <div class="fader"><div class="track"><div class="val" style="width:64%"></div><div class="knob" style="left:64%"></div></div></div>
+              </div>
+              <div class="db num">-7.2 dB</div>
+              <button class="btn-mute" title="Mute">&#128266;&#xFE0E;</button>
+              <button class="ibtn" title="Filters">&#9881;</button>
+            </div>
+            <div class="strip muted-strip">
+              <div><div class="cname">App</div><div class="cdev">Spotify.exe (sample)</div></div>
+              <div>
+                <div class="meters">
+                  <div class="meter"><div class="fill" style="width:45%; --w-inv:222%;"></div></div>
+                  <div class="meter"><div class="fill" style="width:44%; --w-inv:227%;"></div></div>
+                </div>
+                <div class="ticks">
+                  <span style="left:0%">-60</span><span style="left:33.3%">-40</span><span style="left:66.6%">-20</span><span style="left:85%">-9</span><span style="left:100%;transform:translateX(-100%)">0</span>
+                </div>
+              </div>
+              <div class="db num muted">muted</div>
+              <button class="btn-mute on" title="Unmute">&#128263;&#xFE0E;</button>
+              <button class="ibtn" title="Filters">&#9881;</button>
+            </div>
+          </div>
+
+          <!-- Transitions -->
+          <div class="pane" data-pane="trans">
+            <div class="trans">
+              <span class="muted">Type</span><span class="field">Fade<span class="muted">&#9662;</span></span>
+              <span class="muted">Duration</span><span class="field num">300 ms</span>
+              <span class="muted">Stinger</span><span class="field disabled">Not available yet &middot; phase 4</span>
+            </div>
+          </div>
+
+          <!-- Performance -->
+          <div class="pane" data-pane="perf">
+            <div class="perf">
+              <section>
+                <h4>Render</h4>
+                <div class="kv">
+                  <span class="k">Canvas fps</span><span class="v num">60.00</span>
+                  <span class="k">Frame time</span><span class="v num">1.42 ms</span>
+                  <span class="k">Missed frames</span><span class="v num">3 (0.00%)</span>
+                  <span class="k">GPU usage</span><span class="v unavail">Unavailable</span>
+                </div>
+              </section>
+              <section>
+                <h4>Encode (NVENC H.264)</h4>
+                <div class="kv">
+                  <span class="k">Output fps</span><span class="v num">59.94</span>
+                  <span class="k">Encode time</span><span class="v num">2.10 ms</span>
+                  <span class="k">Skipped</span><span class="v num">0 (0.00%)</span>
+                  <span class="k">Encoder load</span><span class="v unavail">Unavailable</span>
+                </div>
+              </section>
+              <section>
+                <h4>Network (RTMPS)</h4>
+                <div class="kv">
+                  <span class="k">Bitrate</span><span class="v num">6 512 kbps</span>
+                  <span class="k">Dropped</span><span class="v num warn">41 (0.02%)</span>
+                  <span class="k">Queue</span><span class="v num">38 ms</span>
+                  <span class="k">RTT</span><span class="v unavail">Unavailable</span>
+                </div>
+              </section>
+              <section>
+                <h4>Output fps &middot; last 60 s</h4>
+                <svg class="spark" viewBox="0 0 300 86" preserveAspectRatio="none" aria-label="Sample fps sparkline">
+                  <line x1="0" y1="14" x2="300" y2="14" stroke="#34353A" stroke-dasharray="3 3"/>
+                  <text x="2" y="11" fill="#5E6066" font-size="9" font-family="Consolas, monospace">60</text>
+                  <line x1="0" y1="80" x2="300" y2="80" stroke="#34353A"/>
+                  <text x="2" y="77" fill="#5E6066" font-size="9" font-family="Consolas, monospace">50</text>
+                  <polyline fill="none" stroke="#9A9CA3" stroke-width="1.2"
+                    points="0,15 15,14 30,15 45,14 60,14 75,15 90,14 105,22 115,15 130,14 145,14 160,15 175,14 190,14 205,15 220,14 235,14 250,16 265,14 280,15 300,14"/>
+                  <circle cx="105" cy="22" r="2.2" fill="#D29922"/>
+                </svg>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ---------- RIGHT: Stream Controls + Properties / Stream Info ---------- -->
+    <div class="col" id="right">
+      <div class="dock" data-panel="stream_controls" style="flex:none;">
+        <div class="tabs"><div class="tab active">Stream</div><span class="menu">&#8943;</span></div>
+        <div class="sc">
+          <button class="btn stop" id="stream-btn">Stop Streaming</button>
+          <div class="state" id="state-line">
+            <span class="dot" id="state-dot"></span>
+            <span id="state-text">Live &middot; <span class="num">01:42:17</span></span>
+            <span class="dest muted">Twitch &middot; RTMPS</span>
+          </div>
+          <div class="err" id="state-err" style="display:none;"></div>
+          <button class="btn small">Start Recording</button>
+          <div class="state-demo" title="Demo: click to preview each state">
+            <span class="muted" style="font-size:10px; margin-right:2px;">State demo:</span>
+            <span class="chip" data-state="idle">Idle</span>
+            <span class="chip" data-state="connecting">Connecting</span>
+            <span class="chip sel" data-state="live">Live</span>
+            <span class="chip" data-state="reconnecting">Reconnecting</span>
+            <span class="chip" data-state="error">Error</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="dock grow" data-panel="inspector" style="border-bottom:0;">
+        <div class="tabs">
+          <div class="tab active" data-tab="props">Properties</div>
+          <div class="tab" data-tab="info">Stream Info</div>
+          <span class="menu">&#8943;</span>
+        </div>
+        <div class="body">
+          <div class="pane active" data-pane="props">
+            <div class="props">
+              <span class="k">Source</span><span class="field">Webcam</span>
+              <span class="k">Device</span><span class="field">Logitech C920 (sample)<span class="muted">&#9662;</span></span>
+              <div class="sec">Transform</div>
+              <span class="k">Position</span><span class="pair"><span class="field num">1402</span><span class="field num">670</span></span>
+              <span class="k">Size</span><span class="pair"><span class="field num focus">460</span><span class="field num">356</span></span>
+              <span class="k">Crop</span><span class="pair"><span class="field num">0 / 0</span><span class="field num">0 / 0</span></span>
+              <span class="k">Rotation</span><span class="field num">0&deg;</span>
+              <div class="sec">Options</div>
+              <span class="k"></span><span class="check"><i class="on"></i>Lock aspect ratio</span>
+              <span class="k"></span><span class="check"><i></i>Deinterlace</span>
+              <span class="k">Filters</span><span class="field disabled">Not available yet &middot; phase 3</span>
+            </div>
+          </div>
+          <div class="pane" data-pane="info">
+            <div class="props">
+              <span class="k">Title</span><span class="field">Ranked grind (sample)</span>
+              <span class="k">Category</span><span class="field">VALORANT</span>
+              <div class="sec">Output</div>
+              <span class="k">Video</span><span class="field num">1920&times;1080 &middot; 60 &middot; CBR 6500k</span>
+              <span class="k">Encoder</span><span class="field">NVENC H.264 &middot; P5</span>
+              <span class="k">Audio</span><span class="field num">AAC 160k &middot; 48 kHz</span>
+              <span class="k">A/V drift</span><span class="field num">-34 ms</span>
+              <span class="k">Viewers</span><span class="field unavail">Unavailable</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================== STATUS / LEGEND ===================== -->
+  <footer id="status">
+    <span class="legend">Legend: every number on this page is SAMPLE data for layout only; nothing is measured.</span>
+    <span>"Unavailable" = metric not measurable (never shown as 0)</span>
+    <span>"Not available yet &middot; phase N" = feature not built</span>
+    <span class="spacer" style="flex:1"></span>
+    <span>Static mockup &middot; 1600&times;900</span>
+  </footer>
+</div>
+
+<script>
+  // Scale the fixed 1600x900 stage down to fit (never up).
+  (function () {
+    var s = document.getElementById('stage');
+    function fit() {
+      var k = Math.min(1, window.innerWidth / 1600, window.innerHeight / 900);
+      s.style.transform = 'scale(' + k + ')';
+      s.style.left = Math.max(0, (window.innerWidth - 1600 * k) / 2) + 'px';
+      s.style.top = Math.max(0, (window.innerHeight - 900 * k) / 2) + 'px';
+    }
+    window.addEventListener('resize', fit); fit();
+  })();
+
+  // Tab switching within each dock.
+  document.querySelectorAll('.dock').forEach(function (dock) {
+    dock.querySelectorAll('.tab[data-tab]').forEach(function (tab) {
+      tab.addEventListener('click', function () {
+        dock.querySelectorAll('.tab[data-tab]').forEach(function (t) { t.classList.toggle('active', t === tab); });
+        dock.querySelectorAll('.pane[data-pane]').forEach(function (p) { p.classList.toggle('active', p.dataset.pane === tab.dataset.tab); });
+      });
+    });
+  });
+
+  // Row selection in lists.
+  document.querySelectorAll('.list').forEach(function (list) {
+    list.querySelectorAll('.row').forEach(function (r) {
+      r.addEventListener('click', function () {
+        list.querySelectorAll('.row').forEach(function (x) { x.classList.toggle('active', x === r); });
+      });
+    });
+  });
+
+  // Mute toggle demo.
+  document.querySelectorAll('.btn-mute').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var strip = b.closest('.strip'); var on = !b.classList.contains('on');
+      b.classList.toggle('on', on); strip.classList.toggle('muted-strip', on);
+      b.innerHTML = on ? '&#128263;&#xFE0E;' : '&#128266;&#xFE0E;';
+    });
+  });
+
+  // Stream state demo.
+  (function () {
+    var btn = document.getElementById('stream-btn'), dot = document.getElementById('state-dot'),
+        txt = document.getElementById('state-text'), err = document.getElementById('state-err'),
+        pill = document.querySelector('.pill-live');
+    var S = {
+      idle:         { b: 'Start Streaming', cls: 'primary', dot: '#5E6066', t: 'Idle', e: '', live: false },
+      connecting:   { b: 'Cancel',          cls: 'stop',    dot: '#D29922', t: 'Connecting&hellip;', e: '', live: false },
+      live:         { b: 'Stop Streaming',  cls: 'stop',    dot: '#E5484D', t: 'Live &middot; <span class="num">01:42:17</span>', e: '', live: true },
+      reconnecting: { b: 'Stop Streaming',  cls: 'stop',    dot: '#D29922', t: 'Reconnecting (2/10)&hellip;', e: '', live: false },
+      error:        { b: 'Start Streaming', cls: 'primary', dot: '#E5484D', t: 'Error', e: 'Sample: server closed connection (NetStream.Publish.BadName)', live: false }
+    };
+    document.querySelectorAll('.chip[data-state]').forEach(function (c) {
+      c.addEventListener('click', function () {
+        var s = S[c.dataset.state];
+        document.querySelectorAll('.chip[data-state]').forEach(function (x) { x.classList.toggle('sel', x === c); });
+        btn.textContent = s.b; btn.className = 'btn ' + s.cls;
+        dot.style.background = s.dot; txt.innerHTML = s.t;
+        err.style.display = s.e ? 'block' : 'none'; err.textContent = s.e;
+        pill.style.visibility = s.live ? 'visible' : 'hidden';
+      });
+    });
+  })();
+</script>
+</body>
+</html>

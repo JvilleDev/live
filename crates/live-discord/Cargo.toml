@@ -1,0 +1,14 @@
+[package]
+name = "live-discord"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+tracing.workspace = true
+native-tls = "0.2"
+ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Pipes"] }

@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+live-core = { path = "crates/live-core" }
+live-scene = { path = "crates/live-scene" }
+live-capture = { path = "crates/live-capture" }
+live-renderer = { path = "crates/live-renderer" }
+live-encoder = { path = "crates/live-encoder" }
+live-audio = { path = "crates/live-audio" }
+live-stream = { path = "crates/live-stream" }
+live-engine = { path = "crates/live-engine" }
+live-ui = { path = "crates/live-ui" }
+live-mcp = { path = "crates/live-mcp" }
+live-twitch = { path = "crates/live-twitch" }
+live-web = { path = "crates/live-web" }
+live-discord = { path = "crates/live-discord" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Pinned to the same major as gpui-kit's transitive `windows` to avoid two copies.
+windows = "0.62"
+gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter-css"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = "line-tables-only"
+
+# Colour conversion for the software encoder is hot even in debug builds.
+[profile.dev.package.live-encoder]
+opt-level = 3
+
+# Frame decoding is hot even in debug builds.
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3

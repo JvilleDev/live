@@ -1,0 +1,19 @@
+[package]
+name = "live-stream"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+native-tls = "0.2"
+
+[dev-dependencies]
+live-capture.workspace = true
+live-renderer.workspace = true
+live-encoder.workspace = true
+live-audio.workspace = true
+live-core.workspace = true
+tracing-subscriber.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D11"] }

@@ -1,0 +1,693 @@
+use crate::{
+    audio::{self, AudioShared},
+    output::{self, Output, SessionSlot},
+    snapshot::*,
+    sources::Sources,
+    stage::Stage,
+    studio::Studio,
+    sysmetrics::ProcSampler,
+};
+use live_audio::SAMPLE_RATE;
+use live_capture::{D3dContext, enumerate_windows};
+use live_core::{Metric, VideoOutputConfig};
+use live_encoder::{EncodeError, EncoderSettings, VideoEncoder, aac::audio_specific_config};
+use live_renderer::{Compositor, PreviewReader};
+use live_stream::{ChatClient, Publisher, PublisherConfig};
+use live_twitch::{Login, Twitch};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{Receiver, Sender, channel},
+};
+use std::time::{Duration, Instant};
+
+
+/// 16:9 size of the preview picture for a chosen height.
+fn preview_size(height: u32) -> (u32, u32) {
+    let height = height.clamp(360, 1080);
+    ((height * 16 / 9) & !1, height & !1)
+}
+/// Apply a change the engine itself makes to the document.
+fn edit_document(studio: &Mutex<Studio>, change: impl FnOnce(&mut Studio) -> Result<(), String>) {
+    let mut current = studio.lock().unwrap();
+    let mut next = current.clone();
+    if change(&mut next).is_ok() {
+        next.revision += 1;
+        match next.save() {
+            Ok(()) => *current = next,
+            Err(e) => tracing::warn!("could not save the studio: {e}"),
+        }
+    }
+}
+
+/// What undo restores: the scenes, which one was active and which one was shown over all.
+type Moment = (live_scene::SceneCollection, live_scene::SceneId, Option<live_scene::SceneId>);
+
+#[derive(Default)]
+struct History {
+    undo: Vec<Moment>,
+    redo: Vec<Moment>,
+}
+
+impl History {
+    const DEPTH: usize = 50;
+
+    fn remember(&mut self, studio: &Studio) {
+        self.undo.push((studio.collection.clone(), studio.active_scene, studio.overlay_scene));
+        if self.undo.len() > Self::DEPTH {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Go back (or forward again) one step, if there is one for this collection.
+    fn step(&mut self, studio: &mut Studio, forward: bool) -> bool {
+        let (from, to) = if forward { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
+        let Some((collection, active, overlay)) = from.pop() else { return false };
+        to.push((studio.collection.clone(), studio.active_scene, studio.overlay_scene));
+        // Stay on the scene being looked at, if it still exists.
+        if !collection.scenes.iter().any(|s| s.id == studio.active_scene) {
+            studio.active_scene = active;
+        }
+        studio.collection = collection;
+        studio.overlay_scene = overlay;
+        true
+    }
+}
+
+pub struct Engine {
+    history: Mutex<History>,
+    hotkey_failures: Mutex<Vec<String>>,
+    studio: Arc<Mutex<Studio>>,
+    twitch: Arc<Twitch>,
+    discord: Arc<live_discord::Discord>,
+    tx: Sender<Command>,
+    snap: Arc<Mutex<Snapshot>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Engine {
+    pub fn start() -> Self {
+        let (tx, rx) = channel();
+        let snap = Arc::new(Mutex::new(Snapshot::default()));
+        let s2 = snap.clone();
+        let studio = Arc::new(Mutex::new(Studio::load()));
+        let st2 = studio.clone();
+        let twitch = Arc::new(Twitch::start(Arc::new(crate::secrets::SessionStore)));
+        let tw2 = twitch.clone();
+        let discord = Arc::new(live_discord::Discord::start(Arc::new(crate::secrets::DiscordStore)));
+        let dc2 = discord.clone();
+        let thread = std::thread::Builder::new()
+            .name("live-engine".into())
+            .spawn(move || run(rx, s2, st2, tw2, dc2))
+            .expect("spawn engine thread");
+        Self { history: Mutex::default(), hotkey_failures: Mutex::default(), studio, twitch, discord, tx, snap, thread: Some(thread) }
+    }
+
+    /// The connection to the Discord app on this PC.
+    pub fn discord(&self) -> &live_discord::Discord {
+        &self.discord
+    }
+
+    /// The Twitch account connection.
+    pub fn twitch(&self) -> &Twitch {
+        &self.twitch
+    }
+
+    /// Where to publish: the saved key, or else the signed-in account's. May wait on the network.
+    pub fn stream_url(&self) -> Result<String, String> {
+        if let Some(url) = crate::secrets::twitch_url(&self.studio().profile) {
+            return Ok(url);
+        }
+        match self.twitch.state().login {
+            Login::SignedIn(_) => self.twitch.stream_key().map(|k| format!("{}/{k}", crate::secrets::TWITCH_INGEST)),
+            _ => Err("connect Twitch or save a stream key first".into()),
+        }
+    }
+
+    /// A copy of the current document (scenes, sources, settings).
+    pub fn studio(&self) -> Studio {
+        self.studio.lock().unwrap().clone()
+    }
+
+    /// Apply a validated change to the document and persist it. Nothing changes if `f` fails.
+    pub fn edit<T>(&self, f: impl FnOnce(&mut Studio) -> Result<T, String>) -> Result<T, String> {
+        let mut cur = self.studio.lock().unwrap();
+        let mut next = cur.clone();
+        let out = f(&mut next)?;
+        next.revision += 1;
+        next.save()?;
+        if next.collection != cur.collection {
+            let mut history = self.history.lock().unwrap();
+            if next.collection.name == cur.collection.name {
+                history.remember(&cur);
+            } else {
+                // Another collection: its past is not this one's.
+                *history = History::default();
+            }
+        }
+        *cur = next;
+        Ok(out)
+    }
+
+    /// Undo the last change to scenes and sources, or redo it with `forward`.
+    pub fn undo(&self, forward: bool) -> Result<(), String> {
+        let mut current = self.studio.lock().unwrap();
+        if self.history.lock().unwrap().step(&mut current, forward) {
+            current.revision += 1;
+            current.save()?;
+        }
+        Ok(())
+    }
+
+    /// Call before the first `drag_item` of a drag, so that it can be undone in one step.
+    pub fn begin_drag(&self) {
+        let current = self.studio.lock().unwrap();
+        self.history.lock().unwrap().remember(&current);
+    }
+
+    /// Shortcuts that Windows refused, usually because another program has them.
+    pub fn hotkey_failures(&self) -> Vec<String> {
+        self.hotkey_failures.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_hotkey_failures(&self, failed: Vec<String>) {
+        *self.hotkey_failures.lock().unwrap() = failed;
+    }
+
+    /// Place an item while it is being dragged: shown at once, written to disk by `save`.
+    pub fn drag_item(&self, item: live_scene::ItemId, transform: live_scene::Transform) {
+        let mut current = self.studio.lock().unwrap();
+        if current.set_transform(item, transform).is_ok() {
+            current.revision += 1;
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        self.studio.lock().unwrap().save()
+    }
+
+    /// Render the program output and return its pixels (blocks the caller, not the UI thread's job).
+    pub fn screenshot(&self, max_width: u32) -> Result<crate::Screenshot, String> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.send(Command::Screenshot { max_width, reply });
+        rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "engine did not answer".to_string())?
+    }
+
+    pub fn send(&self, c: Command) {
+        let _ = self.tx.send(c);
+    }
+
+    /// Number of the newest preview picture, cheap enough to poll between frames.
+    pub fn preview_seq(&self) -> u64 {
+        self.snap.lock().unwrap().preview.as_ref().map_or(0, |p| p.seq)
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.snap.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Command::Shutdown);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn db(x: f32) -> Metric<f32> {
+    Metric::Value((20.0 * x.max(1e-5).log10()).max(-96.0))
+}
+
+fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Studio>>, twitch: Arc<Twitch>, discord: Arc<live_discord::Discord>) {
+    let mut cfg: VideoOutputConfig = studio.lock().unwrap().video.clone();
+    let d3d = match D3dContext::new_preferring_nvidia() {
+        Ok(d) => Arc::new(d),
+        Err(e) => {
+            snap.lock().unwrap().engine_error = Some(format!("D3D11: {e}"));
+            return;
+        }
+    };
+    let mut comp = match Compositor::new(&d3d.device, &d3d.context) {
+        Ok(c) => c,
+        Err(e) => {
+            snap.lock().unwrap().engine_error = Some(format!("compositor: {e}"));
+            return;
+        }
+    };
+    let mut preview: Option<PreviewReader> = None;
+    let codecs: Vec<String> = Vec::new();
+    {
+        let mut s = snap.lock().unwrap();
+        s.gpu_name = Some(d3d.gpu.name.clone());
+        s.encoder_codecs = codecs;
+        s.windows = list_windows();
+    }
+
+    let slot: SessionSlot = Arc::new(Mutex::new(None));
+    let stop_audio = Arc::new(AtomicBool::new(false));
+    let audio = Arc::new(AudioShared::default());
+    let audio_thread = audio::start(audio.clone(), slot.clone(), stop_audio.clone());
+
+    let mut sources = Sources::new(crate::studio::config_dir().unwrap_or_else(std::env::temp_dir).join("browser"), audio.clone());
+    let mut doc: Studio = studio.lock().unwrap().clone();
+    let mut stage = Stage::new(doc.active_scene);
+    let mut dirty = true;
+    let mut record_error: Option<String> = None;
+    let mut chat: Option<ChatClient> = None;
+    let mut chat_seen = u64::MAX;
+    let mut chat_lines = Arc::new(Vec::new());
+    let mut shots = Vec::new();
+    let mut alerts_seen = 0u64;
+    let mut account: Option<String> = None;
+    let mut enc: Option<VideoEncoder> = None;
+    let mut pending: Option<std::sync::mpsc::Receiver<Result<Publisher, String>>> = None;
+    let mut stream_state = StreamState::Idle;
+    let mut dropped_enc = 0u64;
+    let mut sampler = ProcSampler::new();
+    let mut metrics = Metrics::default();
+    let mut last_ptrs: Vec<usize> = Vec::new();
+    let mut preview_seq = 0u64;
+    // Whether the preview can be seen, and whether the GPU priority is raised.
+    let (mut watched, mut boosted) = (true, false);
+
+    // per-second counters
+    let mut win_start = Instant::now();
+    let (mut win_out, mut win_prev, mut win_cap0, mut win_bytes0) = (0u32, 0u32, 0u64, 0u64);
+    let mut enc_ms_acc = (0.0f64, 0u32);
+    let mut win_tick0 = 0u64;
+    let mut last_snap = Instant::now();
+    let mut next = Instant::now();
+    let mut tick = 0u64;
+
+    'outer: loop {
+        // ---- commands
+        while let Ok(c) = rx.try_recv() {
+            match c {
+                Command::Shutdown => break 'outer,
+                Command::RefreshWindows => snap.lock().unwrap().windows = list_windows(),
+                Command::Screenshot { max_width, reply } => shots.push((max_width, reply)),
+                Command::StartStream { url } => {
+                    let streaming = slot.lock().unwrap().as_ref().is_some_and(|o| o.is_streaming());
+                    if pending.is_none() && !streaming {
+                        match ensure_encoder(&mut enc, &d3d, &cfg, &snap) {
+                            Ok(reorder_delay) => {
+                                stream_state = StreamState::Connecting;
+                                let (ptx, prx) = channel();
+                                pending = Some(prx);
+                                let pc = PublisherConfig {
+                                    url,
+                                    width: cfg.output_width,
+                                    height: cfg.output_height,
+                                    fps: cfg.fps,
+                                    video_kbps: cfg.bitrate_kbps,
+                                    audio_kbps: audio::STREAM_AUDIO_KBPS,
+                                    sample_rate: SAMPLE_RATE,
+                                    reorder_delay,
+                                    audio_specific_config: audio_specific_config(SAMPLE_RATE, 2),
+                                };
+                                std::thread::spawn(move || {
+                                    let _ = ptx.send(Publisher::start(pc).map_err(|e| e.to_string()));
+                                });
+                            }
+                            Err(e) => stream_state = StreamState::Error(e),
+                        }
+                    }
+                }
+                Command::StopStream => {
+                    pending = None;
+                    output::stop_stream(&slot, &mut enc);
+                    stream_state = StreamState::Idle;
+                }
+                Command::Countdown { source, action } => sources.control_countdown(source, action),
+                Command::StartRecording => {
+                    let recording = slot.lock().unwrap().as_ref().is_some_and(|o| o.recording().is_some());
+                    if !recording {
+                        record_error = ensure_encoder(&mut enc, &d3d, &cfg, &snap)
+                            .and_then(|reorder| Output::get_or_create(&slot, cfg.fps).start_recording(&doc.record_dir, reorder, audio_specific_config(SAMPLE_RATE, 2)))
+                            .err();
+                        if record_error.is_some() {
+                            output::stop_recording(&slot, &mut enc);
+                        }
+                    }
+                }
+                Command::StopRecording => output::stop_recording(&slot, &mut enc),
+            }
+        }
+        // ---- connection result
+        if let Some(prx) = &pending {
+            if let Ok(res) = prx.try_recv() {
+                pending = None;
+                // The encoder may have been dropped if a recording ended while connecting.
+                match res.and_then(|p| ensure_encoder(&mut enc, &d3d, &cfg, &snap).map(|_| p)) {
+                    Ok(p) => {
+                        Output::get_or_create(&slot, cfg.fps).start_stream(p);
+                        dropped_enc = 0;
+                        stream_state = StreamState::Live;
+                    }
+                    Err(e) => {
+                        output::release_encoder(&slot, &mut enc);
+                        stream_state = StreamState::Error(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = slot.lock().unwrap().as_ref().and_then(|o| o.record_failure()) {
+            record_error = Some(e);
+            output::stop_recording(&slot, &mut enc);
+        }
+        let session = slot.lock().unwrap().clone();
+        if let Some(connected) = session.as_ref().and_then(|s| s.stream_connected()) {
+            stream_state = if connected { StreamState::Live } else { StreamState::Reconnecting };
+        }
+
+        // ---- document
+        {
+            let st = studio.lock().unwrap();
+            if st.revision != doc.revision {
+                doc = st.clone();
+                dirty = true;
+            }
+        }
+        if session.is_none() && pending.is_none() {
+            cfg = doc.video.clone();
+        }
+        let canvas = (doc.video.canvas_width, doc.video.canvas_height);
+        dirty |= stage.follow(&doc.collection, &sources, doc.active_scene, doc.transition,doc.current_custom().map(|c| &c.effect), &audio);
+
+        // ---- pacing: output fps while there is something to draw or stream, relaxed otherwise
+        let frame_dt = Duration::from_nanos(1_000_000_000 / cfg.fps as u64);
+        let active = !doc.active().items.is_empty() || session.is_some();
+        let dt = if active { frame_dt } else { Duration::from_millis(33) };
+        next += dt;
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else if now - next > frame_dt * 5 {
+            next = now;
+        }
+        tick += 1;
+
+        // ---- sources on stage
+        if dirty || tick % 30 == 0 {
+            dirty = false;
+            let mut wanted = stage.wanted(&doc.collection, doc.overlay_scene);
+            sources.on_air = wanted.iter().map(|(id, _)| *id).collect();
+            let sound = audio::plan(&doc, &sources.on_air);
+            // Alert sounds reach viewers through the desktop's sound or the web widgets' one.
+            sources.desktop_heard = sound.hears_this_app();
+            audio.apply(&sound, doc.mic_filters);
+            // Web pages stay loaded while other scenes are on screen, so widgets keep their
+            // connection and an alert is not lost by switching scenes. Avatars and images stay too:
+            // loading their pictures during a scene change would be seen as a hitch.
+            for item in doc.collection.scenes.iter().flat_map(|s| &s.items) {
+                if let Some(source) = doc.collection.sources.get(&item.source) {
+                    if matches!(source.kind, live_scene::SourceKind::Browser { .. } | live_scene::SourceKind::Avatar { .. } | live_scene::SourceKind::Image { .. } | live_scene::SourceKind::Alerts { .. } | live_scene::SourceKind::TwitchChat { .. } | live_scene::SourceKind::TwitchViewers { .. } | live_scene::SourceKind::DiscordVoice { .. }) && (item.visible || !matches!(source.kind, live_scene::SourceKind::Browser { .. })) && !wanted.iter().any(|(id, _)| *id == source.id) {
+                        wanted.push((source.id, source.kind.clone()));
+                    }
+                }
+            }
+            live_capture::set_capture_rate(cfg.fps);
+            if sources.sync(&d3d, &wanted) {
+                comp.clear_caches();
+            }
+        }
+        // ---- chat follows the configured channel
+        if chat.as_ref().map(|c| c.channel.as_str()) != (!doc.twitch_channel.is_empty()).then_some(doc.twitch_channel.as_str()) {
+            chat = (!doc.twitch_channel.is_empty()).then(|| ChatClient::start(&doc.twitch_channel));
+            chat_seen = u64::MAX;
+            chat_lines = Arc::default();
+            sources.set_chat(&[]);
+        }
+        if let Some(c) = &chat {
+            if c.revision() != chat_seen {
+                chat_seen = c.revision();
+                chat_lines = Arc::new(c.messages());
+                sources.set_chat(&chat_lines);
+            }
+        }
+        let mic_db = audio.mic_peak().map(|p| 20.0 * p.max(1e-5).log10());
+        // ---- Twitch account: new alerts, and its own chat after signing in
+        if tick % 6 == 0 {
+            let state = twitch.state();
+            for (seq, alert) in &state.alerts {
+                if *seq > alerts_seen {
+                    alerts_seen = *seq;
+                    sources.push_alert(alert.clone());
+                }
+            }
+            sources.set_viewers(state.channel.as_ref().and_then(|c| c.viewers));
+            let login = match state.login {
+                Login::SignedIn(user) => Some(user.login),
+                _ => None,
+            };
+            if login != account {
+                account = login;
+                if let Some(name) = account.as_deref().filter(|_| doc.twitch_channel.is_empty()) {
+                    edit_document(&studio, |s| s.set_twitch_channel(name));
+                }
+            }
+        }
+        // A finished countdown may ask for another scene.
+        let people = discord.state().members.into_iter().map(|member| crate::voice::Person { picture: discord.picture(&member), member }).collect();
+        sources.set_voice(people);
+        if let Some(scene) = sources.tick(&d3d, mic_db) {
+            edit_document(&studio, |s| s.set_active(scene));
+        }
+        let picture = match stage.picture(&d3d, &mut comp, &doc.collection, &sources, canvas, doc.overlay_scene) {
+            Ok(p) => p,
+            Err(e) => {
+                snap.lock().unwrap().engine_error = Some(format!("composition: {e}"));
+                continue;
+            }
+        };
+        // Capture textures are reallocated when a window resizes; drop stale views then.
+        let ptrs = picture.textures();
+        if ptrs != last_ptrs {
+            comp.clear_caches();
+            last_ptrs = ptrs;
+        }
+
+        // ---- screenshots (rendered on demand at canvas resolution or smaller)
+        for (max_width, reply) in shots.drain(..) {
+            let w = max_width.clamp(160, canvas.0) & !1;
+            let h = ((w as u64 * canvas.1 as u64 / canvas.0 as u64) as u32) & !1;
+            let result = PreviewReader::new(&d3d.device, &d3d.context, w, h).map_err(|e| e.to_string()).and_then(|mut r| {
+                let layers = picture.layers(canvas, (w, h));
+                for _ in 0..2 {
+                    comp.render(&r.target, [0.0, 0.0, 0.0, 1.0], &layers).map_err(|e| e.to_string())?;
+                    if let Some(bgra) = r.read_previous(true) {
+                        return Ok(crate::Screenshot { width: w, height: h, bgra });
+                    }
+                }
+                Err("could not read back the frame".to_string())
+            });
+            comp.clear_caches();
+            let _ = reply.send(result);
+        }
+
+        // Ahead of the game only while there is an output whose frames must not be missed.
+        if session.is_some() != boosted {
+            boosted = session.is_some();
+            if boosted {
+                d3d.raise_gpu_priority();
+            } else {
+                d3d.restore_gpu_priority();
+            }
+        }
+
+        // encode path (only while streaming or recording)
+        let mut encoder_failure = None;
+        if let (Some(s), Some(e)) = (&session, enc.as_mut()) {
+            let layers = picture.layers(canvas, (cfg.output_width, cfg.output_height));
+            // Constant frame rate: after a stall the picture is repeated until the frame count
+            // matches the clock again, otherwise video would drift behind audio.
+            for _ in 0..4 {
+                let slot_i = match e.begin_frame() {
+                    Ok(i) => i,
+                    Err(EncodeError::NoFreeSlot) => {
+                        dropped_enc += 1;
+                        // Without B-frames the frame can simply be skipped, which keeps a slow
+                        // encoder in step with the audio.
+                        if e.reorder_delay() == 0 {
+                            s.next_tick();
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        encoder_failure = Some(error.to_string());
+                        break;
+                    }
+                };
+                if comp.render(e.slot_texture(slot_i), [0.0, 0.0, 0.0, 1.0], &layers).is_err() {
+                    e.cancel_frame(slot_i);
+                    break;
+                }
+                let idr = s.take_keyframe_request();
+                let t = Instant::now();
+                match e.submit(slot_i, s.next_tick(), idr) {
+                    Ok(pkts) => {
+                        for pk in pkts {
+                            s.send_video(pk);
+                        }
+                    }
+                    Err(error @ EncodeError::Dead(_)) => {
+                        encoder_failure = Some(error.to_string());
+                        break;
+                    }
+                    Err(error) => tracing::debug!("a frame was not encoded: {error}"),
+                }
+                enc_ms_acc.0 += t.elapsed().as_secs_f64() * 1000.0;
+                enc_ms_acc.1 += 1;
+                win_out += 1;
+                if !s.behind() {
+                    break;
+                }
+            }
+        }
+
+        // An encoder that stopped would leave the outputs running without picture: end them.
+        if let Some(error) = encoder_failure {
+            tracing::error!("{error}");
+            if session.as_ref().is_some_and(|s| s.is_streaming()) {
+                stream_state = StreamState::Error(error.clone());
+            }
+            if session.as_ref().is_some_and(|s| s.recording().is_some()) {
+                record_error = Some(error);
+            }
+            output::shutdown(&slot, &mut enc);
+        }
+
+        // preview path: about 30 per second, and none while the window cannot be seen
+        if tick % 15 == 0 {
+            watched = crate::visibility::preview_visible();
+        }
+        let wanted_preview = preview_size(doc.preview_height);
+        if preview.as_ref().map(|p| (p.width, p.height)) != Some(wanted_preview) {
+            preview = PreviewReader::new(&d3d.device, &d3d.context, wanted_preview.0, wanted_preview.1).ok();
+            comp.clear_caches();
+        }
+        if watched && tick % (cfg.fps / 30).max(1) as u64 == 0 {
+            if let Some(pr) = preview.as_mut() {
+                let layers = picture.layers(canvas, wanted_preview);
+                if comp.render(&pr.target, [0.0, 0.0, 0.0, 1.0], &layers).is_ok() {
+                    if let Some(px) = pr.read_previous(false) {
+                        preview_seq += 1;
+                        win_prev += 1;
+                        snap.lock().unwrap().preview = Some(Arc::new(PreviewFrame { width: pr.width, height: pr.height, bgra: px, seq: preview_seq }));
+                    }
+                }
+            }
+        }
+
+        // ---- snapshot at 10 Hz
+        if last_snap.elapsed() >= Duration::from_millis(100) {
+            last_snap = Instant::now();
+            let el = win_start.elapsed().as_secs_f64();
+            if el >= 1.0 {
+                let cap_frames = sources.captured_frames();
+                metrics.capture_fps = match cap_frames {
+                    Some(f) if f >= win_cap0 && win_cap0 != u64::MAX => Metric::Value(((f - win_cap0) as f64 / el) as f32),
+                    _ => Metric::Unavailable,
+                };
+                win_cap0 = cap_frames.unwrap_or(u64::MAX);
+                metrics.render_fps = Metric::Value(((tick - win_tick0) as f64 / el) as f32);
+                win_tick0 = tick;
+                metrics.output_fps = if session.is_some() { Metric::Value((win_out as f64 / el) as f32) } else { Metric::Unavailable };
+                metrics.preview_fps = Metric::Value((win_prev as f64 / el) as f32);
+                metrics.encode_cpu_ms = if enc_ms_acc.1 > 0 { Metric::Value((enc_ms_acc.0 / enc_ms_acc.1 as f64) as f32) } else { Metric::Unavailable };
+                metrics.output_kbps = match session.as_ref().and_then(|s| s.stream_stats()) {
+                    Some((stats, _)) => {
+                        let b = stats.bytes_sent.load(Ordering::Relaxed);
+                        let k = (b.saturating_sub(win_bytes0)) as f64 * 8.0 / el / 1000.0;
+                        win_bytes0 = b;
+                        Metric::Value(k as f32)
+                    }
+                    None => {
+                        win_bytes0 = 0;
+                        Metric::Unavailable
+                    }
+                };
+                metrics.cpu_pct = sampler.cpu_pct().map(Metric::Value).unwrap_or(Metric::Unavailable);
+                metrics.ram_mb = ProcSampler::working_set_mb().map(Metric::Value).unwrap_or(Metric::Unavailable);
+                (win_start, win_out, win_prev, enc_ms_acc) = (Instant::now(), 0, 0, (0.0, 0));
+            }
+            metrics.composition_gpu_ms = comp.last_gpu_ms().map(Metric::Value).unwrap_or(Metric::Unavailable);
+            metrics.dropped_encoder = dropped_enc;
+            metrics.av_drift_ms = if session.is_some() && audio.has_drift.load(Ordering::Relaxed) { Metric::Value(audio.drift_ms.load(Ordering::Relaxed) as f32) } else { Metric::Unavailable };
+            let streaming = session.as_ref().and_then(|s| s.stream_stats());
+            metrics.output_target_kbps = streaming.as_ref().map(|_| cfg.bitrate_kbps + audio::STREAM_AUDIO_KBPS);
+            if let Some((stats, _)) = &streaming {
+                metrics.dropped_network_video = stats.dropped_video.load(Ordering::Relaxed);
+                metrics.dropped_network_audio = stats.dropped_audio.load(Ordering::Relaxed);
+                metrics.queue_depth = stats.queue_depth.load(Ordering::Relaxed);
+                metrics.reconnects = stats.reconnects.load(Ordering::Relaxed);
+            } else {
+                metrics.output_kbps = Metric::Unavailable;
+                metrics.dropped_network_video = 0;
+                metrics.dropped_network_audio = 0;
+                metrics.queue_depth = 0;
+                metrics.reconnects = 0;
+                win_bytes0 = 0;
+            }
+            let meters = audio
+                .channels()
+                .into_iter()
+                .filter(|c| c.live)
+                .map(|c| {
+                    let level = doc.audio.level(&c.name);
+                    // The loudest of its captures speaks for the channel.
+                    let h = c.handles.iter().max_by(|a, b| a.peak().total_cmp(&b.peak()));
+                    AudioMeter {
+                        peak_db: h.map_or(Metric::Unavailable, |h| db(h.peak())),
+                        rms_db: h.map_or(Metric::Unavailable, |h| db(h.rms())),
+                        clipped: h.is_some_and(|h| h.clipped()),
+                        muted: level.muted,
+                        gain: level.gain,
+                        underruns: h.map_or(0, |h| h.underruns()),
+                        error: c.error,
+                        name: c.name,
+                    }
+                })
+                .collect();
+            let mut s = snap.lock().unwrap();
+            s.stream = stream_state.clone();
+            s.encoder_name = enc.as_ref().map(|e| e.name().to_string());
+            s.uptime_secs = streaming.as_ref().map(|(_, since)| since.elapsed().as_secs());
+            s.recording = session.as_ref().and_then(|x| x.recording());
+            s.record_error = record_error.clone();
+            s.mic_db = audio.mic_peak().map(|p| 20.0 * p.max(1e-5).log10());
+            s.countdowns = sources.countdowns();
+            s.chat_channel = chat.as_ref().map(|c| c.channel.clone());
+            s.chat_connected = chat.as_ref().is_some_and(|c| c.connected());
+            s.chat = chat_lines.clone();
+            s.sources = sources.status();
+            s.audio = meters;
+            s.metrics = metrics.clone();
+        }
+    }
+
+    output::shutdown(&slot, &mut enc);
+    stop_audio.store(true, Ordering::Relaxed);
+    if let Some(t) = audio_thread {
+        let _ = t.join();
+    }
+}
+
+/// Open the encoder if there is none, and return its reorder delay in frames.
+fn ensure_encoder(enc: &mut Option<VideoEncoder>, d3d: &D3dContext, cfg: &VideoOutputConfig, snap: &Mutex<Snapshot>) -> Result<u32, String> {
+    if let Some(e) = enc {
+        return Ok(e.reorder_delay());
+    }
+    let e = VideoEncoder::open(&d3d.device, &EncoderSettings::from(cfg)).map_err(|e| format!("encoder: {e}"))?;
+    snap.lock().unwrap().encoder_codecs = e.codecs();
+    let delay = e.reorder_delay();
+    *enc = Some(e);
+    Ok(delay)
+}
+
+fn list_windows() -> Vec<WindowEntry> {
+    enumerate_windows().into_iter().filter(|w| !live_capture::is_noise(w)).map(|w| WindowEntry { hwnd: w.hwnd, title: w.title, exe: w.exe }).collect()
+}

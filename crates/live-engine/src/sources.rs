@@ -1,0 +1,696 @@
+//! Runtime GPU resources of the sources currently on screen.
+
+use crate::{
+    audio::AudioShared,
+    avatar::{Animator, Face, Motion, close_eyes, half_blink},
+    countdown::{Timer, format_time, local_seconds, seconds_until},
+    media::{AudioPlayer, Feed, has_audio, play_here},
+    snapshot::{CountdownAction, CountdownStatus, SourceStatus},
+    text,
+    video::VideoDecoder,
+    voice,
+    chatbox,
+    widgets,
+};
+use live_web::{Host, Page, PageSpec};
+use live_capture::{D3dContext, WindowCapture, WindowInfo, enumerate_monitors, enumerate_windows};
+use live_scene::{AlertLook, Countdown, SceneId, SourceId, SourceKind, TextStyle};
+use live_twitch::Alert;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        mpsc::{Receiver, TryRecvError, sync_channel},
+    },
+    time::{Duration, Instant},
+};
+use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC}};
+
+/// Messages considered for the on-screen chat; older ones are off the box anyway.
+const CHAT_KEPT: usize = 40;
+/// Alerts waiting their turn; a flood drops the oldest.
+const ALERTS_QUEUED: usize = 20;
+/// Seconds the viewer count takes to appear or disappear.
+const VIEWERS_FADE: f32 = 0.6;
+
+#[derive(Clone)]
+struct Still {
+    tex: ID3D11Texture2D,
+    w: u32,
+    h: u32,
+    opaque: bool,
+}
+
+/// A started decoder and its sound.
+type Opened = (VideoDecoder, Option<(AudioPlayer, Feed)>);
+
+enum Kind {
+    /// Heard, not drawn; the audio thread captures it.
+    Sound,
+    Capture(WindowCapture),
+    Still(Still),
+    Countdown { spec: Countdown, timer: Timer, shown: String, image: Still, ended: bool },
+    Avatar(Box<Avatar>),
+    /// Shows `Sources::chat`, or the `empty` picture while there are no messages.
+    Chat { list: Box<chatbox::ChatBox>, canvas: Still, image: Option<Still>, empty: Option<Still> },
+    /// Shows `Sources::alert`; the version tells which one it was drawn for.
+    Alerts { version: u64, image: Option<Still>, width: u32, height: u32, style: TextStyle, look: AlertLook, cards: Box<widgets::Cards>, shot: Option<widgets::Shot> },
+    /// Shows `Sources::voice`.
+    Voice { board: Box<voice::Board>, image: Still },
+    /// Shows `Sources::viewers`.
+    Viewers(Box<Viewers>),
+    /// A video file or camera whose FFmpeg is still starting.
+    Opening { ready: Receiver<Result<Opened, String>>, opaque: bool },
+    /// A video file or a camera; `_sound` plays for as long as the source is live.
+    Video { decoder: VideoDecoder, seen: u64, tex: ID3D11Texture2D, opaque: bool, _sound: Option<AudioPlayer> },
+    Slideshow { images: Vec<Still>, seconds: u32 },
+    /// A playlist has no picture.
+    Music { _player: AudioPlayer },
+    Web { page: Page, seen: u64, tex: ID3D11Texture2D },
+    Failed(String),
+}
+
+/// A PNG-Tuber's pictures and where its animation is. Missing pictures are `None`.
+struct Avatar {
+    idle: Still,
+    blink: Option<Still>,
+    half: Option<Still>,
+    happy: Option<Still>,
+    mouths: Vec<Still>,
+    /// Per mouth: eyes closed, and half closed.
+    mouth_blinks: Vec<Option<(Still, Option<Still>)>>,
+    threshold_db: f32,
+    strength: f32,
+    animator: Animator,
+    last: Instant,
+    face: Face,
+    motion: Motion,
+}
+
+impl Avatar {
+    fn picture(&self) -> &Still {
+        let mouth = |m: usize| self.mouths.get(m).unwrap_or(&self.idle);
+        let closed = |m: usize| self.mouth_blinks.get(m).and_then(Option::as_ref);
+        match self.face {
+            Face::Idle => &self.idle,
+            Face::Happy => self.happy.as_ref().unwrap_or(&self.idle),
+            Face::Blink => self.blink.as_ref().unwrap_or(&self.idle),
+            Face::HalfBlink => self.half.as_ref().unwrap_or(&self.idle),
+            Face::Mouth(m) => mouth(m),
+            // Without a closed-eyes picture for this mouth, keep talking with open eyes.
+            Face::MouthBlink(m) => closed(m).map_or_else(|| mouth(m), |c| &c.0),
+            Face::MouthHalfBlink(m) => closed(m).and_then(|c| c.1.as_ref()).unwrap_or_else(|| mouth(m)),
+        }
+    }
+}
+
+/// The viewer count and how visible it is.
+struct Viewers {
+    style: TextStyle,
+    hide_empty: bool,
+    /// The count `pixels` was drawn for.
+    version: u64,
+    /// The widget at full strength.
+    pixels: Vec<u8>,
+    image: Still,
+    /// 0 hidden, 1 fully shown; `None` before the first frame.
+    shown: Option<f32>,
+    last: Instant,
+}
+
+impl Viewers {
+    /// Redraw if the count changed, and move the fade along.
+    fn tick(&mut self, context: &ID3D11DeviceContext, count: Option<u32>, version: u64) {
+        let dt = self.last.elapsed().as_secs_f32();
+        self.last = Instant::now();
+        let redraw = self.version != version;
+        if redraw {
+            self.version = version;
+            if let Ok((_, _, pixels)) = widgets::viewers(count, &self.style, self.image.w, self.image.h) {
+                self.pixels = pixels;
+            }
+        }
+        let wanted = if self.hide_empty && count.unwrap_or(0) == 0 { 0.0 } else { 1.0 };
+        // Loading the scene is not a change, so it does not fade.
+        let shown = self.shown.map_or(wanted, |now| {
+            let step = dt / VIEWERS_FADE;
+            if now < wanted { (now + step).min(wanted) } else { (now - step).max(wanted) }
+        });
+        if !redraw && self.shown == Some(shown) {
+            return;
+        }
+        self.shown = Some(shown);
+        let mut faded = self.pixels.clone();
+        for p in faded.chunks_exact_mut(4) {
+            p[3] = (p[3] as f32 * shown) as u8;
+        }
+        if faded.len() == self.image.w as usize * self.image.h as usize * 4 {
+            // SAFETY: the buffer holds width*height*4 bytes (checked above), matching the texture.
+            unsafe { context.UpdateSubresource(&self.image.tex, 0, None, faded.as_ptr() as *const _, self.image.w * 4, 0) };
+        }
+    }
+}
+
+fn rgba_file(path: &str) -> Result<image::RgbaImage, String> {
+    let rgba = image::open(path).map_err(|e| e.to_string())?.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err("image size out of range".into());
+    }
+    Ok(rgba)
+}
+
+fn upload(device: &ID3D11Device, mut rgba: image::RgbaImage) -> Result<Still, String> {
+    let (w, h) = rgba.dimensions();
+    for p in rgba.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    still(device, w, h, rgba.as_raw(), false)
+}
+
+/// The closed-eyes picture and the in-between made from it.
+fn blink_pair(device: &ID3D11Device, open: &image::RgbaImage, closed: image::RgbaImage) -> Option<(Still, Option<Still>)> {
+    let (w, h) = open.dimensions();
+    let half = (closed.dimensions() == (w, h))
+        .then(|| image::RgbaImage::from_raw(w, h, half_blink(open, &closed, w, h)))
+        .flatten()
+        .and_then(|i| upload(device, i).ok());
+    Some((upload(device, closed).ok()?, half))
+}
+
+fn load_avatar(device: &ID3D11Device, spec: &SourceKind) -> Result<Kind, String> {
+    let SourceKind::Avatar { idle, talking, threshold_db, blink, mouths, talking_blinks, happy, motion } = spec else {
+        return Err("not an avatar".into());
+    };
+    let open = rgba_file(idle)?;
+    let eyes_shut = rgba_file(blink).ok().filter(|i| i.dimensions() == open.dimensions());
+    let (blink, half) = match eyes_shut.clone().and_then(|c| blink_pair(device, &open, c)) {
+        Some((b, h)) => (Some(b), h),
+        None => (None, None),
+    };
+    let (mut shapes, mut closed) = (Vec::new(), Vec::new());
+    for (i, path) in std::iter::once(talking).chain(mouths).enumerate() {
+        let mouth = rgba_file(path)?;
+        // A mouth without its own closed-eyes picture borrows the eyes of the blink.
+        let own = talking_blinks.get(i).and_then(|p| rgba_file(p).ok());
+        let shut = own.or_else(|| {
+            let shut = eyes_shut.as_ref().filter(|_| mouth.dimensions() == open.dimensions())?;
+            let (w, h) = open.dimensions();
+            image::RgbaImage::from_raw(w, h, close_eyes(&mouth, &open, shut, w, h))
+        });
+        closed.push(shut.and_then(|c| blink_pair(device, &mouth, c)));
+        shapes.push(upload(device, mouth)?);
+    }
+    Ok(Kind::Avatar(Box::new(Avatar {
+        idle: upload(device, open)?,
+        blink,
+        half,
+        happy: load_image(device, happy).ok(),
+        mouths: shapes,
+        mouth_blinks: closed,
+        threshold_db: *threshold_db,
+        strength: *motion as f32 / 100.0,
+        animator: Animator::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos())),
+        last: Instant::now(),
+        face: Face::Idle,
+        motion: Motion::STILL,
+    })))
+}
+
+struct Runtime {
+    kind: Kind,
+    spec: SourceKind,
+    since: Instant,
+}
+
+/// A source's current picture.
+pub struct Image {
+    pub tex: ID3D11Texture2D,
+    pub w: u32,
+    pub h: u32,
+    pub opaque: bool,
+}
+
+impl From<&Still> for Image {
+    fn from(s: &Still) -> Self {
+        Image { tex: s.tex.clone(), w: s.w, h: s.h, opaque: s.opaque }
+    }
+}
+
+pub struct Sources {
+    audio: Arc<AudioShared>,
+    /// The hidden browser behind web page sources (started on first use).
+    web: Arc<Host>,
+    live: HashMap<SourceId, Runtime>,
+    chat: Vec<live_stream::ChatMessage>,
+    waiting: std::collections::VecDeque<Alert>,
+    alert: Option<(Alert, Instant)>,
+    alert_version: u64,
+    /// How long the current alert stays.
+    alert_time: Duration,
+    /// The current alert's sound in the "Media" channel, when the Desktop channel cannot carry it.
+    alert_sound: Option<AudioPlayer>,
+    pub desktop_heard: bool,
+    /// Sources viewers can see right now: the program scene and the overlay.
+    pub on_air: Vec<SourceId>,
+    viewers: Option<u32>,
+    viewers_version: u64,
+    voice: Vec<voice::Person>,
+}
+
+fn still(device: &ID3D11Device, w: u32, h: u32, bgra: &[u8], opaque: bool) -> Result<Still, String> {
+    if bgra.len() != (w as usize) * (h as usize) * 4 {
+        return Err("bad pixel buffer".into());
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..Default::default()
+    };
+    let data = D3D11_SUBRESOURCE_DATA { pSysMem: bgra.as_ptr() as *const _, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+    let mut tex = None;
+    // SAFETY: `bgra` holds exactly w*h*4 bytes (checked above) and outlives the call.
+    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut tex)) }.map_err(|e| e.to_string())?;
+    Ok(Still { tex: tex.ok_or("no texture")?, w, h, opaque })
+}
+
+fn frame_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..Default::default()
+    };
+    let mut tex = None;
+    // SAFETY: valid descriptor and out pointer.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.map_err(|e| e.to_string())?;
+    tex.ok_or_else(|| "no texture".into())
+}
+
+fn load_image(device: &ID3D11Device, path: &str) -> Result<Still, String> {
+    let mut rgba = image::open(path).map_err(|e| e.to_string())?.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err("image size out of range".into());
+    }
+    for p in rgba.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    still(device, w, h, rgba.as_raw(), false)
+}
+
+fn text_image(device: &ID3D11Device, s: &str, style: &TextStyle) -> Result<Still, String> {
+    let (w, h, px) = text::rasterize(s, style)?;
+    still(device, w, h, &px, false)
+}
+
+fn start_timer(spec: &Countdown) -> Timer {
+    Timer::new(match spec.until {
+        Some((h, m)) => seconds_until(local_seconds(), h, m),
+        None => spec.seconds,
+    })
+}
+
+fn countdown_text(spec: &Countdown, timer: &Timer) -> String {
+    let left = timer.seconds_left();
+    if left == 0 && !spec.end_text.is_empty() { spec.end_text.clone() } else { format_time(left, &spec.format) }
+}
+
+fn find_window<'a>(list: &'a [WindowInfo], title: &str, class: &str, exe: &str) -> Option<&'a WindowInfo> {
+    list.iter()
+        .find(|w| w.exe == exe && w.title == title)
+        .or_else(|| list.iter().find(|w| w.exe == exe && w.class == class))
+}
+
+fn player(audio: &AudioShared, files: Vec<String>, looping: bool) -> Result<AudioPlayer, String> {
+    let (player, feed) = AudioPlayer::start(files, looping)?;
+    audio.play(feed);
+    Ok(player)
+}
+
+fn video(dev: &ID3D11Device, audio: &AudioShared, (decoder, sound): Opened, opaque: bool) -> Result<Kind, String> {
+    let tex = frame_texture(dev, decoder.width, decoder.height)?;
+    let sound = sound.map(|(player, feed)| {
+        audio.play(feed);
+        player
+    });
+    Ok(Kind::Video { decoder, seen: 0, tex, opaque, _sound: sound })
+}
+
+/// Starting FFmpeg and asking it about a file takes long enough to be seen as dropped frames, so it
+/// happens away from the render thread.
+fn open_video(opaque: bool, open: impl FnOnce() -> Result<Opened, String> + Send + 'static) -> Result<Kind, String> {
+    let (tx, ready) = sync_channel(1);
+    std::thread::Builder::new()
+        .name("live-open".into())
+        .spawn(move || {
+            // The source may be gone by now; then this stops what was started.
+            let _ = tx.send(open());
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Kind::Opening { ready, opaque })
+}
+
+fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &SourceKind) -> Kind {
+    let dev = &d3d.device;
+    let made = match spec {
+        SourceKind::WindowCapture { title, class, exe } => match find_window(&enumerate_windows(), title, class, exe) {
+            Some(w) => WindowCapture::start(d3d.clone(), w.hwnd).map(Kind::Capture).map_err(|e| e.to_string()),
+            None => Err("window not open".into()),
+        },
+        SourceKind::MonitorCapture { index } => match enumerate_monitors().get(*index as usize) {
+            Some(m) => WindowCapture::start_monitor(d3d.clone(), m.handle).map(Kind::Capture).map_err(|e| e.to_string()),
+            None => Err("display not connected".into()),
+        },
+        SourceKind::Image { path } => load_image(dev, path).map(Kind::Still),
+        SourceKind::Color { rgba } if rgba.len() == 4 => still(dev, 1, 1, &[rgba[2], rgba[1], rgba[0], rgba[3]], rgba[3] == 255).map(Kind::Still),
+        SourceKind::Text { text, style } => text_image(dev, text, style).map(Kind::Still),
+        SourceKind::Countdown(spec) => {
+            let timer = start_timer(spec);
+            let shown = countdown_text(spec, &timer);
+            text_image(dev, &shown, &spec.style).map(|image| Kind::Countdown { spec: spec.clone(), timer, shown, image, ended: false })
+        }
+        SourceKind::Avatar { .. } => load_avatar(dev, spec),
+        SourceKind::Video { path, looping } => {
+            let (path, looping) = (path.clone(), *looping);
+            open_video(false, move || {
+                let decoder = VideoDecoder::start(&path, looping)?;
+                let sound = has_audio(&path).then(|| AudioPlayer::start(vec![path.clone()], looping)).transpose()?;
+                Ok((decoder, sound))
+            })
+        }
+        SourceKind::Camera { device } => {
+            let device = device.clone();
+            open_video(true, move || VideoDecoder::camera(&device).map(|decoder| (decoder, None)))
+        }
+        SourceKind::Slideshow { files, seconds } => {
+            let images: Vec<Still> = files.iter().filter_map(|f| load_image(dev, f).ok()).collect();
+            if images.is_empty() { Err("none of the pictures could be read".into()) } else { Ok(Kind::Slideshow { images, seconds: (*seconds).max(1) }) }
+        }
+        SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::AppAudio { .. } => Ok(Kind::Sound),
+        SourceKind::MusicPlaylist { files } => player(audio, files.clone(), true).map(|_player| Kind::Music { _player }),
+        SourceKind::Browser { url, width, height, css } => {
+            Page::open(web.clone(), PageSpec { url: url.clone(), width: *width, height: *height, css: css.clone() }).and_then(|page| {
+                let tex = frame_texture(dev, page.width, page.height)?;
+                Ok(Kind::Web { page, seen: 0, tex })
+            })
+        }
+        SourceKind::TwitchChat { width, height, style, empty_image, hide_after } => (!empty_image.is_empty())
+            .then(|| widgets::fitted(empty_image, *width, *height).and_then(|(w, h, px)| still(dev, w, h, &px, false)))
+            .transpose()
+            .and_then(|empty| {
+                let canvas = Still { tex: frame_texture(dev, *width, *height)?, w: *width, h: *height, opaque: false };
+                Ok(Kind::Chat { list: Box::new(chatbox::ChatBox::new(*width, *height, style.clone(), *hide_after)), canvas, image: None, empty })
+            }),
+        SourceKind::Alerts { width, height, style, look } => widgets::Cards::load(look, *width, *height)
+            .map(|cards| Kind::Alerts { version: u64::MAX, image: None, width: *width, height: *height, style: style.clone(), look: look.clone(), cards: Box::new(cards), shot: None }),
+        SourceKind::DiscordVoice { width, height, style } => frame_texture(dev, *width, *height)
+            .map(|tex| Kind::Voice { board: Box::new(voice::Board::new(*width, *height, style.clone())), image: Still { tex, w: *width, h: *height, opaque: false } }),
+        SourceKind::TwitchViewers { width, height, style, hide_empty } => frame_texture(dev, *width, *height).map(|tex| {
+            Kind::Viewers(Box::new(Viewers {
+                style: style.clone(),
+                hide_empty: *hide_empty,
+                version: u64::MAX,
+                pixels: Vec::new(),
+                image: Still { tex, w: *width, h: *height, opaque: false },
+                shown: None,
+                last: Instant::now(),
+            }))
+        }),
+        _ => Err("source type not supported yet".into()),
+    };
+    made.unwrap_or_else(Kind::Failed)
+}
+
+impl Sources {
+    /// `browser_profile` is where the hidden browser keeps its data.
+    pub fn new(browser_profile: std::path::PathBuf, audio: Arc<AudioShared>) -> Self {
+        Self { audio, web: Arc::new(Host::new(browser_profile)), live: HashMap::new(), chat: Vec::new(), waiting: Default::default(), alert: None, alert_version: 0, alert_time: Duration::from_secs(6), alert_sound: None, desktop_heard: true, on_air: Vec::new(), viewers: None, viewers_version: 0, voice: Vec::new() }
+    }
+
+    /// Start sources that are needed, stop the rest, and retry failed ones every 2 s.
+    /// Returns true if any GPU resource was created or destroyed.
+    pub fn sync(&mut self, d3d: &Arc<D3dContext>, wanted: &[(SourceId, SourceKind)]) -> bool {
+        let before = self.live.len();
+        // Sensitivity and movement change without loading the pictures again.
+        for (id, spec) in wanted {
+            let Some(Runtime { kind: Kind::Avatar(a), spec: old, .. }) = self.live.get_mut(id) else { continue };
+            let SourceKind::Avatar { threshold_db, motion, .. } = spec else { continue };
+            let mut same_pictures = old.clone();
+            if let SourceKind::Avatar { threshold_db: t, motion: m, .. } = &mut same_pictures {
+                (*t, *m) = (*threshold_db, *motion);
+            }
+            if same_pictures == *spec {
+                (a.threshold_db, a.strength) = (*threshold_db, *motion as f32 / 100.0);
+                *old = spec.clone();
+            }
+        }
+        self.live.retain(|id, r| {
+            // A camera that stopped delivering is reopened like a failed source.
+            let closed = matches!(&r.kind, Kind::Capture(c) if c.is_closed())
+                || matches!((&r.kind, &r.spec), (Kind::Video { decoder, .. }, SourceKind::Camera { .. }) if decoder.ended() && r.since.elapsed() > Duration::from_secs(2));
+            let retry = matches!(r.kind, Kind::Failed(_)) && r.since.elapsed() > Duration::from_secs(2);
+            !closed && !retry && wanted.iter().any(|(w, spec)| w == id && *spec == r.spec)
+        });
+        let mut changed = self.live.len() != before;
+        for (id, spec) in wanted {
+            if !self.live.contains_key(id) {
+                self.live.insert(*id, Runtime { kind: create(d3d, &self.web, &self.audio, spec), spec: spec.clone(), since: Instant::now() });
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Newest chat messages, for the on-screen chat source.
+    pub fn set_chat(&mut self, messages: &[live_stream::ChatMessage]) {
+        self.chat = messages[messages.len().saturating_sub(CHAT_KEPT)..].to_vec();
+    }
+
+    pub fn set_voice(&mut self, people: Vec<voice::Person>) {
+        self.voice = people;
+    }
+
+    pub fn set_viewers(&mut self, viewers: Option<u32>) {
+        if viewers != self.viewers {
+            self.viewers = viewers;
+            self.viewers_version += 1;
+        }
+    }
+
+    pub fn push_alert(&mut self, alert: Alert) {
+        self.waiting.push_back(alert);
+        if self.waiting.len() > ALERTS_QUEUED {
+            self.waiting.pop_front();
+        }
+    }
+
+    pub fn control_countdown(&mut self, source: SourceId, action: CountdownAction) {
+        if let Some(Runtime { kind: Kind::Countdown { spec, timer, ended, .. }, .. }) = self.live.get_mut(&source) {
+            match action {
+                CountdownAction::Toggle => timer.toggle(),
+                CountdownAction::Reset => *timer = start_timer(spec),
+                CountdownAction::Add(s) => timer.add(s),
+            }
+            *ended = false;
+        }
+    }
+
+    pub fn countdowns(&self) -> Vec<CountdownStatus> {
+        self.live
+            .iter()
+            .filter_map(|(id, r)| match &r.kind {
+                Kind::Countdown { timer, .. } => Some(CountdownStatus { source: *id, seconds_left: timer.seconds_left(), running: timer.running() }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Put an alert on screen, with the length and sound of the alerts source. It is silent when
+    /// no alerts source is on air.
+    fn start_alert(&mut self, alert: Alert) {
+        let look_of = |r: &Runtime| match &r.kind {
+            Kind::Alerts { look, .. } => Some(look.clone()),
+            _ => None,
+        };
+        let heard = self.on_air.iter().filter_map(|id| self.live.get(id)).find_map(look_of);
+        let audible = heard.is_some();
+        let look = heard.or_else(|| self.live.values().find_map(look_of)).unwrap_or_default();
+        self.alert_time = Duration::from_secs(look.seconds.clamp(1, 60) as u64);
+        self.alert_sound = None;
+        if audible && !look.sound.is_empty() {
+            play_here(&look.sound);
+            if !self.desktop_heard {
+                self.alert_sound = player(&self.audio, vec![look.sound], false).ok();
+            }
+        }
+        self.alert = Some((alert, Instant::now()));
+        self.alert_version += 1;
+    }
+
+    /// Advance time- and audio-driven sources. Returns the scene a countdown that just ended asks for.
+    pub fn tick(&mut self, d3d: &Arc<D3dContext>, mic_db: Option<f32>) -> Option<SceneId> {
+        let mut next_scene = None;
+        if self.alert.as_ref().is_some_and(|(_, since)| since.elapsed() >= self.alert_time) {
+            self.alert = None;
+            self.alert_version += 1;
+        }
+        if self.alert.is_none() {
+            if let Some(next) = self.waiting.pop_front() {
+                self.start_alert(next);
+            }
+        }
+        for r in self.live.values_mut() {
+            if let Kind::Opening { ready, opaque } = &r.kind {
+                let opened = match ready.try_recv() {
+                    Ok(result) => result,
+                    Err(TryRecvError::Empty) => continue,
+                    Err(TryRecvError::Disconnected) => Err("could not open the video".into()),
+                };
+                let opaque = *opaque;
+                r.kind = opened.and_then(|o| video(&d3d.device, &self.audio, o, opaque)).unwrap_or_else(Kind::Failed);
+                r.since = Instant::now();
+            }
+            match &mut r.kind {
+                Kind::Countdown { spec, timer, shown, image, ended } => {
+                    let now = countdown_text(spec, timer);
+                    if now != *shown {
+                        if let Ok(next) = text_image(&d3d.device, &now, &spec.style) {
+                            (*image, *shown) = (next, now);
+                        }
+                    }
+                    if !*ended && timer.seconds_left() == 0 {
+                        *ended = true;
+                        next_scene = spec.next_scene.or(next_scene);
+                    }
+                }
+                Kind::Chat { list, canvas, image, empty } => {
+                    if empty.is_some() && list.nothing_to_show(&self.chat) {
+                        list.forget();
+                        *image = empty.clone();
+                    } else if let Some(px) = list.draw(&self.chat) {
+                        // SAFETY: the box draws width*height*4 bytes, matching the texture.
+                        unsafe { d3d.context.UpdateSubresource(&canvas.tex, 0, None, px.as_ptr() as *const _, canvas.w * 4, 0) };
+                        *image = Some(canvas.clone());
+                    }
+                }
+                Kind::Alerts { version, image, width, height, style, look, cards, shot } => {
+                    if *version != self.alert_version {
+                        *version = self.alert_version;
+                        *shot = self.alert.as_ref().and_then(|(a, _)| widgets::alert(a, cards, look, style, *width, *height).ok());
+                        *image = shot.as_ref().and_then(|_| frame_texture(&d3d.device, *width, *height).ok()).map(|tex| Still { tex, w: *width, h: *height, opaque: false });
+                    }
+                    // Redrawn every frame while an alert is on screen.
+                    if let (Some(shot), Some(image), Some((_, since))) = (shot, image, &self.alert) {
+                        let px = widgets::frame(shot, since.elapsed().as_secs_f32(), self.alert_time.as_secs_f32());
+                        // SAFETY: the frame holds width*height*4 bytes, matching the texture.
+                        unsafe { d3d.context.UpdateSubresource(&image.tex, 0, None, px.as_ptr() as *const _, *width * 4, 0) };
+                    }
+                }
+                Kind::Voice { board, image } => {
+                    if let Some(px) = board.draw(&self.voice) {
+                        // SAFETY: the board draws width*height*4 bytes, matching the texture.
+                        unsafe { d3d.context.UpdateSubresource(&image.tex, 0, None, px.as_ptr() as *const _, image.w * 4, 0) };
+                    }
+                }
+                Kind::Viewers(v) => v.tick(&d3d.context, self.viewers, self.viewers_version),
+                Kind::Video { decoder, seen, tex, .. } => {
+                    let width = decoder.width;
+                    // SAFETY: the frame holds width*height*4 bytes, matching the texture.
+                    decoder.read_new(seen, |px| unsafe { d3d.context.UpdateSubresource(&*tex, 0, None, px.as_ptr() as *const _, width * 4, 0) });
+                }
+                Kind::Web { page, seen, tex } => {
+                    let width = page.width;
+                    // SAFETY: the page delivers width*height*4 bytes, matching the texture.
+                    page.read_new(seen, |px| unsafe { d3d.context.UpdateSubresource(&*tex, 0, None, px.as_ptr() as *const _, width * 4, 0) });
+                }
+                Kind::Avatar(a) => {
+                    let dt = a.last.elapsed().as_secs_f32();
+                    a.last = Instant::now();
+                    (a.face, a.motion) = a.animator.step(dt, mic_db, a.threshold_db, a.mouths.len(), a.strength);
+                }
+                _ => {}
+            }
+        }
+        next_scene
+    }
+
+    pub fn image(&self, id: SourceId) -> Option<Image> {
+        match &self.live.get(&id)?.kind {
+            Kind::Capture(c) => c.latest().map(|(tex, i)| Image { tex, w: i.width, h: i.height, opaque: true }),
+            Kind::Still(s) => Some(s.into()),
+            Kind::Countdown { image, .. } => Some(image.into()),
+            // Nothing to show until the first frame has arrived.
+            Kind::Video { decoder, seen, tex, opaque, .. } => (*seen > 0).then(|| Image { tex: tex.clone(), w: decoder.width, h: decoder.height, opaque: *opaque }),
+            Kind::Slideshow { images, seconds } => {
+                let shown = (self.live[&id].since.elapsed().as_secs() / *seconds as u64) as usize % images.len();
+                Some((&images[shown]).into())
+            }
+            Kind::Sound | Kind::Music { .. } | Kind::Opening { .. } => None,
+            Kind::Web { page, seen, tex } => (*seen > 0).then(|| Image { tex: tex.clone(), w: page.width, h: page.height, opaque: false }),
+            Kind::Chat { image, .. } | Kind::Alerts { image, .. } => image.as_ref().map(Into::into),
+            // A fresh texture holds nothing until the first tick has drawn on it.
+            Kind::Viewers(v) => v.shown.map(|_| (&v.image).into()),
+            Kind::Avatar(a) => Some(a.picture().into()),
+            Kind::Voice { image, .. } => Some(image.into()),
+            Kind::Failed(_) => None,
+        }
+    }
+
+    /// Whether the source is loaded enough to be cut to. A failed one counts: it will not get
+    /// better by waiting.
+    pub fn ready(&self, id: SourceId) -> bool {
+        self.live.get(&id).is_some_and(|r| match &r.kind {
+            Kind::Opening { .. } => false,
+            Kind::Capture(c) => c.latest().is_some(),
+            Kind::Video { seen, .. } | Kind::Web { seen, .. } => *seen > 0,
+            Kind::Chat { image, .. } => image.is_some(),
+            Kind::Viewers(v) => v.shown.is_some(),
+            _ => true,
+        })
+    }
+
+    /// How an animated source is moved this frame.
+    pub fn motion(&self, id: SourceId) -> Option<Motion> {
+        match &self.live.get(&id)?.kind {
+            Kind::Avatar(a) => Some(a.motion),
+            Kind::Alerts { .. } => self.alert.as_ref().map(|(_, since)| widgets::motion(since.elapsed().as_secs_f32(), self.alert_time.as_secs_f32())),
+            _ => None,
+        }
+    }
+
+    pub fn captured_frames(&self) -> Option<u64> {
+        self.live
+            .values()
+            .filter_map(|r| match &r.kind {
+                Kind::Capture(c) => Some(c.stats.frames.load(std::sync::atomic::Ordering::Relaxed)),
+                _ => None,
+            })
+            .max()
+    }
+
+    pub fn status(&self) -> Vec<SourceStatus> {
+        self.live
+            .keys()
+            .map(|id| {
+                let error = match &self.live[id].kind {
+                    Kind::Failed(e) => Some(e.clone()),
+                    Kind::Web { page, .. } => page.error(),
+                    _ => None,
+                };
+                SourceStatus { source: *id, size: self.image(*id).map(|i| (i.w, i.h)), error }
+            })
+            .collect()
+    }
+}

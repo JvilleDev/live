@@ -1,0 +1,23 @@
+[package]
+name = "live-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+live-core.workspace = true
+live-scene.workspace = true
+live-engine.workspace = true
+image.workspace = true
+futures = "0.3"
+gpui-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+live-capture.workspace = true
+live-mcp.workspace = true
+native-tls = "0.2"
+semver = "1"
+sha2 = "0.10"
+ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
+uuid.workspace = true

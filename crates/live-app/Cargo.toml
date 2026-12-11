@@ -1,0 +1,17 @@
+[package]
+name = "live-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "live"
+path = "src/main.rs"
+
+[dependencies]
+live-ui.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+embed-resource = "3"

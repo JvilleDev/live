@@ -1,0 +1,5 @@
+[toolchain]
+# GPUI and windows-rs link against the Windows SDK: the MSVC host toolchain is required.
+channel = "stable-x86_64-pc-windows-msvc"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

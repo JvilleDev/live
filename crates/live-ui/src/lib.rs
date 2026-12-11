@@ -1,0 +1,20 @@
+//! Native UI: docking workspace built on gpui-kit / gpui-component's dock system.
+//!
+//! The UI is a view over the engine. Nothing here owns capture, composition or output, so closing
+//! or rearranging panels cannot interrupt a stream.
+
+mod add_source;
+mod components;
+mod dialogs;
+mod menu;
+mod modal;
+mod moderation;
+mod library;
+mod panels;
+mod preview;
+mod settings;
+mod theme;
+mod updates;
+mod workspace;
+
+pub use workspace::run;
