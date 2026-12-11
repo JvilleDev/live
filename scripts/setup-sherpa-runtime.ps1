@@ -16,12 +16,21 @@ if (!(Test-Runtime $lib)) {
     New-Item -ItemType Directory -Path $staging | Out-Null
     try {
         $archive = Join-Path $staging "$package.tar.bz2"
-        curl.exe --fail --silent --show-error --location "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/$package.tar.bz2" --output $archive
+        Write-Host "Downloading $package"
+        curl.exe --fail --silent --show-error --location --max-time 600 "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/$package.tar.bz2" --output $archive
         if ($LASTEXITCODE -ne 0) { throw 'Could not download the Sherpa ONNX /MD package.' }
         if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -cne $sha256) {
             throw 'The Sherpa ONNX /MD package checksum did not match.'
         }
-        tar.exe -xf $archive -C $staging
+        Write-Host "Extracting $package"
+        # The tar of the GitHub Windows runners hangs on bzip2; 7-Zip, which they carry, does not.
+        $sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+        if ($sevenZip) {
+            & $sevenZip x $archive "-o$staging" -y -bso0 -bsp0
+            if ($LASTEXITCODE -eq 0) { & $sevenZip x (Join-Path $staging "$package.tar") "-o$staging" -y -bso0 -bsp0 }
+        } else {
+            tar.exe -xf $archive -C $staging
+        }
         $extracted = Join-Path $staging $package
         if ($LASTEXITCODE -ne 0 -or !(Test-Runtime (Join-Path $extracted 'lib'))) {
             throw 'The Sherpa ONNX /MD archive is missing its libraries.'

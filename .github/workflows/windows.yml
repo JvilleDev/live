@@ -16,6 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Set up the MSVC speech runtime
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $lib = & ./scripts/setup-sherpa-runtime.ps1
@@ -35,6 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Set up the MSVC speech runtime
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $lib = & ./scripts/setup-sherpa-runtime.ps1
