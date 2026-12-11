@@ -1,5 +1,8 @@
 use crate::components::{AMBER, LINE, TEXT, chip, icon, muted_text};
-use gpui_kit::{App, Context, Div, Entity, PathBuilder, Window, canvas, div, point, prelude::*, px, rgb};
+use gpui_kit::{
+    App, Context, Div, Entity, MouseButton, PathBuilder, Window, canvas, div, point, prelude::*,
+    px, rgb,
+};
 use live_engine::{Engine, StreamState};
 use semver::Version;
 use serde::Deserialize;
@@ -10,7 +13,11 @@ use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
     process::Command,
-    sync::{Arc, atomic::{AtomicU64, Ordering}, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 use uuid::Uuid;
@@ -59,12 +66,19 @@ pub(crate) struct Updates {
 impl Updates {
     pub fn new(engine: Arc<Engine>, cx: &mut Context<Self>) -> Self {
         std::thread::spawn(clean_cache);
-        let mut this = Self { engine, state: State::Current, error: None };
+        let mut this = Self {
+            engine,
+            state: State::Current,
+            error: None,
+        };
         this.check(cx);
         this
     }
 
     fn check(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.state, State::Current | State::Failed(_)) {
+            return;
+        }
         self.state = State::Checking;
         self.error = None;
         cx.spawn(async move |this, cx| {
@@ -77,11 +91,16 @@ impl Updates {
                 };
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
     fn download(&mut self, update: Update, cx: &mut Context<Self>) {
+        if !matches!(&self.state, State::Available(available) if available.version == update.version)
+        {
+            return;
+        }
         let bytes = Arc::new(AtomicU64::new(0));
         self.state = State::Downloading(update.clone(), bytes.clone());
         self.error = None;
@@ -95,36 +114,52 @@ impl Updates {
                 let result = match receive.try_recv() {
                     Ok(result) => Some(result),
                     Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) => Some(Err("La descarga se interrumpió.".into())),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("La descarga se interrumpió.".into()))
+                    }
                 };
                 let done = result.is_some();
                 let update = update.clone();
-                if this.update(cx, move |this, cx| {
-                    if let Some(result) = result {
-                        this.state = match result {
-                            Ok(path) => State::Ready(update, path),
-                            Err(error) => {
-                                this.error = Some(error);
-                                State::Available(update)
-                            }
-                        };
-                    }
-                    cx.notify();
-                }).is_err() || done {
+                if this
+                    .update(cx, move |this, cx| {
+                        if let Some(result) = result {
+                            this.state = match result {
+                                Ok(path) => State::Ready(update, path),
+                                Err(error) => {
+                                    this.error = Some(error);
+                                    State::Available(update)
+                                }
+                            };
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                    || done
+                {
                     break;
                 }
-                cx.background_executor().timer(Duration::from_millis(100)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
             }
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
     fn outputting(&self) -> bool {
         let snapshot = self.engine.snapshot();
-        snapshot.recording.is_some() || matches!(snapshot.stream, StreamState::Live | StreamState::Connecting | StreamState::Reconnecting)
+        snapshot.recording.is_some()
+            || matches!(
+                snapshot.stream,
+                StreamState::Live | StreamState::Connecting | StreamState::Reconnecting
+            )
     }
 
     fn install(&mut self, update: Update, path: PathBuf, cx: &mut Context<Self>) {
+        if !matches!(&self.state, State::Ready(_, ready) if *ready == path) {
+            return;
+        }
         if self.outputting() {
             self.error = Some("Detén la transmisión y la grabación antes de actualizar.".into());
             cx.notify();
@@ -135,29 +170,40 @@ impl Updates {
         let check_path = path.clone();
         let check_update = update.clone();
         cx.spawn(async move |this, cx| {
-            let verified = cx.background_executor().spawn(async move {
-                let result = (|| -> std::io::Result<bool> {
-                    let file = File::open(&check_path)?;
-                    let mut digest = Sha256::new();
-                    let bytes = std::io::copy(&mut file.take(check_update.size + 1), &mut digest)?;
-                    Ok(bytes == check_update.size && format!("{:x}", digest.finalize()) == check_update.sha256)
-                })();
-                if !matches!(result, Ok(true)) {
-                    let _ = fs::remove_file(check_path);
-                }
-                matches!(result, Ok(true))
-            }).await;
+            let verified = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = (|| -> std::io::Result<bool> {
+                        let file = File::open(&check_path)?;
+                        let mut digest = Sha256::new();
+                        let bytes =
+                            std::io::copy(&mut file.take(check_update.size + 1), &mut digest)?;
+                        Ok(bytes == check_update.size
+                            && format!("{:x}", digest.finalize()) == check_update.sha256)
+                    })();
+                    if !matches!(result, Ok(true)) {
+                        let _ = fs::remove_file(check_path);
+                    }
+                    matches!(result, Ok(true))
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if !verified {
                     this.state = State::Available(update);
-                    this.error = Some("El instalador cambió después de la descarga. Descárgalo de nuevo.".into());
+                    this.error = Some(
+                        "El instalador cambió después de la descarga. Descárgalo de nuevo.".into(),
+                    );
                 } else if this.outputting() {
                     this.state = State::Ready(update, path);
-                    this.error = Some("Detén la transmisión y la grabación antes de actualizar.".into());
+                    this.error =
+                        Some("Detén la transmisión y la grabación antes de actualizar.".into());
                 } else {
                     let result = std::env::current_exe().and_then(|exe| {
-                        Command::new(&path).arg("--update").arg(exe)
-                            .creation_flags(CREATE_NO_WINDOW).spawn()
+                        Command::new(&path)
+                            .arg("--update")
+                            .arg(exe)
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn()
                     });
                     match result {
                         Ok(_) => cx.quit(),
@@ -169,104 +215,198 @@ impl Updates {
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
     pub fn controls(entity: &Entity<Self>, compact: bool, cx: &App) -> Option<Div> {
         let this = entity.read(cx);
-        let row = div().flex().flex_shrink_0().items_center().gap(px(6.)).whitespace_nowrap();
+        let row = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.))
+            .whitespace_nowrap();
+        let action = |id, label: String| {
+            let button = chip(id, label);
+            if compact {
+                button
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            } else {
+                button
+            }
+        };
         let row = match &this.state {
             State::Checking if !compact => row.child(muted_text("Comprobando…")),
             State::Installing => row.child(muted_text("Preparando instalación…")),
             State::Current | State::Failed(_) if !compact => {
                 let target = entity.clone();
-                let label = if matches!(this.state, State::Failed(_)) { "Volver a comprobar" } else { "Comprobar actualizaciones" };
-                row.child(chip("update-check", label).on_click(move |_, _, cx| target.update(cx, |this, cx| this.check(cx))))
+                let label = if matches!(this.state, State::Failed(_)) {
+                    "Volver a comprobar"
+                } else {
+                    "Comprobar actualizaciones"
+                };
+                row.child(
+                    action("update-check", label.into())
+                        .on_click(move |_, _, cx| target.update(cx, |this, cx| this.check(cx))),
+                )
             }
             State::Available(update) => {
                 let target = entity.clone();
                 let update = update.clone();
-                row.child(chip("update-download", format!("Descargar v{}", update.version))
-                    .child(icon("download")).on_click(move |_, _, cx| target.update(cx, |this, cx| this.download(update.clone(), cx))))
+                let label = if compact {
+                    "Actualizar".into()
+                } else {
+                    format!("Descargar v{}", update.version)
+                };
+                row.child(
+                    action("update-download", label)
+                        .child(icon("download"))
+                        .on_click(move |_, _, cx| {
+                            target.update(cx, |this, cx| this.download(update.clone(), cx))
+                        }),
+                )
             }
             State::Downloading(update, bytes) => {
                 let progress = (bytes.load(Ordering::Relaxed) as f32 / update.size as f32).min(1.0);
-                row.child(progress_ring(progress)).child(format!("{:.0}%", progress * 100.0))
+                row.child(progress_ring(progress))
+                    .child(format!("{:.0}%", progress * 100.0))
             }
             State::Ready(update, path) => {
                 let target = entity.clone();
                 let update = update.clone();
                 let path = path.clone();
-                row.child(chip("update-install", format!("Instalar v{}", update.version))
-                    .child(icon("circle-arrow-up")).on_click(move |_, _, cx| target.update(cx, |this, cx| this.install(update.clone(), path.clone(), cx))))
+                let label = if compact {
+                    "Instalar".into()
+                } else {
+                    format!("Instalar v{}", update.version)
+                };
+                row.child(
+                    action("update-install", label)
+                        .child(icon("circle-arrow-up"))
+                        .on_click(move |_, _, cx| {
+                            target.update(cx, |this, cx| {
+                                this.install(update.clone(), path.clone(), cx)
+                            })
+                        }),
+                )
             }
             _ => return None,
         };
-        let error = this.error.as_deref().or(match &this.state { State::Failed(error) => Some(error.as_str()), _ => None });
+        let error = this.error.as_deref().or(match &this.state {
+            State::Failed(error) => Some(error.as_str()),
+            _ => None,
+        });
         if let Some(error) = error {
             if compact {
                 return Some(row.child(icon("triangle-alert").text_color(rgb(AMBER))));
             }
-            return Some(div().flex().flex_col().items_end().gap(px(4.)).child(row)
-                .child(div().text_color(rgb(AMBER)).child(error.to_owned())));
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(4.))
+                    .child(row)
+                    .child(div().text_color(rgb(AMBER)).child(error.to_owned())),
+            );
         }
         Some(row)
     }
 }
 
 fn progress_ring(progress: f32) -> impl IntoElement {
-    canvas(|_, _, _| (), move |bounds, _, window: &mut Window, _| {
-        let center = bounds.center();
-        for (fraction, color) in [(1.0, LINE), (progress, TEXT)] {
-            let steps = (fraction * 48.0).ceil() as u32;
-            if steps == 0 {
-                continue;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window: &mut Window, _| {
+            let center = bounds.center();
+            for (fraction, color) in [(1.0, LINE), (progress, TEXT)] {
+                let steps = (fraction * 48.0).ceil() as u32;
+                if steps == 0 {
+                    continue;
+                }
+                let mut arc = PathBuilder::stroke(px(2.));
+                for i in 0..=steps {
+                    let angle = std::f32::consts::TAU * fraction * i as f32 / steps as f32;
+                    let at = point(
+                        center.x + px(7. * angle.sin()),
+                        center.y - px(7. * angle.cos()),
+                    );
+                    if i == 0 {
+                        arc.move_to(at);
+                    } else {
+                        arc.line_to(at);
+                    }
+                }
+                if let Ok(path) = arc.build() {
+                    window.paint_path(path, rgb(color));
+                }
             }
-            let mut arc = PathBuilder::stroke(px(2.));
-            for i in 0..=steps {
-                let angle = std::f32::consts::TAU * fraction * i as f32 / steps as f32;
-                let at = point(center.x + px(7. * angle.sin()), center.y - px(7. * angle.cos()));
-                if i == 0 { arc.move_to(at); } else { arc.line_to(at); }
-            }
-            if let Ok(path) = arc.build() {
-                window.paint_path(path, rgb(color));
-            }
-        }
-    }).size(px(18.))
+        },
+    )
+    .size(px(18.))
 }
 
 fn agent(timeout: Duration) -> Result<ureq::Agent, String> {
     let tls = native_tls::TlsConnector::new().map_err(|error| error.to_string())?;
-    Ok(ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).timeout(timeout)
-        .timeout_connect(Duration::from_secs(10)).user_agent(concat!("Live/", env!("CARGO_PKG_VERSION"))).build())
+    Ok(ureq::AgentBuilder::new()
+        .tls_connector(Arc::new(tls))
+        .timeout(timeout)
+        .timeout_connect(Duration::from_secs(10))
+        .user_agent(concat!("Live/", env!("CARGO_PKG_VERSION")))
+        .build())
 }
 
 fn latest() -> Result<Option<Update>, String> {
     let response = agent(Duration::from_secs(15))?
-        .get(&format!("https://api.github.com/repos/{REPO}/releases/latest"))
-        .set("Accept", "application/vnd.github+json").call();
+        .get(&format!(
+            "https://api.github.com/repos/{REPO}/releases/latest"
+        ))
+        .set("Accept", "application/vnd.github+json")
+        .call();
     let release: Release = match response {
-        Ok(response) => response.into_json().map_err(|_| "GitHub devolvió una versión ilegible.")?,
+        Ok(response) => response
+            .into_json()
+            .map_err(|_| "GitHub devolvió una versión ilegible.")?,
         Err(ureq::Error::Status(404, _)) => return Ok(None),
         Err(error) => return Err(format!("No se pudo comprobar la actualización: {error}")),
     };
-    let tag = release.tag_name.strip_prefix('v').ok_or("La etiqueta de GitHub no tiene el formato vX.Y.Z.")?;
-    let version = Version::parse(tag).map_err(|_| "La versión publicada en GitHub no es válida.")?;
+    let tag = release
+        .tag_name
+        .strip_prefix('v')
+        .ok_or("La etiqueta de GitHub no tiene el formato vX.Y.Z.")?;
+    let version =
+        Version::parse(tag).map_err(|_| "La versión publicada en GitHub no es válida.")?;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo package version");
     if !version.pre.is_empty() || !version.build.is_empty() || version <= current {
         return Ok(None);
     }
-    let asset = release.assets.into_iter().find(|asset| asset.name == INSTALLER && (1..=MAX_SIZE).contains(&asset.size))
+    let asset = release
+        .assets
+        .into_iter()
+        .find(|asset| asset.name == INSTALLER && (1..=MAX_SIZE).contains(&asset.size))
         .ok_or("La versión publicada no tiene un instalador válido para Windows x64.")?;
-    let sha256 = asset.digest.as_deref().and_then(|digest| digest.strip_prefix("sha256:"))
+    let sha256 = asset
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
         .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or("GitHub no publicó la suma SHA-256 del instalador.")?;
-    Ok(Some(Update { version, size: asset.size, sha256: sha256.to_ascii_lowercase() }))
+    Ok(Some(Update {
+        version,
+        size: asset.size,
+        sha256: sha256.to_ascii_lowercase(),
+    }))
 }
 
 fn cache() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Live").join("updates"))
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("Live")
+            .join("updates"),
+    )
 }
 
 fn download(update: &Update, progress: &AtomicU64) -> Result<PathBuf, String> {
@@ -276,17 +416,28 @@ fn download(update: &Update, progress: &AtomicU64) -> Result<PathBuf, String> {
     let exe = cache.join(format!("{id}.exe"));
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         fs::create_dir_all(&cache)?;
-        let url = format!("https://github.com/{REPO}/releases/download/v{}/{INSTALLER}", update.version);
-        let mut reader = agent(Duration::from_secs(600))?.get(&url).call()?.into_reader().take(update.size + 1);
+        let url = format!(
+            "https://github.com/{REPO}/releases/download/v{}/{INSTALLER}",
+            update.version
+        );
+        let mut reader = agent(Duration::from_secs(600))?
+            .get(&url)
+            .call()?
+            .into_reader()
+            .take(update.size + 1);
         let mut file = File::options().write(true).create_new(true).open(&part)?;
         let mut digest = Sha256::new();
         let mut bytes = 0;
         let mut buffer = vec![0; 64 * 1024];
         loop {
             let len = reader.read(&mut buffer)?;
-            if len == 0 { break; }
+            if len == 0 {
+                break;
+            }
             bytes += len as u64;
-            if bytes > update.size { return Err("El instalador excede el tamaño publicado.".into()); }
+            if bytes > update.size {
+                return Err("El instalador excede el tamaño publicado.".into());
+            }
             file.write_all(&buffer[..len])?;
             digest.update(&buffer[..len]);
             progress.store(bytes, Ordering::Relaxed);
@@ -325,10 +476,19 @@ fn clean_cache() {
     if let Ok(entries) = fs::read_dir(cache) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if matches!(path.extension().and_then(|ext| ext.to_str()), Some("part" | "exe"))
-                && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| Uuid::parse_str(stem).is_ok())
-                && entry.metadata().and_then(|metadata| metadata.modified()).ok()
-                    .and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age >= Duration::from_secs(7 * 86400))
+            if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("part" | "exe")
+            ) && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| Uuid::parse_str(stem).is_ok())
+                && entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= Duration::from_secs(7 * 86400))
             {
                 let _ = fs::remove_file(path);
             }
