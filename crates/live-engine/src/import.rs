@@ -422,12 +422,14 @@ mod tests {
         assert_eq!(count.next_scene, s.collection.scenes.iter().find(|x| x.name == "Chat part").map(|x| x.id));
         assert_eq!(s.collection.scenes.len(), 2);
         assert_eq!(s.active().name, "Game");
-        let first = &s.active().items[0];
+        // Audio sources sit at the bottom of the scene; what is drawn follows in OBS's order.
+        let drawn: Vec<_> = s.active().items.iter().filter(|i| !s.collection.sources[&i.source].kind.is_audio()).collect();
+        let first = drawn[0];
         assert_eq!((first.transform.x, first.transform.scale_x, first.transform.crop.left), (10.0, 0.5, 4));
         assert!(first.transform.native_scale);
         assert_eq!(s.collection.sources[&first.source].kind, SourceKind::WindowCapture { title: "A:B".into(), class: "Cls".into(), exe: "game.exe".into() });
-        assert!(matches!(s.collection.sources[&s.active().items[1].source].kind, SourceKind::NestedScene { .. }));
-        assert!(!s.active().items[1].visible);
+        assert!(matches!(s.collection.sources[&drawn[1].source].kind, SourceKind::NestedScene { .. }));
+        assert!(!drawn[1].visible);
         assert!(s.collection.sources.values().any(|x| x.kind == SourceKind::Color { rgba: vec![0x1e, 0x1f, 0x24, 0xff] }));
         assert!(s.mic_filters.compressor && s.transition.duration_ms == 400);
         assert!(r.notes.iter().any(|n| n.contains("Web chat")) && !r.notes.iter().any(|n| n.contains("secret-token")));
