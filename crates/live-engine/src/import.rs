@@ -128,6 +128,7 @@ fn convert(source: &Value, scenes: &HashMap<&str, SceneId>, report: &mut ImportR
                     talking_blinks: files(&["path_talk_1_blink", "path_talk_2_blink", "path_talk_3_blink"]),
                     happy: text(s, "path_action").to_string(),
                     motion: 100,
+                    microphone: None,
                 }
             })
         }

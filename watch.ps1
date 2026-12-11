@@ -13,6 +13,7 @@ param([switch]$Release)
 
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+$env:SHERPA_ONNX_LIB_DIR = & (Join-Path $PSScriptRoot 'scripts\setup-sherpa-runtime.ps1')
 
 $profileDir = if ($Release) { 'release' } else { 'debug' }
 $built = Join-Path $PSScriptRoot "target\$profileDir\live.exe"

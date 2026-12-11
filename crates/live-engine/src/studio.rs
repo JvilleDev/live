@@ -675,8 +675,10 @@ fn validate(kind: &SourceKind) -> Result<(), String> {
         SourceKind::Image { path } => !path.is_empty(),
         SourceKind::Video { path, .. } => !path.is_empty(),
         SourceKind::Camera { device } => !device.is_empty() && device.len() <= 300 && !device.contains(['"', ':']),
+        SourceKind::ExternalCam { token, tune } => live_cam::valid_token(token) && tune.settings.len() <= 20 && tune.settings.values().all(|v| v.is_finite()),
         SourceKind::Slideshow { files, seconds } => (1..=100).contains(&files.len()) && (1..=3600).contains(seconds),
         SourceKind::AudioInput { device } | SourceKind::AudioOutput { device } => device.len() <= 512,
+        SourceKind::LiveCaptions { microphone, .. } => !microphone.is_empty() && microphone.len() <= 512,
         SourceKind::AppAudio { exe } => !exe.trim().is_empty() && exe.len() <= 260 && !exe.contains(['/', '\\']),
         SourceKind::MusicPlaylist { files } => (1..=500).contains(&files.len()),
         SourceKind::Color { rgba } => rgba.len() == 4,
@@ -688,8 +690,9 @@ fn validate(kind: &SourceKind) -> Result<(), String> {
                 && c.end_text.len() <= 200
                 && valid_style(&c.style)
         }
-        SourceKind::Avatar { idle, talking, threshold_db, mouths, talking_blinks, motion, .. } => {
+        SourceKind::Avatar { idle, talking, threshold_db, mouths, talking_blinks, motion, microphone, .. } => {
             !idle.is_empty() && !talking.is_empty() && (-90.0..=0.0).contains(threshold_db) && mouths.len() <= 12 && talking_blinks.len() <= 13 && *motion <= 300
+                && microphone.as_ref().is_none_or(|id| !id.is_empty() && id.len() <= 512)
         }
         _ => return Err("this source type is not implemented yet".into()),
     };

@@ -6,6 +6,7 @@ use crate::{
     countdown::{Timer, format_time, local_seconds, seconds_until},
     media::{AudioPlayer, Feed, has_audio, play_here},
     snapshot::{CountdownAction, CountdownStatus, SourceStatus},
+    speech,
     text,
     video::VideoDecoder,
     voice,
@@ -14,7 +15,7 @@ use crate::{
 };
 use live_web::{Host, Page, PageSpec};
 use live_capture::{D3dContext, WindowCapture, WindowInfo, enumerate_monitors, enumerate_windows};
-use live_scene::{AlertLook, Countdown, SceneId, SourceId, SourceKind, TextStyle};
+use live_scene::{AlertLook, CameraTune, Countdown, SceneId, SourceId, SourceKind, TextStyle};
 use live_twitch::Alert;
 use std::{
     collections::HashMap,
@@ -51,6 +52,7 @@ enum Kind {
     Still(Still),
     Countdown { spec: Countdown, timer: Timer, shown: String, image: Still, ended: bool },
     Avatar(Box<Avatar>),
+    Captions(Box<CaptionBubble>),
     /// Shows `Sources::chat`, or the `empty` picture while there are no messages.
     Chat { list: Box<chatbox::ChatBox>, canvas: Still, image: Option<Still>, empty: Option<Still> },
     /// Shows `Sources::alert`; the version tells which one it was drawn for.
@@ -67,7 +69,130 @@ enum Kind {
     /// A playlist has no picture.
     Music { _player: AudioPlayer },
     Web { page: Page, seen: u64, tex: ID3D11Texture2D },
+    /// A phone's camera; `image` is sized to the pictures it sends.
+    Phone { camera: live_cam::Camera, seen: u64, image: Option<Still> },
     Failed(String),
+}
+
+struct CaptionBubble {
+    listener: speech::Listener,
+    shown: String,
+    image: Option<Still>,
+    pixels: Vec<u8>,
+    settled: Option<text::Bitmap>,
+    scratch: Vec<u8>,
+    updated: Instant,
+    last_tick: Instant,
+    visibility: f32,
+    leaving: bool,
+    needs_upload: bool,
+}
+
+impl CaptionBubble {
+    const WORD_TIME: Duration = Duration::from_millis(95);
+
+    fn new(listener: speech::Listener) -> Self {
+        let now = Instant::now();
+        Self { listener, shown: String::new(), image: None, pixels: Vec::new(), settled: None, scratch: Vec::new(),
+            updated: now, last_tick: now, visibility: 0., leaving: false, needs_upload: false }
+    }
+
+    fn tick(&mut self, d3d: &D3dContext) {
+        let now = Instant::now();
+        let dt = (now - self.last_tick).as_secs_f32().min(0.05);
+        self.last_tick = now;
+        let caption = self.listener.caption();
+        self.leaving = caption.is_empty();
+        if self.leaving {
+            self.visibility = (self.visibility - dt / 0.22).max(0.);
+            if self.visibility == 0. {
+                self.image = None;
+                self.shown.clear();
+                self.settled = None;
+                self.needs_upload = false;
+                return;
+            }
+        } else {
+            self.visibility = (self.visibility + dt / 0.28).min(1.);
+            if self.shown != caption && (self.shown.is_empty() || now - self.updated >= Self::WORD_TIME) {
+                let (settled, next) = next_caption_word(&self.shown, &caption);
+                if let Ok((w, h, pixels)) = speech::bubble(&next) {
+                    let image = match self.image.as_ref() {
+                        Some(image) if (image.w, image.h) == (w, h) => image.clone(),
+                        _ => {
+                            let Ok(tex) = frame_texture(&d3d.device, w, h) else { return };
+                            Still { tex, w, h, opaque: false }
+                        }
+                    };
+                    self.settled = if settled.is_empty() {
+                        None
+                    } else if settled == self.shown {
+                        self.image.as_ref().map(|old| (old.w, old.h, std::mem::take(&mut self.pixels)))
+                    } else {
+                        speech::bubble(&settled).ok()
+                    };
+                    self.image = Some(image);
+                    self.pixels = pixels;
+                    self.shown = next;
+                    self.updated = now;
+                    self.needs_upload = true;
+                }
+            }
+        }
+        let Some(image) = self.image.as_ref().filter(|_| self.needs_upload) else { return };
+        let progress = ((now - self.updated).as_secs_f32() / Self::WORD_TIME.as_secs_f32()).min(1.);
+        let pixels = if progress >= 1. {
+            self.settled = None;
+            &self.pixels
+        } else {
+            let alpha = 1. - (1. - progress).powi(2);
+            let tail = progress - 1.;
+            let offset = (-9. * (3.6 * tail.powi(3) + 2.6 * tail.powi(2))).round() as i32;
+            let w = image.w as usize;
+            let h = image.h as usize;
+            let settled = |x, y| self.settled.as_ref().map_or(0., |(w, h, pixels)| caption_ink(pixels, *w as usize, *h as usize, x, y));
+            self.scratch.resize(self.pixels.len(), 0);
+            for (i, (out, next)) in self.scratch.chunks_exact_mut(4).zip(self.pixels.chunks_exact(4)).enumerate() {
+                if next[3] == 0 {
+                    out.copy_from_slice(next);
+                    continue;
+                }
+                let (x, y) = (i % w, (i / w) as i32);
+                let stay = settled(x, y).min(caption_ink(&self.pixels, w, h, x, y));
+                let moving_y = y - offset;
+                let enter = (caption_ink(&self.pixels, w, h, x, moving_y) - settled(x, moving_y)).max(0.);
+                let ink = (stay + alpha * enter).min(1.);
+                for (channel, bg) in out[..3].iter_mut().zip(speech::BUBBLE_BG) {
+                    *channel = (f32::from(bg) + f32::from(255 - bg) * ink).round() as u8;
+                }
+                out[3] = next[3];
+            }
+            &self.scratch
+        };
+        // SAFETY: pixels contains exactly width × height BGRA pixels for this texture.
+        unsafe { d3d.context.UpdateSubresource(&image.tex, 0, None, pixels.as_ptr().cast(), image.w * 4, 0) };
+        self.needs_upload = progress < 1.;
+    }
+}
+
+/// Keep visible words that still match, including when the recognizer drops old words.
+fn next_caption_word(shown: &str, caption: &str) -> (String, String) {
+    let shown: Vec<_> = shown.split_whitespace().collect();
+    let caption: Vec<_> = caption.split_whitespace().collect();
+    let prefix = shown.iter().zip(&caption).take_while(|(a, b)| a == b).count();
+    let settled = (prefix + 1..=shown.len().min(caption.len())).rev()
+        .find(|&len| shown[shown.len() - len..] == caption[..len])
+        .unwrap_or(prefix);
+    (caption[..settled].join(" "), caption[..(settled + 1).min(caption.len())].join(" "))
+}
+
+fn caption_ink(pixels: &[u8], width: usize, height: usize, x: usize, y: i32) -> f32 {
+    if y < 0 || y as usize >= height || x >= width {
+        return 0.;
+    }
+    let i = (y as usize * width + x) * 4;
+    let background = speech::BUBBLE_BG[0];
+    f32::from(pixels[i].saturating_sub(background)) / f32::from(255 - background)
 }
 
 /// A PNG-Tuber's pictures and where its animation is. Missing pictures are `None`.
@@ -179,7 +304,7 @@ fn blink_pair(device: &ID3D11Device, open: &image::RgbaImage, closed: image::Rgb
 }
 
 fn load_avatar(device: &ID3D11Device, spec: &SourceKind) -> Result<Kind, String> {
-    let SourceKind::Avatar { idle, talking, threshold_db, blink, mouths, talking_blinks, happy, motion } = spec else {
+    let SourceKind::Avatar { idle, talking, threshold_db, blink, mouths, talking_blinks, happy, motion, .. } = spec else {
         return Err("not an avatar".into());
     };
     let open = rgba_file(idle)?;
@@ -242,6 +367,7 @@ pub struct Sources {
     /// The hidden browser behind web page sources (started on first use).
     web: Arc<Host>,
     live: HashMap<SourceId, Runtime>,
+    microphones: HashMap<String, speech::Listener>,
     chat: Vec<live_stream::ChatMessage>,
     waiting: std::collections::VecDeque<Alert>,
     alert: Option<(Alert, Instant)>,
@@ -315,6 +441,14 @@ fn text_image(device: &ID3D11Device, s: &str, style: &TextStyle) -> Result<Still
     still(device, w, h, &px, false)
 }
 
+fn camera_tune(tune: &CameraTune) -> live_cam::Tune {
+    live_cam::Tune {
+        front: tune.front,
+        settings: tune.settings.clone(),
+        look: live_cam::Look { brightness: tune.brightness, contrast: tune.contrast, saturation: tune.saturation },
+    }
+}
+
 fn start_timer(spec: &Countdown) -> Timer {
     Timer::new(match spec.until {
         Some((h, m)) => seconds_until(local_seconds(), h, m),
@@ -382,6 +516,7 @@ fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &So
             text_image(dev, &shown, &spec.style).map(|image| Kind::Countdown { spec: spec.clone(), timer, shown, image, ended: false })
         }
         SourceKind::Avatar { .. } => load_avatar(dev, spec),
+        SourceKind::LiveCaptions { microphone, .. } => Ok(Kind::Captions(Box::new(CaptionBubble::new(speech::Listener::start(microphone.clone(), true))))),
         SourceKind::Video { path, looping } => {
             let (path, looping) = (path.clone(), *looping);
             open_video(false, move || {
@@ -393,6 +528,13 @@ fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &So
         SourceKind::Camera { device } => {
             let device = device.clone();
             open_video(true, move || VideoDecoder::camera(&device).map(|decoder| (decoder, None)))
+        }
+        SourceKind::ExternalCam { token, tune } => {
+            let data = crate::studio::config_dir().unwrap_or_else(std::env::temp_dir).join("external-cam");
+            live_cam::Camera::open(&data, token).map(|camera| {
+                camera.set(camera_tune(tune));
+                Kind::Phone { camera, seen: 0, image: None }
+            })
         }
         SourceKind::Slideshow { files, seconds } => {
             let images: Vec<Still> = files.iter().filter_map(|f| load_image(dev, f).ok()).collect();
@@ -436,23 +578,41 @@ fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &So
 impl Sources {
     /// `browser_profile` is where the hidden browser keeps its data.
     pub fn new(browser_profile: std::path::PathBuf, audio: Arc<AudioShared>) -> Self {
-        Self { audio, web: Arc::new(Host::new(browser_profile)), live: HashMap::new(), chat: Vec::new(), waiting: Default::default(), alert: None, alert_version: 0, alert_time: Duration::from_secs(6), alert_sound: None, desktop_heard: true, on_air: Vec::new(), viewers: None, viewers_version: 0, voice: Vec::new() }
+        Self { audio, web: Arc::new(Host::new(browser_profile)), live: HashMap::new(), microphones: HashMap::new(), chat: Vec::new(), waiting: Default::default(), alert: None, alert_version: 0, alert_time: Duration::from_secs(6), alert_sound: None, desktop_heard: true, on_air: Vec::new(), viewers: None, viewers_version: 0, voice: Vec::new() }
     }
 
     /// Start sources that are needed, stop the rest, and retry failed ones every 2 s.
     /// Returns true if any GPU resource was created or destroyed.
     pub fn sync(&mut self, d3d: &Arc<D3dContext>, wanted: &[(SourceId, SourceKind)]) -> bool {
+        let microphones: Vec<_> = wanted.iter().filter_map(|(id, kind)| match kind {
+            SourceKind::Avatar { microphone: Some(device), .. } if self.on_air.contains(id) => Some(device),
+            _ => None,
+        }).collect();
+        self.microphones.retain(|id, _| microphones.contains(&id));
+        for device in microphones {
+            self.microphones.entry(device.clone()).or_insert_with(|| speech::Listener::start(device.clone(), false));
+        }
         let before = self.live.len();
-        // Sensitivity and movement change without loading the pictures again.
+        // Microphone, sensitivity and movement changes do not require reloading pictures.
         for (id, spec) in wanted {
             let Some(Runtime { kind: Kind::Avatar(a), spec: old, .. }) = self.live.get_mut(id) else { continue };
-            let SourceKind::Avatar { threshold_db, motion, .. } = spec else { continue };
+            let SourceKind::Avatar { threshold_db, motion, microphone, .. } = spec else { continue };
             let mut same_pictures = old.clone();
-            if let SourceKind::Avatar { threshold_db: t, motion: m, .. } = &mut same_pictures {
+            if let SourceKind::Avatar { threshold_db: t, motion: m, microphone: input, .. } = &mut same_pictures {
                 (*t, *m) = (*threshold_db, *motion);
+                *input = microphone.clone();
             }
             if same_pictures == *spec {
                 (a.threshold_db, a.strength) = (*threshold_db, *motion as f32 / 100.0);
+                *old = spec.clone();
+            }
+        }
+        // Neither does adjusting a phone camera: reopening would drop its connection.
+        for (id, spec) in wanted {
+            let Some(Runtime { kind: Kind::Phone { camera, .. }, spec: old, .. }) = self.live.get_mut(id) else { continue };
+            let SourceKind::ExternalCam { token, tune } = spec else { continue };
+            if matches!(old, SourceKind::ExternalCam { token: before, .. } if *before == *token) {
+                camera.set(camera_tune(tune));
                 *old = spec.clone();
             }
         }
@@ -615,11 +775,28 @@ impl Sources {
                     // SAFETY: the page delivers width*height*4 bytes, matching the texture.
                     page.read_new(seen, |px| unsafe { d3d.context.UpdateSubresource(&*tex, 0, None, px.as_ptr() as *const _, width * 4, 0) });
                 }
+                Kind::Phone { camera, seen, image } => {
+                    camera.read_new(seen, |w, h, px| {
+                        // The size changes when the phone is turned.
+                        if image.as_ref().is_none_or(|i| (i.w, i.h) != (w, h)) {
+                            *image = frame_texture(&d3d.device, w, h).ok().map(|tex| Still { tex, w, h, opaque: true });
+                        }
+                        if let Some(image) = image {
+                            // SAFETY: the camera delivers w*h*4 bytes, matching the texture.
+                            unsafe { d3d.context.UpdateSubresource(&image.tex, 0, None, px.as_ptr() as *const _, w * 4, 0) };
+                        }
+                    });
+                }
                 Kind::Avatar(a) => {
+                    let input = match &r.spec {
+                        SourceKind::Avatar { microphone: Some(device), .. } => self.microphones.get(device).and_then(speech::Listener::db),
+                        _ => mic_db,
+                    };
                     let dt = a.last.elapsed().as_secs_f32();
                     a.last = Instant::now();
-                    (a.face, a.motion) = a.animator.step(dt, mic_db, a.threshold_db, a.mouths.len(), a.strength);
+                    (a.face, a.motion) = a.animator.step(dt, input, a.threshold_db, a.mouths.len(), a.strength);
                 }
+                Kind::Captions(bubble) => bubble.tick(d3d),
                 _ => {}
             }
         }
@@ -643,6 +820,9 @@ impl Sources {
             // A fresh texture holds nothing until the first tick has drawn on it.
             Kind::Viewers(v) => v.shown.map(|_| (&v.image).into()),
             Kind::Avatar(a) => Some(a.picture().into()),
+            Kind::Captions(bubble) => bubble.image.as_ref().map(Into::into),
+            // Nothing is shown while no phone is sending.
+            Kind::Phone { camera, image, .. } => image.as_ref().filter(|_| camera.live()).map(Into::into),
             Kind::Voice { image, .. } => Some(image.into()),
             Kind::Failed(_) => None,
         }
@@ -670,6 +850,27 @@ impl Sources {
         }
     }
 
+    /// Opacity and scale of a bubble, with the scale applied around its bottom center.
+    pub fn caption_motion(&self, id: SourceId) -> Option<(f32, f32)> {
+        match &self.live.get(&id)?.kind {
+            Kind::Captions(bubble) => {
+                let t = bubble.visibility;
+                let alpha = if bubble.leaving { t } else { (t * 1.35).min(1.) };
+                let opacity = alpha * alpha * (3. - 2. * alpha);
+                let scale = if bubble.leaving {
+                    let exit = 1. - t;
+                    1. + 0.28 * exit - 0.50 * exit * exit
+                } else {
+                    let tail = t - 1.;
+                    let spring = 1. + 3.4 * tail.powi(3) + 2.4 * tail.powi(2);
+                    0.66 + 0.34 * spring
+                };
+                Some((opacity, scale))
+            }
+            _ => None,
+        }
+    }
+
     pub fn captured_frames(&self) -> Option<u64> {
         self.live
             .values()
@@ -684,12 +885,23 @@ impl Sources {
         self.live
             .keys()
             .map(|id| {
-                let error = match &self.live[id].kind {
-                    Kind::Failed(e) => Some(e.clone()),
-                    Kind::Web { page, .. } => page.error(),
+                let runtime = &self.live[id];
+                let error = match (&runtime.kind, &runtime.spec) {
+                    (Kind::Failed(e), _) => Some(e.clone()),
+                    (Kind::Web { page, .. }, _) => page.error(),
+                    (Kind::Captions(bubble), _) => bubble.listener.error(),
+                    (Kind::Avatar(_), SourceKind::Avatar { microphone: Some(device), .. }) => self.microphones.get(device).and_then(speech::Listener::error),
                     _ => None,
                 };
-                SourceStatus { source: *id, size: self.image(*id).map(|i| (i.w, i.h)), error }
+                let microphone_db = match &runtime.spec {
+                    SourceKind::Avatar { microphone: Some(device), .. } => self.microphones.get(device).and_then(speech::Listener::db),
+                    _ => None,
+                };
+                let camera = match &runtime.kind {
+                    Kind::Phone { camera, .. } => camera.controls(),
+                    _ => None,
+                };
+                SourceStatus { source: *id, size: self.image(*id).map(|i| (i.w, i.h)), error, microphone_db, camera }
             })
             .collect()
     }

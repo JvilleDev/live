@@ -5,6 +5,7 @@
 //! the UI.
 
 mod audio;
+mod speech;
 mod avatar;
 mod stinger;
 mod transitions;
@@ -41,6 +42,7 @@ pub use obs::{ObsEntry, ObsLibrary, discover_obs};
 pub use live_stream::ChatMessage;
 pub use text::font_families;
 pub use video::cameras;
+pub use live_cam::{Control as CameraControl, link as external_cam_link, preview as external_cam_preview};
 pub use live_scene as scene;
 pub use live_twitch as twitch;
 pub use live_discord as discord;

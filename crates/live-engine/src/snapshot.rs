@@ -185,10 +185,13 @@ pub enum Command {
 
 #[derive(Debug, Clone)]
 pub struct SourceStatus {
+    pub microphone_db: Option<f32>,
     pub source: live_scene::SourceId,
     /// Native size once the source is producing pixels.
     pub size: Option<(u32, u32)>,
     pub error: Option<String>,
+    /// What a connected phone camera lets us change.
+    pub camera: Option<std::sync::Arc<Vec<live_cam::Control>>>,
 }
 
 #[derive(Debug)]

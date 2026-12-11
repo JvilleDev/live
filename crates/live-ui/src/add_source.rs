@@ -5,10 +5,10 @@ use crate::modal::{self, Frame, Modal, Motion};
 use crate::components::{self, LINE, chip, icon, list_row, primary_button};
 use crate::panels::source_icon;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
-use gpui_kit::{AnyElement, App, Context,Div, Entity, Global, IntoElement, PathPromptOptions, Render, SharedString, Subscription, Window, div, prelude::*, px, rgb};
+use gpui_kit::{AnyElement, App, Context,Div, Entity, Global, IntoElement, PathPromptOptions, Render, RenderImage, SharedString, Subscription, Window, div, img, prelude::*, px, rgb};
 use live_engine::{
-    Command, CountdownAction, Engine, WEB_AUDIO, channel_name,
-    scene::{AlertLook, Countdown, SceneId, SourceId, SourceKind, TextStyle},
+    CameraControl, Command, CountdownAction, Engine, WEB_AUDIO, channel_name,
+    scene::{AlertLook, CameraTune, Countdown, SceneId, SourceId, SourceKind, TextStyle},
 };
 use std::sync::Arc;
 
@@ -41,6 +41,7 @@ enum Type {
     Image,
     Video,
     Camera,
+    Phone,
     Slideshow,
     Music,
     Mic,
@@ -49,6 +50,7 @@ enum Type {
     Text,
     Countdown,
     Avatar,
+    Captions,
     Chat,
     Alerts,
     Viewers,
@@ -59,12 +61,13 @@ enum Type {
 }
 
 impl Type {
-    const ALL: [Type; 20] = [Self::Mic, Self::Desktop, Self::App, Self::Browser, Self::Window, Self::Display, Self::Camera, Self::Image, Self::Slideshow, Self::Video, Self::Music, Self::Text, Self::Countdown, Self::Avatar, Self::Chat, Self::Alerts, Self::Viewers, Self::Voice, Self::Color, Self::Scene];
+    const ALL: [Type; 22] = [Self::Mic, Self::Desktop, Self::App, Self::Browser, Self::Window, Self::Display, Self::Camera, Self::Phone, Self::Image, Self::Slideshow, Self::Video, Self::Music, Self::Text, Self::Countdown, Self::Avatar, Self::Captions, Self::Chat, Self::Alerts, Self::Viewers, Self::Voice, Self::Color, Self::Scene];
 
     fn title(self) -> &'static str {
         match self {
             Self::Window => "Window / Game Capture",
             Self::Camera => "Camera",
+            Self::Phone => "External Cam",
             Self::Slideshow => "Image Slideshow",
             Self::Music => "Music Playlist",
             Self::Mic => "Microphone",
@@ -76,6 +79,7 @@ impl Type {
             Self::Text => "Text",
             Self::Countdown => "Countdown",
             Self::Avatar => "Avatar",
+            Self::Captions => "Live Captions",
             Self::Chat => "Twitch Chat",
             Self::Alerts => "Twitch Alerts",
             Self::Viewers => "Twitch Viewers",
@@ -90,6 +94,7 @@ impl Type {
         match self {
             Self::Window => "app-window",
             Self::Camera => "camera",
+            Self::Phone => "smartphone",
             Self::Slideshow => "images",
             Self::Music => "music",
             Self::Mic => "mic",
@@ -101,6 +106,7 @@ impl Type {
             Self::Text => "type",
             Self::Countdown => "timer",
             Self::Avatar => "user-round",
+            Self::Captions => "captions",
             Self::Chat => "message-square",
             Self::Alerts => "bell",
             Self::Viewers => "eye",
@@ -177,6 +183,13 @@ pub struct AddSourceDialog {
     /// Files of a slideshow or playlist, and the cameras found.
     files: Vec<String>,
     cameras: Vec<String>,
+    /// The secret part of an External Cam's link.
+    token: String,
+    /// How the edited phone camera was set when the dialog opened, to go back to on cancel.
+    original: Option<CameraTune>,
+    /// The phone camera's picture (width, height, image) and which one it is.
+    preview: Option<(u32, u32, Arc<RenderImage>)>,
+    preview_seen: u64,
     /// The avatar's optional pictures and behaviour.
     blink: Option<String>,
     happy: Option<String>,
@@ -184,6 +197,7 @@ pub struct AddSourceDialog {
     mouth_blinks: Vec<String>,
     threshold: f32,
     motion: u16,
+    caption_avatar: Option<SourceId>,
     /// The alerts' pictures and sound, and the chat's picture while empty.
     look: AlertLook,
     empty_image: String,
@@ -228,15 +242,19 @@ impl AddSourceDialog {
         });
         // The avatar's settings show the microphone level as it is now.
         cx.spawn(async move |this, cx| {
+            let mut wait = 150;
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
-                let alive = this.update(cx, |this, cx| {
-                    if this.fade.visible() && matches!(this.kind, Type::Avatar | Type::Countdown) {
+                cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
+                let next = this.update(cx, |this, cx| {
+                    if this.fade.visible() && matches!(this.kind, Type::Avatar | Type::Countdown | Type::Phone) {
                         cx.notify();
                     }
+                    // A camera preview needs to be redrawn much more often.
+                    if this.kind == Type::Phone && this.editing.is_some() { 33 } else { 150 }
                 });
-                if alive.is_err() {
-                    break;
+                match next {
+                    Ok(next) => wait = next,
+                    Err(_) => break,
                 }
             }
         })
@@ -259,12 +277,17 @@ impl AddSourceDialog {
             talking: None,
             files: vec![],
             cameras: vec![],
+            token: String::new(),
+            original: None,
+            preview: None,
+            preview_seen: 0,
             blink: None,
             happy: None,
             mouths: vec![],
             mouth_blinks: vec![],
             threshold: -35.0,
             motion: 100,
+            caption_avatar: None,
             look: AlertLook::default(),
             empty_image: String::new(),
             hide_after: 0,
@@ -287,6 +310,7 @@ impl AddSourceDialog {
 
     fn select(&mut self, kind: Type) {
         self.kind = kind;
+        self.original = None;
         self.own_audio = false;
         self.hide_empty = false;
         self.refill = true;
@@ -299,6 +323,7 @@ impl AddSourceDialog {
         self.mouths.clear();
         self.mouth_blinks.clear();
         (self.threshold, self.motion) = (-35.0, 100);
+        self.caption_avatar = None;
         self.error = None;
         self.look = AlertLook::default();
         self.empty_image.clear();
@@ -314,6 +339,12 @@ impl AddSourceDialog {
         self.preset = 0;
         self.countdown = Countdown::default();
         match kind {
+            Type::Avatar | Type::Captions => {
+                self.devices = live_engine::audio_devices(true);
+                if kind == Type::Captions {
+                    self.caption_avatar = self.avatar_choices().first().map(|(id, _)| *id);
+                }
+            }
             Type::Mic | Type::Desktop => {
                 self.devices = live_engine::audio_devices(kind == Type::Mic);
                 self.selected = Some(0);
@@ -327,6 +358,11 @@ impl AddSourceDialog {
                 }
             }
             Type::Camera => self.cameras = live_engine::cameras(),
+            Type::Phone => {
+                if let SourceKind::ExternalCam { token, .. } = SourceKind::external_cam() {
+                    self.token = token;
+                }
+            }
             Type::Window => self.windows = live_capture::enumerate_windows().into_iter().filter(|w| !live_capture::is_noise(w)).collect(),
             Type::Display => {
                 self.monitors = live_capture::enumerate_monitors();
@@ -355,6 +391,7 @@ impl AddSourceDialog {
             SourceKind::WindowCapture { title, exe, .. } => self.selected = self.windows.iter().position(|w| w.exe == exe && w.title == title),
             SourceKind::MonitorCapture { index } => self.selected = Some(index as usize),
             SourceKind::Camera { device } => self.selected = self.cameras.iter().position(|c| *c == device),
+            SourceKind::ExternalCam { token, tune } => (self.token, self.original) = (token, Some(tune)),
             SourceKind::Image { path } => self.path = Some(path),
             SourceKind::Video { path, looping } => (self.path, self.looping) = (Some(path), looping),
             SourceKind::Slideshow { files, seconds } => {
@@ -381,12 +418,17 @@ impl AddSourceDialog {
                 let current = rgba.iter().take(3).fold(0u32, |v, c| v << 8 | *c as u32);
                 self.preset = COLORS.iter().position(|c| c.1 == current).unwrap_or(COLORS.len());
             }
-            SourceKind::Avatar { idle, talking, threshold_db, blink, mouths, talking_blinks, happy, motion } => {
+            SourceKind::Avatar { idle, talking, threshold_db, blink, mouths, talking_blinks, happy, motion, microphone } => {
                 let some = |s: String| Some(s).filter(|s| !s.is_empty());
                 (self.path, self.talking) = (Some(idle), Some(talking));
                 (self.blink, self.happy) = (some(blink), some(happy));
                 (self.mouths, self.mouth_blinks) = (mouths, talking_blinks);
                 (self.threshold, self.motion) = (threshold_db, motion);
+                self.selected = microphone.and_then(|id| self.devices.iter().position(|d| d.id == id));
+            }
+            SourceKind::LiveCaptions { microphone, avatar } => {
+                self.selected = self.devices.iter().position(|d| d.id == microphone);
+                self.caption_avatar = avatar;
             }
             _ => {}
         }
@@ -430,6 +472,8 @@ impl AddSourceDialog {
                 Some(device) => SourceKind::Camera { device: device.clone() },
                 None => self.current().ok_or("Choose a camera.")?,
             },
+            // Saving keeps the camera settings, which apply as they are changed.
+            Type::Phone => self.current().unwrap_or_else(|| SourceKind::ExternalCam { token: self.token.clone(), tune: CameraTune::default() }),
             Type::Slideshow | Type::Music if self.files.is_empty() => return Err("Choose the files."),
             Type::Slideshow => {
                 let kept = match self.current() {
@@ -468,6 +512,11 @@ impl AddSourceDialog {
                 talking_blinks: self.mouth_blinks.clone(),
                 happy: self.happy.clone().unwrap_or_default(),
                 motion: self.motion,
+                microphone: Some(self.selected_microphone()?),
+            },
+            Type::Captions => SourceKind::LiveCaptions {
+                microphone: self.selected_microphone()?,
+                avatar: self.caption_avatar,
             },
             Type::Chat => {
                 // Editing keeps the size of the box (an imported chat has the widget's size).
@@ -603,11 +652,202 @@ impl AddSourceDialog {
             }),
             Err(e) => Err(e.to_string()),
         };
+        if result.is_ok() {
+            // Saved: nothing to go back to.
+            self.original = None;
+        }
         match result {
+            // A new phone camera stays open on its properties: the link is what to use next.
+            Ok(()) if editing.is_none() && self.kind == Type::Phone => match self.added_phone() {
+                Some(id) => edit(id, cx),
+                None => self.dismiss(cx),
+            },
             Ok(()) => self.dismiss(cx),
             Err(e) => self.error = Some(e),
         }
         cx.notify();
+    }
+
+    /// The External Cam source that has the dialog's link.
+    fn added_phone(&self) -> Option<SourceId> {
+        let studio = self.engine.studio();
+        studio.collection.sources.values().find(|s| matches!(&s.kind, SourceKind::ExternalCam { token, .. } if *token == self.token)).map(|s| s.id)
+    }
+
+    /// Change how the phone camera is set, right away.
+    fn tune_phone(&mut self, change: impl FnOnce(&mut CameraTune), cx: &mut Context<Self>) {
+        let (Some(id), Some(mut kind)) = (self.editing, self.current()) else { return };
+        if let SourceKind::ExternalCam { tune, .. } = &mut kind {
+            change(tune);
+        }
+        if let Err(e) = self.engine.edit(|s| s.update_source(id, kind)) {
+            self.error = Some(e);
+        }
+        cx.notify();
+    }
+
+    /// The lens, the controls the connected phone offers, and the picture adjustments.
+    fn phone_camera(&self, offered: &[CameraControl], tune: &CameraTune, cx: &mut Context<Self>) -> Vec<Div> {
+        let mut lens = components::segments();
+        for (i, (label, front)) in [("Back", false), ("Front", true)].into_iter().enumerate() {
+            lens = lens.child(components::segment(("cam-lens", i), label, tune.front == front).on_click(cx.listener(move |this, _, _, cx| {
+                this.tune_phone(
+                    |t| {
+                        if t.front != front {
+                            // The other camera has its own ranges.
+                            t.front = front;
+                            t.settings.clear();
+                        }
+                    },
+                    cx,
+                );
+            })));
+        }
+        let mut camera = components::section("Camera").child(components::row("Lens", lens));
+        for (i, control) in offered.iter().enumerate() {
+            let Some(label) = control_label(&control.name) else { continue };
+            let chosen = tune.settings.get(&control.name).copied();
+            let value = chosen.unwrap_or(control.value);
+            let set = |to: f64, button: gpui_kit::Stateful<Div>, cx: &mut Context<Self>| {
+                let name = control.name.clone();
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    let name = name.clone();
+                    this.tune_phone(
+                        move |t| {
+                            t.settings.insert(name, to);
+                        },
+                        cx,
+                    );
+                }))
+            };
+            if control.name == "torch" {
+                let on = value > 0.5;
+                let id = ("cam-torch", i);
+                let switch = set(if on { 0.0 } else { 1.0 }, components::switch(id, on), cx);
+                camera = camera.child(components::row(label, div().flex().child(switch)));
+                continue;
+            }
+            // Twenty steps across the range, or the camera's own if that is coarser.
+            let step = ((control.max - control.min) / 20.0).max(control.step);
+            let (less, more) = (("cam-less", i), ("cam-more", i));
+            let minus = set((value - step).max(control.min), components::step_button(less, "minus"), cx);
+            let plus = set((value + step).min(control.max), components::step_button(more, "plus"), cx);
+            let shown = if control.max - control.min <= 20.0 { format!("{value:.1}") } else { format!("{value:.0}") };
+            let mut line = div().flex().items_center().gap(px(8.)).child(components::stepper(minus, shown, plus));
+            if chosen.is_some() {
+                let name = control.name.clone();
+                line = line.child(chip(("cam-auto", i), "Auto").on_click(cx.listener(move |this, _, _, cx| {
+                    this.tune_phone(
+                        |t| {
+                            t.settings.remove(&name);
+                        },
+                        cx,
+                    );
+                })));
+            }
+            camera = camera.child(components::row(label, line));
+        }
+        if offered.is_empty() {
+            camera = camera.child(components::note("This phone's browser offers no other camera controls."));
+        }
+        let mut image = components::section("Image (adjusted on this computer)");
+        let adjustments: [(&'static str, i16, fn(&mut CameraTune) -> &mut i16); 3] = [
+            ("Brightness", tune.brightness, |t| &mut t.brightness),
+            ("Contrast", tune.contrast, |t| &mut t.contrast),
+            ("Saturation", tune.saturation, |t| &mut t.saturation),
+        ];
+        for (i, (label, value, field)) in adjustments.into_iter().enumerate() {
+            let nudge = |id: (&'static str, usize), glyph: &'static str, by: i16, cx: &mut Context<Self>| {
+                components::step_button(id, glyph).on_click(cx.listener(move |this, _, _, cx| {
+                    this.tune_phone(
+                        |t| {
+                            let v = field(t);
+                            *v = (*v + by).clamp(-100, 100);
+                        },
+                        cx,
+                    );
+                }))
+            };
+            let stepper = components::stepper(nudge(("look-less", i), "minus", -5, cx), format!("{value:+}"), nudge(("look-more", i), "plus", 5, cx));
+            image = image.child(components::row(label, stepper));
+        }
+        vec![camera, image]
+    }
+
+    /// Bring the phone camera's picture up to date, or forget it when there is none to show.
+    fn update_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self.fade.visible() && self.kind == Type::Phone && {
+            let snapshot = self.engine.snapshot();
+            snapshot.sources.iter().any(|s| Some(s.source) == self.editing && s.size.is_some())
+        };
+        let next = if wanted {
+            let Some((w, h, bgra)) = live_engine::external_cam_preview(&self.token, 960, &mut self.preview_seen) else { return };
+            let Some(pixels) = image::RgbaImage::from_raw(w, h, bgra) else { return };
+            Some((w, h, Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))))
+        } else {
+            self.preview_seen = 0;
+            None
+        };
+        if let Some((_, _, old)) = std::mem::replace(&mut self.preview, next) {
+            cx.drop_image(old, Some(window));
+        }
+    }
+
+    /// The picture beside the camera's controls: the dialog covers the canvas.
+    fn preview_pane(&self) -> Div {
+        const BOX: (f32, f32) = (416., 480.);
+        let pane = div().w(px(440.)).flex_shrink_0().flex().items_center().justify_center().border_r_1().border_color(rgb(LINE));
+        match &self.preview {
+            Some((w, h, picture)) => {
+                let scale = (BOX.0 / *w as f32).min(BOX.1 / *h as f32);
+                pane.child(img(picture.clone()).w(px(*w as f32 * scale)).h(px(*h as f32 * scale)))
+            }
+            None => pane.child(components::note("No picture yet")),
+        }
+    }
+
+    /// The link to open on the phone, and whether it is sending.
+    fn phone_link(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let link = live_engine::external_cam_link(&self.token);
+        // The picker's row, with "Copy" in place of its "Browse" button.
+        let (mut row, _) = self.picker("dlg-link-box", link.clone(), "Connect this computer to a network");
+        if let Some(link) = link {
+            row = row.child(chip("dlg-link-copy", "Copy").h(px(28.)).rounded(px(6.)).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(link.clone())))));
+        }
+        let mut section = components::section("Link").child(row);
+        let status = match self.editing {
+            None => "Add the source, then open the link on the phone.".to_string(),
+            Some(id) => {
+                let snapshot = self.engine.snapshot();
+                match snapshot.sources.iter().find(|s| s.source == id) {
+                    Some(s) if s.error.is_some() => format!("Not available: {}", s.error.as_deref().unwrap_or_default()),
+                    Some(s) => match s.size {
+                        Some((w, h)) => format!("Phone connected \u{00b7} {w}\u{00d7}{h}"),
+                        None => "Waiting for the phone\u{2026}".to_string(),
+                    },
+                    None => "Starting\u{2026}".to_string(),
+                }
+            }
+        };
+        section = section.child(components::note(status));
+        let mut blocks = vec![section];
+        let connected = self.editing.and_then(|id| {
+            let snapshot = self.engine.snapshot();
+            snapshot.sources.iter().find(|s| s.source == id && s.size.is_some()).map(|s| s.camera.clone())
+        });
+        match (connected, self.current()) {
+            (Some(offered), Some(SourceKind::ExternalCam { tune, .. })) => match offered {
+                Some(offered) => blocks.extend(self.phone_camera(&offered, &tune, cx)),
+                None => blocks.push(components::section("Camera").child(components::note("Reading the camera\u{2026}"))),
+            },
+            _ => blocks.push(
+                components::section("On the phone")
+                    .child(components::note("Use the same Wi-Fi as this computer. The browser warns about the certificate the first time: open the advanced options and continue to the page, then allow the camera."))
+                    .child(components::note("Once it is connected, its camera is controlled from here, so the phone can stay where it is."))
+                    .child(components::note("If Windows asks about the firewall, allow Live on your network. Video only, no sound. Anyone with the link can send video, so keep it off the stream.")),
+            ),
+        }
+        blocks
     }
 
     /// Place a source that already exists (shared with other scenes) in the active scene.
@@ -635,6 +875,8 @@ impl AddSourceDialog {
                     }
                     this.error = None;
                     cx.notify();
+                    // A camera preview needs to be redrawn much more often.
+                    if this.kind == Type::Phone && this.editing.is_some() { 33 } else { 150 }
                 });
             }
         })
@@ -661,6 +903,8 @@ impl AddSourceDialog {
                     }
                     this.error = None;
                     cx.notify();
+                    // A camera preview needs to be redrawn much more often.
+                    if this.kind == Type::Phone && this.editing.is_some() { 33 } else { 150 }
                 });
             }
         })
@@ -721,10 +965,13 @@ impl AddSourceDialog {
 
     /// When the avatar counts as talking, and how much it moves.
     fn avatar_behavior(&self, cx: &mut Context<Self>) -> Div {
-        let level = self.engine.snapshot().mic_db;
-        let status = match level {
-            Some(db) => format!("Mic now {db:.0} dB \u{00b7} {}", if db >= self.threshold { "talking" } else { "quiet" }),
-            None => "Add a Microphone source for the avatar to hear you.".to_string(),
+        let snapshot = self.engine.snapshot();
+        let level = match self.current() {
+            Some(SourceKind::Avatar { microphone: Some(saved), .. })
+                if self.selected_microphone().as_deref() == Ok(saved.as_str()) =>
+                snapshot.sources.iter().find(|status| Some(status.source) == self.editing).and_then(|status| status.microphone_db),
+            Some(SourceKind::Avatar { microphone: None, .. }) if self.selected.is_none() => snapshot.mic_db,
+            _ => None,
         };
         let nudge = |id: &'static str, glyph: &'static str, by: f32, cx: &mut Context<Self>| {
             components::step_button(id, glyph).on_click(cx.listener(move |this, _, _, cx| {
@@ -742,8 +989,52 @@ impl AddSourceDialog {
         }
         components::section("Behavior")
             .child(components::row("Talks above", threshold))
-            .child(components::row("", components::note(status)))
+            .children(level.map(|db| components::note(format!("Mic level: {db:.0} dB"))))
             .child(components::row("Movement", movement))
+    }
+
+    fn selected_microphone(&self) -> Result<String, &'static str> {
+        self.selected.and_then(|i| self.devices.get(i)).map(|device| device.id.clone())
+            .or_else(|| match self.current() {
+                Some(SourceKind::Avatar { microphone, .. }) => microphone,
+                Some(SourceKind::LiveCaptions { microphone, .. }) => Some(microphone),
+                _ => None,
+            }).ok_or("Choose a microphone.")
+    }
+
+    fn microphone_picker(&self, cx: &mut Context<Self>) -> Div {
+        let rows = self.devices.iter().map(|device| (device.name.clone(), String::new())).collect();
+        components::section("Microphone")
+            .child(self.choices(rows, "No microphones are available.", cx))
+    }
+
+    fn avatar_choices(&self) -> Vec<(SourceId, String)> {
+        let studio = self.engine.studio();
+        let mut avatars = Vec::new();
+        for item in studio.active().items.iter().rev() {
+            if let Some(source) = studio.collection.sources.get(&item.source) {
+                if matches!(source.kind, SourceKind::Avatar { .. }) && !avatars.iter().any(|(id, _)| *id == source.id) {
+                    avatars.push((source.id, source.name.clone()));
+                }
+            }
+        }
+        avatars
+    }
+
+    fn caption_placement(&self, cx: &mut Context<Self>) -> Div {
+        let mut placement = components::section("Placement");
+        for (i, (avatar, name)) in std::iter::once((None, "Manual position".to_string()))
+            .chain(self.avatar_choices().into_iter().map(|(id, name)| (Some(id), format!("Above {name}"))))
+            .enumerate()
+        {
+            placement = placement.child(list_row(("caption-avatar", i), avatar == self.caption_avatar)
+                .child(name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.caption_avatar = avatar;
+                    cx.notify();
+                })));
+        }
+        placement
     }
 
     /// Pause, reset and adjust a countdown that is already running.
@@ -943,6 +1234,7 @@ impl AddSourceDialog {
                 let rows = self.monitors.iter().enumerate().map(|(i, m)| (format!("Display {}", i + 1), format!("{}\u{00d7}{}", m.width, m.height))).collect();
                 vec![components::section("Display").child(self.choices(rows, "No displays found.", cx))]
             }
+            Type::Phone => self.phone_link(cx),
             Type::Camera => {
                 let rows = self.cameras.iter().map(|n| (n.clone(), String::new())).collect();
                 vec![components::section("Camera").child(self.choices(rows, "No camera found (FFmpeg is needed).", cx))]
@@ -985,6 +1277,7 @@ impl AddSourceDialog {
                 blocks
             }
             Type::Avatar => vec![
+                self.microphone_picker(cx),
                 components::section("Pictures")
                     .child(components::row("Quiet", self.file_field("dlg-idle", Slot::Main, "Eyes open, mouth closed", cx)))
                     .child(components::row("Talking", self.file_field("dlg-talk", Slot::Talking, "Mouth open", cx)))
@@ -993,6 +1286,11 @@ impl AddSourceDialog {
                     .child(components::row("Talk blinks", self.files_field("dlg-mblinks", Many::MouthBlinks, "Optional, one per mouth", cx)))
                     .child(components::row("Smile", self.file_field("dlg-happy", Slot::Happy, "Optional, shown now and then", cx))),
                 self.avatar_behavior(cx),
+            ],
+            Type::Captions => vec![
+                self.microphone_picker(cx),
+                self.caption_placement(cx),
+                components::section("").child(components::note("Parakeet transcribes on this PC and detects the language. This microphone is not added to the audio mix.")),
             ],
             Type::Chat => {
                 let mut times = components::segments();
@@ -1102,6 +1400,24 @@ impl AddSourceDialog {
     }
 }
 
+/// What a phone camera control is called here.
+fn control_label(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "zoom" => "Zoom",
+        "exposureCompensation" => "Exposure",
+        "exposureTime" => "Shutter",
+        "iso" => "ISO",
+        "focusDistance" => "Focus",
+        "colorTemperature" => "White balance",
+        "brightness" => "Brightness",
+        "contrast" => "Contrast",
+        "saturation" => "Saturation",
+        "sharpness" => "Sharpness",
+        "torch" => "Torch",
+        _ => return None,
+    })
+}
+
 fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path).to_string()
 }
@@ -1135,10 +1451,24 @@ impl Modal for AddSourceDialog {
     fn motion(&mut self) -> &mut Motion {
         &mut self.fade
     }
+
+    /// Camera settings apply as they are changed; closing without saving puts them back.
+    fn closing(&mut self, _: &mut Context<Self>) {
+        let (Some(original), Some(id), Some(mut kind)) = (self.original.take(), self.editing, self.current()) else { return };
+        let SourceKind::ExternalCam { tune, .. } = &mut kind else { return };
+        if *tune == original {
+            return;
+        }
+        *tune = original;
+        if let Err(e) = self.engine.edit(|s| s.update_source(id, kind)) {
+            tracing::warn!(error = %e, "the camera settings could not be restored");
+        }
+    }
 }
 
 impl Render for AddSourceDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_preview(window, cx);
         if !self.fade.visible() {
             return div().into_any_element();
         }
@@ -1249,7 +1579,11 @@ impl Render for AddSourceDialog {
             .child(components::button("dlg-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))))
             .child(primary_button("dlg-ok", if editing { "Save" } else { "Add source" }).on_click(cx.listener(|this, _, _, cx| this.create(cx))));
         // Properties are as tall as their fields; adding needs room for the list of types.
-        let body = if editing {
+        // A phone camera shows its picture beside its controls, which scroll.
+        let tall = self.kind == Type::Phone;
+        let body = if editing && tall {
+            div().flex_1().min_h(px(0.)).flex().child(self.preview_pane()).child(right.flex_1()).into_any_element()
+        } else if editing {
             right.into_any_element()
         } else {
             div().flex_1().min_h(px(0.)).flex().child(types).child(right.flex_1()).into_any_element()
@@ -1258,8 +1592,8 @@ impl Render for AddSourceDialog {
             glyph: self.kind.icon(),
             title: title.into(),
             subtitle: subtitle.into(),
-            width: if editing { 520. } else { 740. },
-            height: (!editing).then_some(640.),
+            width: if editing && tall { 960. } else if editing { 520. } else { 740. },
+            height: (!editing || tall).then_some(640.),
             shade: modal::SHADE,
             body,
             footer: Some(footer),

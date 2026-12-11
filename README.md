@@ -5,13 +5,29 @@ Native, GPU-first streaming studio for Windows x64, written in Rust. Personal al
 ## Install and update
 
 Download `live-setup-windows-x64.exe` from [GitHub Releases](https://github.com/JvilleDev/live/releases/latest).
-Live checks for stable releases at startup and under **Settings → General → Actualizaciones**.
-After downloading an update, select **Instalar** to restart Live and apply it.
+Live checks for stable releases at startup and under **Settings → General → Updates**.
+After downloading an update, select **Install** to restart Live and apply it.
 
 GitHub Actions builds and tests Windows x64 with MSVC. To publish a stable release,
 set the workspace version in `Cargo.toml`, update `Cargo.lock`, and push the matching
 `vX.Y.Z` tag. The workflow packages Live inside the installer and publishes it as
 the release asset.
+
+The watch script and GitHub Actions select the matching Sherpa ONNX `/MD` runtime.
+For a manual build in PowerShell, run
+`$env:SHERPA_ONNX_LIB_DIR = & ./scripts/setup-sherpa-runtime.ps1` before `cargo build`.
+
+### Avatar and live captions
+
+Choose a microphone in the **Avatar** source properties. The selected device drives
+the animation independently of the audio mixer.
+
+Run `powershell -ExecutionPolicy Bypass -File scripts/setup-captions.ps1` once to
+install the optional local Parakeet model. Add **Live Captions**,
+select a microphone, and choose an avatar in the same scene or **Manual position**.
+Partial captions appear during speech. The bubble fades in with a bounce and
+each new word animates into place. Audio stays on the computer and this
+source does not add the microphone to the audio mix.
 
 **Status: Phase 0/1.** Working today: Windows Graphics Capture of a real window into a D3D11 texture on the NVIDIA GPU, scene data model, and a GPUI docking workspace with 17 panels (placeholders, marked as such). No preview, encoding or streaming yet. See `ROADMAP.md`.
 
@@ -59,6 +75,18 @@ Security: loopback only, bearer token in `%APPDATA%\Live\mcp.json`, browser orig
 - Ctrl+Z / Ctrl+Y (or the title bar) undo and redo.
 - Settings > Hotkeys: system-wide shortcuts for streaming, recording, mute and scenes.
 - `cargo run -p live-audio --example audio_probe` lists devices and applications with sound.
+
+## External Cam (phone camera)
+
+- Add source > External Cam, then open its link on a phone on the same network. Video only.
+- The link is `https://<this computer>:47801/<secret>`; browsers only give out the camera over
+  HTTPS. The certificate is self-signed, so the phone warns once: continue to the page.
+- Allow Live in the Windows firewall (TCP 47801 and the UDP media ports) if asked.
+- The phone sends H.264 over WebRTC directly to this computer; nothing leaves the network.
+- With the phone connected, the source's properties switch lens and set whatever its browser offers
+  (zoom, exposure, focus, torch…; it varies by phone). Brightness, contrast and saturation are
+  adjusted on this computer and work with any phone. The properties show the picture;
+  Cancel puts the settings back as they were.
 
 ## Video, recording and OBS import
 

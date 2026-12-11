@@ -88,6 +88,8 @@ fn wanted_of(c: &SceneCollection, scene: SceneId, depth: u32, out: &mut Vec<(Sou
         match &source.kind {
             SourceKind::NestedScene { scene } if depth < MAX_NESTING => wanted_of(c, *scene, depth + 1, out),
             SourceKind::NestedScene { .. } => {}
+            SourceKind::LiveCaptions { avatar: Some(avatar), .. }
+                if !scene.items.iter().any(|item| item.visible && item.source == *avatar) => {}
             kind => {
                 if !out.iter().any(|(id, _)| *id == source.id) {
                     out.push((source.id, kind.clone()));
@@ -111,13 +113,27 @@ fn draws_of(c: &SceneCollection, scene: SceneId, sources: &Sources, canvas: (u32
                     }
                 }
             }
-            Some(_) => {
+            Some(kind) => {
                 let Some(image) = sources.image(item.source) else { continue };
-                if let Some(mut placed) = place((image.w, image.h), canvas, t) {
-                    if let Some(motion) = sources.motion(item.source) {
-                        let r = placed.rect;
-                        let [x, y, w, h] = motion.apply([r.x, r.y, r.w, r.h]);
-                        placed.rect = Rect { x, y, w, h };
+                if let Some(mut placed) = visual_placement((image.w, image.h), t, item.source, sources, canvas) {
+                    if let SourceKind::LiveCaptions { avatar: Some(avatar), .. } = kind {
+                        let target = scene.items.iter().rev().find(|item| item.visible && item.source == *avatar);
+                        let Some(anchor) = target.and_then(|item| {
+                            let avatar = sources.image(item.source)?;
+                            visual_placement((avatar.w, avatar.h), &item.transform, item.source, sources, canvas)
+                        }) else { continue };
+                        let max_x = (canvas.0 as f32 - placed.rect.w).max(0.);
+                        let max_y = (canvas.1 as f32 - placed.rect.h).max(0.);
+                        placed.rect.x = (anchor.rect.x + (anchor.rect.w - placed.rect.w) * 0.5 + t.x).clamp(0., max_x);
+                        placed.rect.y = (anchor.rect.y - placed.rect.h - 8. + t.y).clamp(0., max_y);
+                    }
+                    if let Some((opacity, scale)) = sources.caption_motion(item.source) {
+                        let rect = &mut placed.rect;
+                        rect.x += rect.w * (1. - scale) * 0.5;
+                        rect.y += rect.h * (1. - scale);
+                        rect.w *= scale;
+                        rect.h *= scale;
+                        placed.opacity *= opacity;
                     }
                     out.push(Draw { tex: image.tex, placed, opaque: image.opaque, wipe: None });
                 }
@@ -126,6 +142,16 @@ fn draws_of(c: &SceneCollection, scene: SceneId, sources: &Sources, canvas: (u32
         }
     }
     out
+}
+
+fn visual_placement(native: (u32, u32), t: &Transform, source: SourceId, sources: &Sources, canvas: (u32, u32)) -> Option<Placed> {
+    let mut placed = place(native, canvas, t)?;
+    if let Some(motion) = sources.motion(source) {
+        let r = placed.rect;
+        let [x, y, w, h] = motion.apply([r.x, r.y, r.w, r.h]);
+        placed.rect = Rect { x, y, w, h };
+    }
+    Some(placed)
 }
 
 impl Stage {

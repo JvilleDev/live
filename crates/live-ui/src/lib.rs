@@ -9,6 +9,7 @@ mod dialogs;
 mod menu;
 mod modal;
 mod moderation;
+mod output_controls;
 mod library;
 mod panels;
 mod preview;

@@ -45,7 +45,7 @@ const SECTIONS: [(Section, &str, &str); 6] = [
     (Section::General, "General", "sliders-horizontal"),
     (Section::Video, "Video", "monitor"),
     (Section::Output, "Output", "film"),
-    (Section::Connections, "Conexiones", "radio"),
+    (Section::Connections, "Connections", "radio"),
     (Section::Audio, "Audio", "mic"),
     (Section::Hotkeys, "Hotkeys", "keyboard"),
 ];
@@ -646,9 +646,9 @@ impl SettingsDialog {
             crate::library::request(cx);
         }));
         vec![
-            card("Actualizaciones", vec![setting(
+            card("Updates", vec![setting(
                 concat!("Live v", env!("CARGO_PKG_VERSION")),
-                "Versiones estables de GitHub",
+                "Stable releases from GitHub",
                 div().children(Updates::controls(&self.updates, false, cx)),
             )]),
             card("Preview", vec![setting("Preview quality", "Only what you see here, not the stream. Full costs more.", preview)]),

@@ -104,20 +104,20 @@ pub fn launch_live(dir: &Path) -> std::io::Result<()> {
 /// Update the running installation without recreating its shortcuts or touching user data.
 pub fn update(live: &Path) {
     let Some(dir) = live.parent().filter(|_| live.is_absolute() && live.file_name().is_some_and(|name| name.eq_ignore_ascii_case("live.exe"))) else {
-        update_error("No se pudo localizar la instalación de Live.");
+        update_error("Could not locate the Live installation.");
         return;
     };
     let setup = match std::env::current_exe() {
         Ok(path) => path,
         Err(error) => {
-            update_error(&format!("No se pudo localizar el instalador: {error}"));
+            update_error(&format!("Could not locate the installer: {error}"));
             return;
         }
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while system::live_running_in(dir) {
         if std::time::Instant::now() >= deadline {
-            update_error("Live sigue abierto. Cierra las otras ventanas de Live y vuelve a intentar.");
+            update_error("Live is still running. Close any other Live windows and try again.");
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -132,21 +132,21 @@ pub fn update(live: &Path) {
             app.arg("--update-cleanup").arg(id);
         }
         if let Err(error) = app.spawn() {
-            update_error(&format!("No se pudo volver a abrir Live: {error}"));
+            update_error(&format!("Could not reopen Live: {error}"));
         }
     }
 }
 
 fn replace_installation(live: &Path, dir: &Path, setup: &Path) -> Result<(), String> {
-    let mut payload = payload::live_exe().ok_or("El instalador no contiene live.exe.")?;
+    let mut payload = payload::live_exe().ok_or("The installer does not contain live.exe.")?;
     // Leave the old app in place if refreshing the uninstaller fails.
     let installed = system::installed_dir().is_some_and(|installed| same_file(&installed, dir));
     if installed {
         let mut uninstaller = fs::File::open(setup).map_err(|error| error.to_string())?;
         write_atomic(&dir.join("uninstall.exe"), &mut |_| {}, &mut uninstaller)
-            .map_err(|error| format!("No se pudo actualizar el desinstalador: {error}"))?;
+            .map_err(|error| format!("Could not update the uninstaller: {error}"))?;
     }
-    write_atomic(live, &mut |_| {}, &mut payload).map_err(|error| format!("No se pudo actualizar live.exe: {error}"))?;
+    write_atomic(live, &mut |_| {}, &mut payload).map_err(|error| format!("Could not update live.exe: {error}"))?;
     if installed {
         RegKey::create(UNINSTALL_KEY)?.set_string("DisplayVersion", env!("CARGO_PKG_VERSION"))?;
     }
@@ -155,7 +155,7 @@ fn replace_installation(live: &Path, dir: &Path, setup: &Path) -> Result<(), Str
 
 fn update_error(message: &str) {
     // SAFETY: both HSTRINGs are valid for the duration of the call and the dialog has no owner.
-    unsafe { MessageBoxW(None, &HSTRING::from(message), &HSTRING::from("Actualizar Live"), MB_OK | MB_ICONERROR) };
+    unsafe { MessageBoxW(None, &HSTRING::from(message), &HSTRING::from("Update Live"), MB_OK | MB_ICONERROR) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------

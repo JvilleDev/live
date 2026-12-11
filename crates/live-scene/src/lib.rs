@@ -4,7 +4,7 @@
 //! scene), so one capture or image can appear in many scenes without duplicate pipelines.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 pub type SourceId = Uuid;
@@ -14,7 +14,15 @@ pub type ItemId = Uuid;
 impl SourceKind {
     /// An avatar with just the two required pictures.
     pub fn avatar(idle: String, talking: String, threshold_db: f32) -> Self {
-        Self::Avatar { idle, talking, threshold_db, blink: String::new(), mouths: Vec::new(), talking_blinks: Vec::new(), happy: String::new(), motion: default_motion() }
+        Self::Avatar { idle, talking, threshold_db, blink: String::new(), mouths: Vec::new(), talking_blinks: Vec::new(), happy: String::new(), motion: default_motion(), microphone: None }
+    }
+
+    /// A phone camera with a new, unguessable link.
+    pub fn external_cam() -> Self {
+        // Short enough to type on a phone, with 60 random bits.
+        let mut token = Uuid::new_v4().simple().to_string();
+        token.truncate(16);
+        Self::ExternalCam { token, tune: CameraTune::default() }
     }
 
     /// A chat box with the default size and style.
@@ -64,6 +72,20 @@ impl Default for TextStyle {
         // Bundled with the app (`live_engine::fonts::TEXT`).
         Self { font: "Geologica Roman".into(), size: 96, weight: 600, italic: false, color: [255, 255, 255] }
     }
+}
+
+/// How a phone camera is set from this computer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraTune {
+    /// The selfie camera instead of the back one.
+    pub front: bool,
+    /// Camera controls set by hand (zoom, exposure…); the others stay automatic.
+    pub settings: BTreeMap<String, f64>,
+    /// Picture adjustments made on this computer, each -100..=100.
+    pub brightness: i16,
+    pub contrast: i16,
+    pub saturation: i16,
 }
 
 /// A countdown for `seconds`, or until `until` (hour, minute) when set.
@@ -153,6 +175,13 @@ pub enum SourceKind {
     Video { path: String, looping: bool },
     /// A webcam or capture card, by DirectShow name.
     Camera { device: String },
+    /// A phone's camera, received over the local network. `token` is the secret part of the link
+    /// the phone opens.
+    ExternalCam {
+        token: String,
+        #[serde(default)]
+        tune: CameraTune,
+    },
     /// Pictures shown one after another.
     Slideshow { files: Vec<String>, seconds: u32 },
     Text {
@@ -190,6 +219,9 @@ pub enum SourceKind {
         idle: String,
         talking: String,
         threshold_db: f32,
+        /// WASAPI endpoint ID. Old scenes without a choice use their existing mixer input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        microphone: Option<String>,
         /// Eyes closed, mouth closed.
         #[serde(default)]
         blink: String,
@@ -205,6 +237,12 @@ pub enum SourceKind {
         /// Percent of the normal movement; 0 keeps the picture still.
         #[serde(default = "default_motion")]
         motion: u16,
+    },
+    /// Local captions from a specific microphone, optionally placed above an avatar.
+    LiveCaptions {
+        microphone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avatar: Option<SourceId>,
     },
     /// Who is in the user's Discord voice channel, side by side.
     DiscordVoice {
@@ -380,7 +418,8 @@ impl SceneCollection {
         }
         let s = self.scenes.iter_mut().find(|s| s.id == scene).ok_or(SceneError::UnknownScene(scene))?;
         let id = Uuid::new_v4();
-        s.items.push(SceneItem { id, source, visible: true, locked: false, transform: Transform::default() });
+        let native_scale = matches!(self.sources[&source].kind, SourceKind::LiveCaptions { .. });
+        s.items.push(SceneItem { id, source, visible: true, locked: false, transform: Transform { native_scale, ..Transform::default() } });
         Ok(id)
     }
 

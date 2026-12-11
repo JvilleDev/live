@@ -1,10 +1,10 @@
 //! The preview picture, edited with the pointer as in OBS: click to select, drag to move, drag a
 //! handle to resize (Shift: free proportions, Alt: crop), Ctrl to stop snapping, arrows to nudge.
 
-use crate::components::{ACCENT, MUTED, chip, muted_text};
+use crate::components::{ACCENT, GREEN, MUTED, RAISED, chip, muted_text};
 use crate::panels::{LivePanel, SelectedItem, selected};
 use gpui_kit::{
-    AnyElement, Bounds, Context, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Window, canvas, div, img, prelude::*,
+    AnyElement, Bounds, Context, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Role, Window, canvas, div, img, prelude::*,
     px, rgb,
 };
 use live_engine::{
@@ -75,6 +75,7 @@ impl LivePanel {
             .filter_map(|i| {
                 let native = match studio.collection.sources.get(&i.source)?.kind {
                     SourceKind::NestedScene { .. } => canvas,
+                    SourceKind::LiveCaptions { avatar: Some(_), .. } => return None,
                     _ => snap.sources.iter().find(|s| s.source == i.source)?.size?,
                 };
                 Some((i.id, item_rect(canvas, native, &i.transform)?, i.locked, native, i.transform))
@@ -201,12 +202,14 @@ impl LivePanel {
         let at = |r: [f32; 4]| div().absolute().left(px(r[0])).top(px(r[1])).w(px(r[2])).h(px(r[3]));
         let mut area = div()
             .id("preview")
+            .role(Role::Group)
+            .aria_label("Scene preview")
             .flex_1()
             .min_h(px(0.))
             .w_full()
             .relative()
             .overflow_hidden()
-            .bg(rgb(0x000000))
+            .bg(rgb(RAISED))
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| this.context(e, cx)))
@@ -215,20 +218,31 @@ impl LivePanel {
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.release(cx)))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.nudge(&e.keystroke.key, e.keystroke.modifiers, cx)))
             .child(measure);
+        let mut canvas_frame = at(full).bg(rgb(0x000000));
         if studio.active().items.is_empty() {
-            area = area.child(div().size_full().flex().items_center().justify_center().child(muted_text("Empty scene \u{2014} add a source in Sources")));
+            canvas_frame = canvas_frame.flex().items_center().justify_center().child(muted_text("Empty scene \u{2014} add a source in Sources"));
         } else if let Some((_, picture)) = &self.image {
-            area = area.child(at(full).child(img(picture.clone()).size_full()));
+            canvas_frame = canvas_frame.child(img(picture.clone()).size_full());
         }
-        // Outline and handles of the selected item.
-        if let Some((_, rect, locked, ..)) = selected(cx).and_then(|id| self.placed_items().into_iter().find(|i| i.0 == id)) {
+        area = area.child(canvas_frame).child(at(full).border_1().border_color(rgb(0x666971)));
+        // Outline and handles of the selected item; cropped sides and their handles are green, as in OBS.
+        if let Some((_, rect, locked, _, t)) = selected(cx).and_then(|id| self.placed_items().into_iter().find(|i| i.0 == id)) {
             let r = view.place(rect);
             let color = rgb(if locked { MUTED } else { ACCENT });
             area = area.child(at(r).border_1().border_color(color));
+            let c = t.crop;
+            let [x, y, w, h] = r;
+            for (cut, side) in [(c.left, [x - 1.0, y, 3.0, h]), (c.right, [x + w - 2.0, y, 3.0, h]), (c.top, [x, y - 1.0, w, 3.0]), (c.bottom, [x, y + h - 2.0, w, 3.0])] {
+                if cut > 0 {
+                    area = area.child(at(side).bg(rgb(GREEN)));
+                }
+            }
             if !locked {
                 for g in GRIPS {
                     let (x, y) = grip_point(r, g);
-                    area = area.child(at([x - HANDLE, y - HANDLE, HANDLE * 2.0, HANDLE * 2.0]).bg(color));
+                    // A corner is green when either of its two sides is cropped.
+                    let cut = (g.0 < 0 && c.left > 0) || (g.0 > 0 && c.right > 0) || (g.1 < 0 && c.top > 0) || (g.1 > 0 && c.bottom > 0);
+                    area = area.child(at([x - HANDLE, y - HANDLE, HANDLE * 2.0, HANDLE * 2.0]).bg(if cut { rgb(GREEN) } else { color }));
                 }
             }
         }

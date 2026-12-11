@@ -404,7 +404,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             // loading their pictures during a scene change would be seen as a hitch.
             for item in doc.collection.scenes.iter().flat_map(|s| &s.items) {
                 if let Some(source) = doc.collection.sources.get(&item.source) {
-                    if matches!(source.kind, live_scene::SourceKind::Browser { .. } | live_scene::SourceKind::Avatar { .. } | live_scene::SourceKind::Image { .. } | live_scene::SourceKind::Alerts { .. } | live_scene::SourceKind::TwitchChat { .. } | live_scene::SourceKind::TwitchViewers { .. } | live_scene::SourceKind::DiscordVoice { .. }) && (item.visible || !matches!(source.kind, live_scene::SourceKind::Browser { .. })) && !wanted.iter().any(|(id, _)| *id == source.id) {
+                    if matches!(source.kind, live_scene::SourceKind::Browser { .. } | live_scene::SourceKind::Avatar { .. } | live_scene::SourceKind::Image { .. } | live_scene::SourceKind::Alerts { .. } | live_scene::SourceKind::TwitchChat { .. } | live_scene::SourceKind::TwitchViewers { .. } | live_scene::SourceKind::DiscordVoice { .. } | live_scene::SourceKind::ExternalCam { .. }) && (item.visible || !matches!(source.kind, live_scene::SourceKind::Browser { .. })) && !wanted.iter().any(|(id, _)| *id == source.id) {
                         wanted.push((source.id, source.kind.clone()));
                     }
                 }

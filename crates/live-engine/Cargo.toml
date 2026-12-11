@@ -14,12 +14,14 @@ live-stream.workspace = true
 live-twitch.workspace = true
 live-web.workspace = true
 live-discord.workspace = true
+live-cam.workspace = true
 tracing.workspace = true
 live-scene.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 image.workspace = true
+sherpa-onnx = "=2.0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

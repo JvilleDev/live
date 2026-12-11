@@ -3,7 +3,7 @@
 
 use crate::components::{ACCENT, HOVER, LINE, MUTED, TEXT, heading, icon};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Context, Div, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Stateful, Window, div, ease_out_quint, prelude::*, px, rgb, rgba,
+    Animation, AnimationExt as _, AnyElement, App, Context, Div, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Role, SharedString, Stateful, Window, div, ease_out_quint, prelude::*, px, rgb, rgba,
 };
 use std::time::Duration;
 
@@ -90,6 +90,9 @@ pub trait Modal: Sized + 'static {
         false
     }
 
+    /// Called as the dialog starts to close, however it was asked to.
+    fn closing(&mut self, _: &mut Context<Self>) {}
+
     /// Close, once the fade has played.
     fn dismiss(&mut self, cx: &mut Context<Self>) {
         let motion = self.motion();
@@ -98,6 +101,7 @@ pub trait Modal: Sized + 'static {
         }
         motion.state = State::Closing;
         let serial = motion.serial;
+        self.closing(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CLOSING).await;
@@ -116,7 +120,8 @@ pub trait Modal: Sized + 'static {
     fn present(&mut self, frame: Frame, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let focus = self.motion().follow_focus(window, cx);
         let close = close_button().on_click(cx.listener(|this: &mut Self, _, _, cx| this.dismiss(cx)));
-        let mut card = card(frame.width).child(header(frame.glyph, frame.title, frame.subtitle, close)).child(frame.body).children(frame.footer);
+        let mut card = card(frame.width).id("dialog").role(Role::Dialog).aria_label(frame.title.clone())
+            .child(header(frame.glyph, frame.title, frame.subtitle, close)).child(frame.body).children(frame.footer);
         if let Some(height) = frame.height {
             card = card.h(px(height));
         }
@@ -133,7 +138,7 @@ pub trait Modal: Sized + 'static {
 }
 
 /// The dimmed window with `card` in the middle: the dimming fades and the card rises into place.
-fn overlay(motion: &Motion, shade: u32, card: Div, outside: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static) -> Div {
+fn overlay(motion: &Motion, shade: u32, card: Stateful<Div>, outside: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static) -> Div {
     let closing = motion.state == State::Closing;
     let key = motion.serial * 2 + closing as u64;
     let timing = move || Animation::new(if closing { CLOSING } else { OPENING }).with_easing(ease_out_quint());

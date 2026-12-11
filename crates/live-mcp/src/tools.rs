@@ -128,6 +128,8 @@ fn public_kind(kind: &SourceKind) -> Value {
             let site = url.split("://").nth(1).and_then(|r| r.split(['/', '?', '#']).next()).unwrap_or("");
             json!({ "kind": "browser", "site": site, "width": width, "height": height })
         }
+        // The token is all it takes to send video into the source.
+        SourceKind::ExternalCam { .. } => json!({ "kind": "external_cam" }),
         other => json!(other),
     }
 }

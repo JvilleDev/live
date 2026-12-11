@@ -115,7 +115,7 @@ impl Updates {
                     Ok(result) => Some(result),
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        Some(Err("La descarga se interrumpió.".into()))
+                        Some(Err("The download was interrupted.".into()))
                     }
                 };
                 let done = result.is_some();
@@ -161,7 +161,7 @@ impl Updates {
             return;
         }
         if self.outputting() {
-            self.error = Some("Detén la transmisión y la grabación antes de actualizar.".into());
+            self.error = Some("Stop streaming and recording before updating.".into());
             cx.notify();
             return;
         }
@@ -191,12 +191,12 @@ impl Updates {
                 if !verified {
                     this.state = State::Available(update);
                     this.error = Some(
-                        "El instalador cambió después de la descarga. Descárgalo de nuevo.".into(),
+                        "The installer changed after download. Download it again.".into(),
                     );
                 } else if this.outputting() {
                     this.state = State::Ready(update, path);
                     this.error =
-                        Some("Detén la transmisión y la grabación antes de actualizar.".into());
+                        Some("Stop streaming and recording before updating.".into());
                 } else {
                     let result = std::env::current_exe().and_then(|exe| {
                         Command::new(&path)
@@ -209,7 +209,7 @@ impl Updates {
                         Ok(_) => cx.quit(),
                         Err(error) => {
                             this.state = State::Ready(update, path);
-                            this.error = Some(format!("No se pudo iniciar el instalador: {error}"));
+                            this.error = Some(format!("Could not launch the installer: {error}"));
                         }
                     }
                 }
@@ -239,14 +239,14 @@ impl Updates {
             }
         };
         let row = match &this.state {
-            State::Checking if !compact => row.child(muted_text("Comprobando…")),
-            State::Installing => row.child(muted_text("Preparando instalación…")),
+            State::Checking if !compact => row.child(muted_text("Checking for updates…")),
+            State::Installing => row.child(muted_text("Preparing to install…")),
             State::Current | State::Failed(_) if !compact => {
                 let target = entity.clone();
                 let label = if matches!(this.state, State::Failed(_)) {
-                    "Volver a comprobar"
+                    "Check Again"
                 } else {
-                    "Comprobar actualizaciones"
+                    "Check for Updates"
                 };
                 row.child(
                     action("update-check", label.into())
@@ -257,9 +257,9 @@ impl Updates {
                 let target = entity.clone();
                 let update = update.clone();
                 let label = if compact {
-                    "Actualizar".into()
+                    "Update Available".into()
                 } else {
-                    format!("Descargar v{}", update.version)
+                    format!("Download v{}", update.version)
                 };
                 row.child(
                     action("update-download", label)
@@ -279,9 +279,9 @@ impl Updates {
                 let update = update.clone();
                 let path = path.clone();
                 let label = if compact {
-                    "Instalar".into()
+                    "Install".into()
                 } else {
-                    format!("Instalar v{}", update.version)
+                    format!("Install v{}", update.version)
                 };
                 row.child(
                     action("update-install", label)
@@ -369,16 +369,16 @@ fn latest() -> Result<Option<Update>, String> {
     let release: Release = match response {
         Ok(response) => response
             .into_json()
-            .map_err(|_| "GitHub devolvió una versión ilegible.")?,
+            .map_err(|_| "GitHub returned unreadable release data.")?,
         Err(ureq::Error::Status(404, _)) => return Ok(None),
-        Err(error) => return Err(format!("No se pudo comprobar la actualización: {error}")),
+        Err(error) => return Err(format!("Could not check for updates: {error}")),
     };
     let tag = release
         .tag_name
         .strip_prefix('v')
-        .ok_or("La etiqueta de GitHub no tiene el formato vX.Y.Z.")?;
+        .ok_or("The GitHub release tag must use the vX.Y.Z format.")?;
     let version =
-        Version::parse(tag).map_err(|_| "La versión publicada en GitHub no es válida.")?;
+        Version::parse(tag).map_err(|_| "The GitHub release version is invalid.")?;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo package version");
     if !version.pre.is_empty() || !version.build.is_empty() || version <= current {
         return Ok(None);
@@ -387,13 +387,13 @@ fn latest() -> Result<Option<Update>, String> {
         .assets
         .into_iter()
         .find(|asset| asset.name == INSTALLER && (1..=MAX_SIZE).contains(&asset.size))
-        .ok_or("La versión publicada no tiene un instalador válido para Windows x64.")?;
+        .ok_or("The GitHub release is missing a valid Windows x64 installer.")?;
     let sha256 = asset
         .digest
         .as_deref()
         .and_then(|digest| digest.strip_prefix("sha256:"))
         .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or("GitHub no publicó la suma SHA-256 del instalador.")?;
+        .ok_or("GitHub did not publish a SHA-256 checksum for the installer.")?;
     Ok(Some(Update {
         version,
         size: asset.size,
@@ -410,7 +410,7 @@ fn cache() -> Option<PathBuf> {
 }
 
 fn download(update: &Update, progress: &AtomicU64) -> Result<PathBuf, String> {
-    let cache = cache().ok_or("No se pudo localizar la carpeta local de actualizaciones.")?;
+    let cache = cache().ok_or("Could not locate the local updates folder.")?;
     let id = Uuid::new_v4();
     let part = cache.join(format!("{id}.part"));
     let exe = cache.join(format!("{id}.exe"));
@@ -436,14 +436,14 @@ fn download(update: &Update, progress: &AtomicU64) -> Result<PathBuf, String> {
             }
             bytes += len as u64;
             if bytes > update.size {
-                return Err("El instalador excede el tamaño publicado.".into());
+                return Err("The installer exceeds the published file size.".into());
             }
             file.write_all(&buffer[..len])?;
             digest.update(&buffer[..len]);
             progress.store(bytes, Ordering::Relaxed);
         }
         if bytes != update.size || format!("{:x}", digest.finalize()) != update.sha256 {
-            return Err("El instalador no coincide con la suma SHA-256 publicada.".into());
+            return Err("The installer does not match the published SHA-256 checksum.".into());
         }
         file.sync_all()?;
         drop(file);
@@ -452,7 +452,7 @@ fn download(update: &Update, progress: &AtomicU64) -> Result<PathBuf, String> {
     })();
     if let Err(error) = result {
         let _ = fs::remove_file(&part);
-        return Err(format!("No se pudo descargar la actualización: {error}"));
+        return Err(format!("Could not download the update: {error}"));
     }
     Ok(exe)
 }

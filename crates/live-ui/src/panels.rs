@@ -8,7 +8,8 @@ use gpui_kit::{
     prelude::*, px, relative, rgb, rgba,
 };
 use live_core::Metric;
-use live_engine::{Command, Effect, Engine, ItemPatch, MicFilters, StreamState, Transition, VideoPatch, scene::SourceKind, secrets, twitch::Login};
+use live_engine::{Effect, Engine, ItemPatch, MicFilters, StreamState, Transition, VideoPatch, scene::SourceKind, secrets, twitch::Login};
+use crate::output_controls::OutputControls;
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -319,6 +320,7 @@ pub(crate) fn source_icon(kind: &SourceKind) -> &'static str {
         SourceKind::Color { .. } => "palette",
         SourceKind::Video { .. } => "film",
         SourceKind::Camera { .. } => "camera",
+        SourceKind::ExternalCam { .. } => "smartphone",
         SourceKind::Slideshow { .. } => "images",
         SourceKind::MusicPlaylist { .. } => "music",
         SourceKind::AudioInput { .. } => "mic",
@@ -327,6 +329,7 @@ pub(crate) fn source_icon(kind: &SourceKind) -> &'static str {
         SourceKind::Text { .. } => "type",
         SourceKind::Countdown(_) => "timer",
         SourceKind::Avatar { .. } => "user-round",
+        SourceKind::LiveCaptions { .. } => "captions",
         SourceKind::TwitchChat { .. } => "message-square",
         SourceKind::Alerts { .. } => "bell",
         SourceKind::TwitchViewers { .. } => "eye",
@@ -840,17 +843,8 @@ impl LivePanel {
         let key_saved = secrets::has_stream_key(&profile);
         let twitch = self.engine.twitch().state();
         let signed_in = matches!(twitch.login, Login::SignedIn(_));
-        let have_key = key_saved || signed_in || std::env::var_os("LIVE_RTMP_URL").is_some();
-        let main = if streaming {
-            control_button("stop", "Stop Streaming", false, true).on_click(cx.listener(|this, _, _, _| this.engine.send(Command::StopStream)))
-        } else {
-            let b = control_button("start", "Start Streaming", true, false);
-            if have_key {
-                b.on_click(cx.listener(|this, _, _, cx| this.go_live(cx)))
-            } else {
-                b.opacity(0.45)
-            }
-        };
+        let output = OutputControls::shared(cx);
+        let main = output.read(cx).stream_button(&snap, false);
         let account = self.twitch_account(cx);
         let mut c = div().id("stream-panel").flex().flex_col().gap(px(8.)).p(px(10.)).size_full().overflow_y_scroll().child(account).child(main).child(
             div().flex().items_center().gap(px(8.)).child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(color))).child(div().child(label)).child(muted_text(up.unwrap_or_default())),
@@ -878,13 +872,13 @@ impl LivePanel {
                 }))));
             }
         }
-        c = match &snap.recording {
-            Some(r) => c
-                .child(control_button("rec-stop", format!("Stop Recording  {:02}:{:02}:{:02}", r.secs / 3600, r.secs / 60 % 60, r.secs % 60), false, true)
-                    .on_click(cx.listener(|this, _, _, _| this.engine.send(Command::StopRecording))))
-                .child(muted_text(format!("{:.1} MB \u{00b7} {}", r.bytes as f64 / 1e6, r.path)).text_size(px(11.))),
-            None => c.child(control_button("rec-start", "Start Recording", false, false).on_click(cx.listener(|this, _, _, _| this.engine.send(Command::StartRecording)))),
-        };
+        c = c.child(output.read(cx).record_button(&snap, false));
+        if let Some(r) = &snap.recording {
+            c = c.child(muted_text(format!("{:.1} MB \u{00b7} {}", r.bytes as f64 / 1e6, r.path)).text_size(px(11.)));
+        }
+        if let Some(e) = &output.read(cx).stream_error {
+            c = c.child(div().text_color(rgb(ACCENT)).text_size(px(11.)).child(e.clone()));
+        }
         if let Some(e) = &snap.record_error {
             c = c.child(div().text_color(rgb(ACCENT)).text_size(px(11.)).child(e.clone()));
         }
@@ -893,30 +887,6 @@ impl LivePanel {
         }
         c = c.child(control_button("open-settings", "Settings", false, false).on_click(|_, _, cx| crate::settings::request(cx)));
         c.into_any_element()
-    }
-
-    /// Start publishing; fetching the key from Twitch happens off the UI thread.
-    fn go_live(&mut self, cx: &mut Context<Self>) {
-        if let Ok(url) = std::env::var("LIVE_RTMP_URL") {
-            self.engine.send(Command::StartStream { url });
-            return;
-        }
-        let engine = self.engine.clone();
-        let url = cx.background_executor().spawn(async move { engine.stream_url() });
-        cx.spawn(async move |this, cx| {
-            let url = url.await;
-            let _ = this.update(cx, |this, cx| {
-                match url {
-                    Ok(url) => {
-                        this.message = None;
-                        this.engine.send(Command::StartStream { url });
-                    }
-                    Err(e) => this.message = Some(e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     /// Sign-in state: connect, approve a code, or who is signed in.

@@ -15,6 +15,11 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - name: Set up the MSVC speech runtime
+        shell: pwsh
+        run: |
+          $lib = & ./scripts/setup-sherpa-runtime.ps1
+          "SHERPA_ONNX_LIB_DIR=$lib" >> $env:GITHUB_ENV
       - run: cargo build --locked --workspace
       - run: cargo test --locked --workspace
 
@@ -29,6 +34,11 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+      - name: Set up the MSVC speech runtime
+        shell: pwsh
+        run: |
+          $lib = & ./scripts/setup-sherpa-runtime.ps1
+          "SHERPA_ONNX_LIB_DIR=$lib" >> $env:GITHUB_ENV
       - name: Verify the version and build the installer
         shell: pwsh
         run: |

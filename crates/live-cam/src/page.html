@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Live camera</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #101112; color: #e3e4e7; font: 15px system-ui, sans-serif; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  .bar { position: fixed; left: 0; right: 0; bottom: 0; padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+         background: rgba(0,0,0,.55); text-align: center; }
+</style>
+</head>
+<body>
+<video id="view" autoplay muted playsinline></video>
+<div class="bar"><span id="status">Starting the camera…</span></div>
+<script>
+const view = document.getElementById('view');
+const status = document.getElementById('status');
+const client = Math.random().toString(36).slice(2) + Date.now().toString(36);
+let stream = null, peer = null, sender = null, timer = null, lock = null;
+
+// What Live asks for. The camera is run from there.
+let wanted = { front: false, set: {} };
+let channel = null, initial = {}, applied = new Set(), facing = 'environment';
+let work = Promise.resolve();
+const CONTROLS = ['zoom', 'exposureCompensation', 'exposureTime', 'iso', 'focusDistance',
+                  'colorTemperature', 'brightness', 'contrast', 'saturation', 'sharpness', 'torch'];
+// Controls that only work once their automatic mode is off.
+const MODES = { exposureTime: 'exposureMode', iso: 'exposureMode', focusDistance: 'focusMode',
+                colorTemperature: 'whiteBalanceMode' };
+
+const say = text => { status.textContent = text; };
+const videoTrack = () => stream && stream.getVideoTracks()[0];
+const capabilities = track => (track.getCapabilities ? track.getCapabilities() : {});
+
+async function camera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+  });
+  view.srcObject = stream;
+  const track = videoTrack();
+  track.contentHint = 'motion';
+  // The system takes the camera away from a page in the background.
+  track.onended = () => { stream = null; };
+  if (sender) await sender.replaceTrack(track);
+  initial = track.getSettings();
+  applied.clear();
+  // Some phones only list their controls a moment after the camera starts.
+  setTimeout(() => {
+    if (videoTrack() !== track) return;
+    initial = { ...track.getSettings(), ...initial };
+    queue(async () => { await apply(); report(); });
+  }, 700);
+  return track;
+}
+
+function queue(task) {
+  work = work.then(task).catch(error => say(error.message));
+}
+
+async function apply() {
+  const track = videoTrack();
+  if (!track) return;
+  const can = capabilities(track);
+  const sets = [];
+  for (const name of CONTROLS) {
+    if (!(name in can)) continue;
+    const chosen = name in wanted.set;
+    // Untouched controls are left to the phone.
+    if (!chosen && !applied.has(name)) continue;
+    const mode = MODES[name];
+    if (mode && can[mode]) {
+      const manual = Object.keys(wanted.set).some(other => MODES[other] === mode);
+      const value = manual ? 'manual' : 'continuous';
+      if (can[mode].includes(value)) sets.push({ [mode]: value });
+    }
+    let value = chosen ? wanted.set[name] : initial[name];
+    if (name === 'torch') value = !!value;
+    if (value !== undefined && (chosen || !mode)) sets.push({ [name]: value });
+    if (chosen) applied.add(name); else applied.delete(name);
+  }
+  if (sets.length) await track.applyConstraints({ advanced: sets }).catch(() => {});
+}
+
+// Tell Live what this camera can do.
+function report() {
+  const track = videoTrack();
+  if (!channel || channel.readyState !== 'open' || !track) return;
+  const can = capabilities(track);
+  const now = track.getSettings();
+  const controls = [];
+  for (const name of CONTROLS) {
+    const range = can[name];
+    if (range === undefined) continue;
+    if (name === 'torch') {
+      if (range === true || (Array.isArray(range) && range.includes(true))) {
+        controls.push({ name, min: 0, max: 1, step: 1, value: now.torch ? 1 : 0 });
+      }
+    } else if (range.max > range.min) {
+      controls.push({ name, min: range.min, max: range.max, step: range.step || 0, value: now[name] ?? range.min });
+    }
+  }
+  channel.send(JSON.stringify({ controls }));
+}
+
+async function obey(message) {
+  wanted = message;
+  const side = wanted.front ? 'user' : 'environment';
+  if (side !== facing) {
+    facing = side;
+    await camera();
+  }
+  await apply();
+  report();
+}
+
+function again(delay) {
+  clearTimeout(timer);
+  timer = setTimeout(() => connect(true), delay);
+}
+
+async function connect(retry) {
+  clearTimeout(timer);
+  if (peer) peer.close();
+  sender = null;
+  const mine = peer = new RTCPeerConnection();
+  channel = mine.createDataChannel('controls');
+  channel.onopen = report;
+  channel.onmessage = event => queue(() => obey(JSON.parse(event.data)));
+  try {
+    const track = videoTrack() || await camera();
+    sender = mine.addTransceiver(track, { direction: 'sendonly', streams: [stream] }).sender;
+    mine.onconnectionstatechange = () => {
+      if (mine !== peer) return;
+      const state = mine.connectionState;
+      if (state === 'connected') say('Sending video to Live');
+      if (state === 'failed') { say('Connection lost, retrying…'); again(1000); }
+      if (state === 'disconnected') { say('Connection lost, retrying…'); again(5000); }
+      if (state === 'connected') clearTimeout(timer);
+    };
+    await mine.setLocalDescription(await mine.createOffer());
+    say('Connecting…');
+    const reply = await fetch(location.pathname, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/sdp', 'X-Client': client, 'X-Retry': retry ? '1' : '0' },
+      body: mine.localDescription.sdp,
+    });
+    const text = await reply.text();
+    if (mine !== peer) return;
+    if (reply.status === 409 || reply.status === 404) { say(text); mine.close(); return; }
+    if (!reply.ok) throw new Error(text);
+    await mine.setRemoteDescription({ type: 'answer', sdp: text });
+    const parameters = sender.getParameters();
+    if (parameters.encodings && parameters.encodings.length) {
+      parameters.encodings[0].maxBitrate = 8000000;
+      await sender.setParameters(parameters).catch(() => {});
+    }
+    // No connection in a while: usually the computer's firewall.
+    timer = setTimeout(() => {
+      if (mine === peer && mine.connectionState !== 'connected') {
+        say('Cannot reach the computer. Check its firewall and the Wi-Fi.');
+        again(3000);
+      }
+    }, 10000);
+  } catch (error) {
+    if (mine !== peer) return;
+    if (error.name === 'NotAllowedError') { say('Allow the camera, then reload the page.'); return; }
+    say(error.message || 'Could not connect');
+    again(3000);
+  }
+}
+
+async function awake() {
+  try { lock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState !== 'visible') return;
+  awake();
+  if (!stream) { try { await camera(); } catch (e) {} }
+  if (!peer || peer.connectionState !== 'connected') connect(true);
+});
+
+if (!navigator.mediaDevices) say('This browser does not give access to the camera here.');
+else { awake(); connect(false); }
+</script>
+</body>
+</html>

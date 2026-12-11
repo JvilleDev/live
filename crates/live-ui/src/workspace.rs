@@ -1,6 +1,7 @@
 use crate::add_source::AddSourceDialog;
 use crate::dialogs::Dialogs;
 use crate::menu::ContextMenu;
+use crate::output_controls::OutputControls;
 use crate::library::LibraryDialog;
 use crate::settings::SettingsDialog;
 use crate::updates::Updates;
@@ -113,6 +114,7 @@ struct Workspace {
     settings: Entity<SettingsDialog>,
     updates: Entity<Updates>,
     _watch_updates: gpui_kit::Subscription,
+    _watch_output: gpui_kit::Subscription,
     dialogs: Entity<Dialogs>,
     menu: Entity<ContextMenu>,
 }
@@ -134,10 +136,28 @@ impl Workspace {
         let library = cx.new(|cx| LibraryDialog::new(engine.clone(), cx));
         let updates = cx.new(|cx| Updates::new(engine.clone(), cx));
         let watch_updates = cx.observe(&updates, |_, _, cx| cx.notify());
+        let watch_output = cx.observe(&OutputControls::shared(cx), |_, _, cx| cx.notify());
         let settings = cx.new(|cx| SettingsDialog::new(engine.clone(), updates.clone(), cx));
         let dialogs = cx.new(|cx| Dialogs::new(engine.clone(), cx));
         let menu = cx.new(ContextMenu::new);
-        Self { area, engine, logo, add_source, library, settings, updates, _watch_updates: watch_updates, dialogs, menu }
+        Self { area, engine, logo, add_source, library, settings, updates, _watch_updates: watch_updates, _watch_output: watch_output, dialogs, menu }
+    }
+
+    fn output_bar(&self, cx: &Context<Self>) -> Div {
+        let output = OutputControls::shared(cx);
+        let controls = output.read(cx);
+        let snap = self.engine.snapshot();
+        let stream_error = controls.stream_error.as_ref().or(match &snap.stream {
+            StreamState::Error(error) => Some(error),
+            _ => None,
+        });
+        div().flex().flex_shrink_0().items_center().justify_end().gap(px(8.)).px(px(12.)).py(px(6.))
+            .border_b_1().border_color(rgb(LINE)).text_size(px(12.))
+            .child(div().flex_1().min_w(px(0.)).text_color(rgb(ACCENT)).children(
+                stream_error.into_iter().chain(snap.record_error.as_ref()).map(|error| div().child(error.clone())),
+            ))
+            .child(controls.record_button(&snap, true))
+            .child(controls.stream_button(&snap, true))
     }
 
     /// The studio's menu and settings on the left; on the right only what matters right now.
@@ -202,7 +222,7 @@ impl Workspace {
             let drops_color = if dropped_video > 0 || dropped_audio > 0 { AMBER } else { MUTED };
             status = status
                 .child(metric("activity", format!("{actual}/{target} kbps"), color))
-                .child(metric("triangle-alert", format!("Desc. {dropped_video} V / {dropped_audio} A"), drops_color));
+                .child(metric("triangle-alert", format!("Drops {dropped_video} V / {dropped_audio} A"), drops_color));
             if reconnects > 0 {
                 status = status.child(metric("refresh-cw", format!("{reconnects}"), AMBER));
             }
@@ -251,6 +271,7 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .child(self.title_bar(window, cx))
+            .child(self.output_bar(cx))
             .child(div().flex_1().min_h(px(0.)).child(self.area.clone()))
             .child(self.add_source.clone())
             .child(self.settings.clone())
@@ -272,6 +293,7 @@ pub fn run() {
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         crate::theme::apply(cx);
+        OutputControls::init(engine.clone(), cx);
         for kind in PanelKind::ALL {
             let e = engine.clone();
             register_panel(cx, kind.name(), move |_ctx, window, cx| panel(kind, &e, window, cx));
