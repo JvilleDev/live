@@ -505,7 +505,7 @@ mod tests {
     #[test]
     fn pkce_and_the_browser_return() {
         // The example in RFC 7636.
-        assert_eq!(challenge("dBjftJeZ4CVP-mB92K27uhbUJU1zdr1vLa5CmGGZPqs"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        assert_eq!(challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
         assert_eq!(callback("GET /callback?code=4%2Fab&state=s1 HTTP/1.1", "s1"), Some(Ok("4/ab".into())));
         assert_eq!(callback("GET /callback?code=x&state=other HTTP/1.1", "s1"), None);
         assert!(callback("GET /callback?error=access_denied&state=s1 HTTP/1.1", "s1").unwrap().is_err());
