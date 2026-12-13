@@ -23,4 +23,10 @@ El control por Wi-Fi requiere cambios en la app de Windows (rama `main`) y todav
 
 ## Compilar
 
-Abre la carpeta en Android Studio, que descarga Gradle y el SDK necesarios. El proyecto aún no incluye `gradlew`; se genera con `gradle wrapper`.
+Necesita el JDK 17 (`JAVA_HOME`) y el SDK de Android 35 (`ANDROID_HOME` o `sdk.dir` en `local.properties`).
+
+```powershell
+.\gradlew.bat assembleDebug testDebugUnitTest
+```
+
+El APK queda en `app/build/outputs/apk/debug/app-debug.apk`.
