@@ -57,7 +57,50 @@ The running app serves MCP over HTTP on `http://127.0.0.1:47800/mcp` (`LIVE_MCP_
 
 Tools: `get_state`, `list_windows`, `screenshot`, `create_scene`, `set_active_scene`, `remove_scene`, `add_source` (window, image, color), `update_item`, `reorder_item`, `remove_item`, `set_audio`, `set_video_config`, `start_stream`, `stop_stream`.
 
-Security: loopback only, bearer token in `%APPDATA%\Live\mcp.json`, browser origins rejected, the stream key is never returned. `start_stream` is refused unless you switch on "Agent (MCP) may go live" in the Stream panel.
+Security: this endpoint is loopback only (the network access below is a separate one), bearer token in `%APPDATA%\Live\mcp.json`, browser origins rejected, the stream key is never returned. `start_stream` is refused unless you switch on "Agent (MCP) may go live" in the Stream panel.
+
+## Remote control from the local network
+
+Off by default. Switch on **Settings > General > Remote control > Allow on this network**, and allow
+Live in the Windows firewall (TCP 47802, UDP 47803) on private networks. The USB way (`adb reverse`
+to port 47800) keeps working and does not need it.
+
+- Each phone asks to connect and you accept it on the PC after comparing a six digit code. Each one
+  gets its own token; **Remove** in the same settings takes it back. `mcp.json` is never used here.
+- HTTPS with a certificate made by this computer, which the phone pins when pairing. Its key is
+  encrypted for your Windows user.
+- Only private and link-local IPv4 peers are served, `Host` must be the literal address and port
+  (no names: DNS rebinding) and requests with an `Origin` are refused.
+- `start_stream` still needs "May start and stop the stream".
+
+A paired device can do everything an agent can: see the picture and change scenes, sound and output.
+
+### How a client connects
+
+1. **Discover**: broadcast the bytes `LIVE_DISCOVER 1` to UDP 47803. Live answers
+   `{"live":1,"name":"<computer>","port":47802}`.
+2. **TLS**: connect to `https://<ip>:47802`. The certificate is self-signed: while pairing, accept it
+   and remember the SHA-256 of its DER; from then on accept only that one.
+3. `POST /pair/start` `{"device":"<model>","commit":"<hex SHA-256 of client_nonce>"}`, where
+   `client_nonce` is 16 random bytes. Answer: `{"pairing_id":"...","server_nonce":"<hex, 16 bytes>"}`.
+4. Show the code: `SHA-256(cert_sha256 || client_nonce || server_nonce)`, first 4 bytes as a
+   big-endian unsigned number, modulo 1000000, six digits with leading zeros. For `cert_sha256` =
+   SHA-256 of the text `cert`, client nonce bytes `00`..`0f` and server nonce `10`..`1f` it is `235962`.
+5. `POST /pair/finish` `{"pairing_id":"...","client_nonce":"<hex>"}`. It answers when the user does
+   (read timeout of more than 60 s): `200 {"token":"..."}`. Keep the token encrypted.
+6. `POST /mcp` with `Authorization: Bearer <token>`: the same JSON-RPC as the local endpoint.
+
+Every request is one connection, sends `Content-Length` and gets `Connection: close`.
+
+| Status | Meaning |
+|---|---|
+| 400 | Malformed, or `client_nonce` does not match `commit` |
+| 401 | Unknown or removed token: pair again |
+| 403 | Refused by the user, access off, or wrong `Host`/`Origin` |
+| 404 | Unknown path or `pairing_id` |
+| 408 | No answer in 60 s, or `finish` came more than 30 s after `start` |
+| 409 | Another request is waiting |
+| 429 | Just refused or ignored: wait 10 s |
 
 ## Audio, editing and shortcuts
 

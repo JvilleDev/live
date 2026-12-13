@@ -7,6 +7,11 @@ publish.workspace = true
 [dependencies]
 live-engine.workspace = true
 live-capture.workspace = true
+live-cam.workspace = true
+# The same versions and backend as the camera server.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.14"
+sha2 = "0.10"
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

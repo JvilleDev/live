@@ -60,6 +60,15 @@ fn read_protected(path: PathBuf) -> Option<String> {
     String::from_utf8(take(out)).ok()
 }
 
+/// Keep another secret of the app (the network access key) encrypted the same way.
+pub fn save_protected(path: &std::path::Path, secret: &str) -> Result<(), String> {
+    write_protected(path.to_path_buf(), secret)
+}
+
+pub fn load_protected(path: &std::path::Path) -> Option<String> {
+    read_protected(path.to_path_buf())
+}
+
 pub fn save_stream_key(profile: &str, key: &str) -> Result<(), String> {
     let key = key.trim();
     if key.is_empty() {

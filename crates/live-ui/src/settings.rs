@@ -4,7 +4,7 @@
 use crate::components::{ACCENT, LINE, MUTED, chip, code_text, error_text, heading, icon, primary_button, select, switch, wrap_row};
 use crate::menu::{Entry, dropdown, item};
 use crate::modal::{self, Frame, Modal, Motion};
-use crate::panels::MCP_URL;
+use crate::panels::{LAN, MCP_URL};
 use crate::updates::Updates;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -770,7 +770,8 @@ impl SettingsDialog {
             this.dismiss(cx);
             crate::library::request(cx);
         }));
-        vec![
+        let remote = self.remote_control(cx);
+        let mut cards = vec![
             card("Updates", vec![setting(
                 concat!("Live v", env!("CARGO_PKG_VERSION")),
                 "Stable releases from GitHub",
@@ -783,7 +784,36 @@ impl SettingsDialog {
                 setting("May start and stop the stream", "", allow),
             ]),
             card("Library", vec![setting("Scene collections, profiles and OBS import", "", library)]),
-        ]
+        ];
+        // Next to the other way in from outside.
+        cards.splice(4..4, remote);
+        cards
+    }
+
+    /// Phones on the local network: the switch and who has been let in.
+    fn remote_control(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let lan = LAN.get()?;
+        let status = lan.status();
+        let on = status.enabled;
+        let allow = switch("set-lan", on).on_click(cx.listener(move |this, _, _, cx| {
+            this.error = lan.set_enabled(!on).err();
+            cx.notify();
+        }));
+        let help = "Phones on this network can ask to connect; you approve each one here. Windows may ask to let Live through the firewall.";
+        let mut rows = vec![setting("Allow on this network", help, allow)];
+        if on {
+            let problem = status.error.map(|e| format!("Not listening: {e}. Switch off and on to retry."));
+            let address = status.address.unwrap_or_else(|| "No network".into());
+            rows.push(setting("Address", problem.unwrap_or_else(|| "Encrypted. The phone finds it by itself.".into()), hint(address)));
+        }
+        for (i, (id, name)) in status.devices.into_iter().enumerate() {
+            let remove = button(("lan-remove", i), "Remove").on_click(cx.listener(move |this, _, _, cx| {
+                this.error = lan.revoke(&id).err();
+                cx.notify();
+            }));
+            rows.push(setting(name, "Paired device", remove));
+        }
+        Some(card("Remote control", rows))
     }
 }
 

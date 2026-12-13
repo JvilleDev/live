@@ -12,6 +12,7 @@ mod menu;
 mod modal;
 mod moderation;
 mod output_controls;
+mod pairing;
 mod library;
 mod panels;
 mod preview;

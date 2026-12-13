@@ -4,6 +4,7 @@ use crate::filters::FiltersDialog;
 use crate::menu::ContextMenu;
 use crate::output_controls::OutputControls;
 use crate::library::LibraryDialog;
+use crate::pairing::PairPrompt;
 use crate::settings::SettingsDialog;
 use crate::updates::Updates;
 use crate::panels::{LivePanel, PanelKind};
@@ -116,6 +117,7 @@ struct Workspace {
     updates: Entity<Updates>,
     _watch_updates: gpui_kit::Subscription,
     dialogs: Entity<Dialogs>,
+    pairing: Entity<PairPrompt>,
     filters: Entity<FiltersDialog>,
     menu: Entity<ContextMenu>,
 }
@@ -139,9 +141,10 @@ impl Workspace {
         let watch_updates = cx.observe(&updates, |_, _, cx| cx.notify());
         let settings = cx.new(|cx| SettingsDialog::new(engine.clone(), updates.clone(), cx));
         let dialogs = cx.new(|cx| Dialogs::new(engine.clone(), cx));
+        let pairing = cx.new(PairPrompt::new);
         let filters = cx.new(|cx| FiltersDialog::new(engine.clone(), cx));
         let menu = cx.new(ContextMenu::new);
-        Self { area, engine, logo, add_source, library, settings, updates, _watch_updates: watch_updates, dialogs, filters, menu }
+        Self { area, engine, logo, add_source, library, settings, updates, _watch_updates: watch_updates, dialogs, filters, menu, pairing }
     }
 
     /// The studio's menu on the left; on the right only what matters right now.
@@ -258,6 +261,8 @@ impl Render for Workspace {
             .child(self.dialogs.clone())
             .child(self.filters.clone())
             .child(self.menu.clone())
+            // Above everything: it can arrive at any moment.
+            .child(self.pairing.clone())
     }
 }
 
@@ -267,6 +272,9 @@ pub fn run() {
     match live_mcp::start(engine.clone()) {
         Ok(info) => {
             let _ = crate::panels::MCP_URL.set(info.url);
+            if let Some(lan) = info.lan {
+                let _ = crate::panels::LAN.set(lan);
+            }
         }
         Err(e) => tracing::warn!("MCP server not started: {e}"),
     }
