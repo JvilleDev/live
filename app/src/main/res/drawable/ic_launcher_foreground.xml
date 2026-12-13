@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The mark from assets/logo.svg on `main`. Its 240 unit tile maps to the 72dp that stay visible. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.3"
+        android:scaleY="0.3"
+        android:translateX="15.6"
+        android:translateY="15.6">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M 94 128 A 34 34 0 1 0 162 128 A 34 34 0 1 0 94 128 Z" />
+        <path
+            android:pathData="M 83.7 74.8 A 69.25 69.25 0 0 0 83.7 181.2 M 172.3 74.8 A 69.25 69.25 0 0 1 172.3 181.2"
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="22" />
+    </group>
+</vector>
