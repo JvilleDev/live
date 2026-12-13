@@ -37,7 +37,7 @@ object Icons {
     val plug = lines("M9 7V3M15 7V3M7 7h10v5a5 5 0 0 1-10 0zM12 17v4")
     val broadcast = lines("M12 10a2 2 0 1 1 0 4a2 2 0 1 1 0-4M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.6 18.4a9 9 0 0 1 0-12.8M18.4 5.6a9 9 0 0 1 0 12.8")
     val monitor = lines("M3 5h18v11H3zM8 20h8M12 16v4")
-    val chevron = lines("M9 6l6 6-6 6")
+    val phone = lines("M8 3h8a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM11 18h2")
 }
 
 /** A platform's mark and color, or `null` for a destination that has neither. */
