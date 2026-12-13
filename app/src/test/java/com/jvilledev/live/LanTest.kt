@@ -14,6 +14,12 @@ class LanTest {
     }
 
     @Test
+    fun codeMatchesTheDesktopExample() {
+        val code = verificationCode(sha256("cert".toByteArray()), ByteArray(16) { it.toByte() }, ByteArray(16) { (it + 16).toByte() })
+        assertEquals("235962", code)
+    }
+
+    @Test
     fun codeDependsOnTheCertificate() {
         val nonce = ByteArray(16) { it.toByte() }
         val code = verificationCode(ByteArray(32), nonce, nonce)

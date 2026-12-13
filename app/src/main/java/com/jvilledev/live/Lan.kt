@@ -163,6 +163,8 @@ class PairingRequest private constructor(
                         200 -> JSONObject(text)
                         403 -> throw StudioException("The PC rejected the request.")
                         408 -> throw StudioException("Nobody answered on the PC.")
+                        409 -> throw StudioException("Another phone is waiting on the PC. Try again.")
+                        429 -> throw StudioException("Wait a few seconds and try again.")
                         else -> throw StudioException("Live answered with HTTP $status.")
                     }
                 } finally {
