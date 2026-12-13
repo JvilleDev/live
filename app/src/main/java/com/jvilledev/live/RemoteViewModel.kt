@@ -1,19 +1,36 @@
 package com.jvilledev.live
 
 import android.app.Application
+import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+/** A request to join [pc]; the code appears once the PC has answered. */
+data class Pairing(val pc: Pc, val code: String?)
+
 class RemoteViewModel(application: Application) : AndroidViewModel(application) {
     private val store = TokenStore(application)
-    private var client by mutableStateOf(store.load()?.let { (port, token) -> StudioClient(port, token) })
+    private var client by mutableStateOf(store.load()?.let(::StudioClient))
+    private var pairingJob: Job? = null
+
+    /** The PCs that answered the last searches. */
+    var found by mutableStateOf(emptyList<Pc>())
+        private set
+
+    /** The request waiting for an answer on a PC. */
+    var pairing by mutableStateOf<Pairing?>(null)
+        private set
+
+    var pairingError by mutableStateOf<String?>(null)
+        private set
 
     val configured: Boolean get() = client != null
 
@@ -29,11 +46,52 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     var actionError by mutableStateOf<String?>(null)
         private set
 
-    fun connect(port: Int, token: String) {
-        store.save(port, token)
+    suspend fun search() {
+        found = discover()
+    }
+
+    fun pair(pc: Pc) {
+        pairingError = null
+        pairing = Pairing(pc, null)
+        pairingJob = viewModelScope.launch {
+            try {
+                val request = PairingRequest.start(pc, Build.MODEL)
+                pairing = Pairing(pc, request.code)
+                connect(request.accept())
+            } catch (e: StudioException) {
+                pairingError = e.message
+            }
+            pairing = null
+        }
+    }
+
+    fun cancelPairing() {
+        pairingJob?.cancel()
+        pairing = null
+    }
+
+    fun connect(connection: Connection) {
+        store.save(connection)
         state = null
         connectionError = null
-        client = StudioClient(port, token)
+        client = StudioClient(connection)
+    }
+
+    /** The PC may have got another address: its certificate says which one it is. */
+    private suspend fun relocate(lost: StudioClient) {
+        val old = lost.connection
+        if (old.pin == null) return
+        for (pc in discover()) {
+            if (pc.host == old.host && pc.port == old.port) continue
+            val moved = old.copy(host = pc.host, port = pc.port)
+            val answers = try {
+                StudioClient(moved).state()
+                true
+            } catch (_: StudioException) {
+                false
+            }
+            if (answers && client === lost) return connect(moved)
+        }
     }
 
     fun disconnect() {
@@ -63,6 +121,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             if (client !== current) return
             state = null
             connectionError = e.message
+            relocate(current)
         }
     }
 

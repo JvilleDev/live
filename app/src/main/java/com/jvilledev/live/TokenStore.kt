@@ -10,26 +10,32 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** The port and token, the token encrypted with a key that stays in the Android Keystore. */
+/** The saved connection, its token encrypted with a key that stays in the Android Keystore. */
 class TokenStore(context: Context) {
     private val prefs = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
 
-    fun load(): Pair<Int, String>? {
+    fun load(): Connection? {
         val saved = prefs.getString("token", null) ?: return null
         return runCatching {
             val bytes = Base64.decode(saved, Base64.NO_WRAP)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes, 0, IV_SIZE))
             val token = String(cipher.doFinal(bytes, IV_SIZE, bytes.size - IV_SIZE))
-            prefs.getInt("port", DEFAULT_PORT) to token
+            val host = prefs.getString("host", null) ?: Connection.USB_HOST
+            Connection(host, prefs.getInt("port", DEFAULT_PORT), token, prefs.getString("pin", null))
         }.getOrNull()
     }
 
-    fun save(port: Int, token: String) {
+    fun save(connection: Connection) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key())
-        val bytes = cipher.iv + cipher.doFinal(token.toByteArray())
-        prefs.edit().putInt("port", port).putString("token", Base64.encodeToString(bytes, Base64.NO_WRAP)).apply()
+        val bytes = cipher.iv + cipher.doFinal(connection.token.toByteArray())
+        prefs.edit()
+            .putString("host", connection.host)
+            .putInt("port", connection.port)
+            .putString("pin", connection.pin)
+            .putString("token", Base64.encodeToString(bytes, Base64.NO_WRAP))
+            .apply()
     }
 
     fun clear() {

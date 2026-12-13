@@ -4,11 +4,16 @@ import android.os.Bundle
 import android.graphics.Color
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -27,7 +32,13 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(lifecycle) {
                         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { model.poll() }
                     }
-                    if (model.configured) RemoteScreen(model) else ConnectScreen(model::connect)
+                    var usb by rememberSaveable { mutableStateOf(false) }
+                    BackHandler(enabled = !model.configured && usb) { usb = false }
+                    when {
+                        model.configured -> RemoteScreen(model)
+                        usb -> ConnectScreen { port, token -> model.connect(Connection.usb(port, token)) }
+                        else -> DiscoverScreen(model) { usb = true }
+                    }
                 }
             }
         }

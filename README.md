@@ -9,17 +9,21 @@ App nativa de Android (Kotlin + Jetpack Compose) para controlar desde el móvil 
 - Iniciar y parar el directo (con confirmación) y la grabación.
 - Ver el estado del directo y de cada destino.
 
-## Conexión
+## Conexión por la red local
 
-Por ahora funciona **solo por cable USB**: el servidor de Live escucha únicamente en el propio PC.
+Requiere una versión de Live con el acceso por red activado. **Esa parte de Windows todavía se está desarrollando en `main`**, así que de momento solo funciona el cable.
 
-1. Abre Live en el PC.
-2. Activa la depuración USB en el móvil, conéctalo y ejecuta `adb reverse tcp:47800 tcp:47800`.
-3. En la app, introduce el token que aparece en el archivo `mcp.json` de la configuración de Live.
+1. Móvil y PC en la misma red; abre la app y toca tu PC.
+2. Comprueba que el código del móvil coincide con el del PC y acepta en el PC.
+
+La conexión va cifrada y el móvil recuerda el certificado del PC.
+
+## Conexión por cable USB
+
+1. Activa la depuración USB, conecta el móvil y ejecuta `adb reverse tcp:47800 tcp:47800`.
+2. En la app, elige *Use a USB cable instead* e introduce el token del archivo `mcp.json` de Live.
 
 Para iniciar el directo desde la app hay que activar en Live *Stream > Allow agent to go live*.
-
-El control por Wi-Fi requiere cambios en la app de Windows (rama `main`) y todavía no está hecho.
 
 ## Compilar
 
