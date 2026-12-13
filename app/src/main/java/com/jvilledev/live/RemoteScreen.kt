@@ -238,7 +238,7 @@ private fun NavigationBar(current: Tab, onSelect: (Tab) -> Unit) {
             Column(
                 Modifier
                     .weight(1f)
-                    .height(56.dp)
+                    .height(64.dp)
                     .clickable(role = Role.Tab) { onSelect(tab) }
                     .semantics { selected = on },
                 horizontalAlignment = Alignment.CenterHorizontally,
