@@ -696,7 +696,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             }
         }
         let now = Instant::now();
-        if let Some(wanted) = wanted.filter(|_| now >= remote_due) {
+        // A tick that comes a hair early still counts, or every other picture would slip a tick.
+        if let Some(wanted) = wanted.filter(|_| now + Duration::from_millis(2) >= remote_due) {
             remote_due = (remote_due + Duration::from_secs(1) / wanted.fps).max(now);
             let shots = [(remote.as_mut(), Some(&picture), false), (remote_edit.as_mut(), editing.as_ref(), true)];
             for (reader, shot, edited) in shots {

@@ -90,10 +90,12 @@ of the MCP tools. Up to four network views at once (`409` beyond that); a remove
 turned off, closes its view.
 
 The client sends text: `{"type":"preview","max_width":640,"fps":8}`. Width is limited to 160..960 and
-`fps` to 15; `fps` 0 stops. With `"edit":true` every binary message starts with one byte, `0` for
+`fps` to 30; `fps` 0 stops. With `"edit":true` every binary message starts with one byte, `0` for
 what is on air and `1` for the scene being edited (sent only in studio mode), followed by the JPEG;
 without it they are bare JPEGs. Live renders these pictures only while somebody asks, also while its
-window is minimized. A slow client gets fewer pictures.
+window is minimized. Each picture is followed by a ping and at most three per stream go unanswered,
+so a slow client gets fewer pictures rather than late ones; JPEG quality moves between 40 and 75 to
+keep the pace. Clients must answer pings, as WebSocket libraries do by themselves.
 
 Live sends:
 

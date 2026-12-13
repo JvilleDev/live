@@ -82,7 +82,10 @@ fn serve(mut stream: TcpStream, engine: &Engine, token: &str, source: &dyn ws::S
         // The same live view as on the network, for the phone on the USB cable.
         Ok(req) if req.path == "/ws" => match http::check(&req, token).and_then(|_| ws::upgrade_key(&req).ok_or(400)) {
             Ok(key) => {
-                let ready = stream.set_read_timeout(Some(ws::POLL)).and_then(|_| stream.set_write_timeout(Some(Duration::from_secs(10))));
+                let ready = stream
+                    .set_read_timeout(Some(ws::POLL))
+                    .and_then(|_| stream.set_write_timeout(Some(Duration::from_secs(10))))
+                    .and_then(|_| stream.set_nodelay(true));
                 if let Err(e) = ready.and_then(|_| ws::run(stream, key, source.session(), || true)) {
                     tracing::debug!(error = %e, "live view ended");
                 }

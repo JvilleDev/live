@@ -12,13 +12,23 @@ use std::{
 };
 use tungstenite::{Message, WebSocket, handshake::derive_accept_key, protocol::{Role, WebSocketConfig}};
 
-/// The socket's read timeout while watching: how long a due message can be late.
-pub const POLL: Duration = Duration::from_millis(20);
+/// The socket's read timeout while watching: how long a due message can be late. Windows may round
+/// it up to its timer, about 16 ms.
+pub const POLL: Duration = Duration::from_millis(5);
+/// A picture this close to being due goes now, or its pace would slip a whole turn of the loop.
+const SLACK: Duration = Duration::from_millis(10);
 /// A client only sends short requests.
 const MAX_MESSAGE: usize = 4 * 1024;
 /// Chat lines a newly connected client gets.
 const CHAT_HISTORY: usize = 50;
-const JPEG_QUALITY: u8 = 70;
+/// JPEG quality, lowered when the network or the encoder cannot keep the pace.
+const QUALITY_MIN: u8 = 40;
+const QUALITY_MAX: u8 = 75;
+const QUALITY_STEP: u8 = 5;
+/// Pictures of each stream that may be on their way at once; more would only arrive late.
+const IN_FLIGHT: u64 = 3;
+/// A client that answers no ping for this long is not held back by them.
+const GIVE_UP: Duration = Duration::from_secs(2);
 
 /// Where a connection gets what it shows.
 pub trait Source: Send + Sync {
@@ -62,7 +72,68 @@ fn preview_request(text: &str) -> Option<(u32, u32, bool)> {
     Some((width, fps, message["edit"].as_bool().unwrap_or(false)))
 }
 
-fn jpeg(frame: &PreviewFrame, max_width: u32) -> Option<Vec<u8>> {
+/// How fast one connection takes pictures. Each is followed by a ping; the answer says the client
+/// has it.
+struct Flow {
+    quality: u8,
+    sent: u64,
+    answered: u64,
+    progress: Instant,
+    /// A picture had to wait since the last one went out.
+    held: bool,
+    /// Pictures in a row with time to spare.
+    spare: u32,
+}
+
+impl Flow {
+    fn new(now: Instant) -> Self {
+        Self { quality: QUALITY_MAX - QUALITY_STEP, sent: 0, answered: 0, progress: now, held: false, spare: 0 }
+    }
+
+    /// Whether another picture may go, with `streams` of them being watched.
+    fn open(&mut self, streams: u64, now: Instant) -> bool {
+        if self.sent - self.answered < IN_FLIGHT * streams {
+            return true;
+        }
+        if now.duration_since(self.progress) >= GIVE_UP {
+            self.answered = self.sent;
+            return true;
+        }
+        self.held = true;
+        false
+    }
+
+    /// A picture that took `took` to encode and send, out of the `interval` there was for it.
+    /// Returns the number for its ping.
+    fn sent(&mut self, took: Duration, interval: Duration, now: Instant) -> u64 {
+        if self.sent == self.answered {
+            self.progress = now;
+        }
+        if self.held || took > interval * 3 / 4 {
+            self.quality = self.quality.saturating_sub(QUALITY_STEP).max(QUALITY_MIN);
+            self.spare = 0;
+        } else if took < interval / 2 {
+            self.spare += 1;
+            if self.spare >= 15 {
+                self.quality = (self.quality + QUALITY_STEP).min(QUALITY_MAX);
+                self.spare = 0;
+            }
+        }
+        self.held = false;
+        self.sent += 1;
+        self.sent
+    }
+
+    /// The client has everything up to picture `number`; it may answer only the latest ping.
+    fn answered(&mut self, number: u64, now: Instant) {
+        if number > self.answered && number <= self.sent {
+            self.answered = number;
+            self.progress = now;
+        }
+    }
+}
+
+fn jpeg(frame: &PreviewFrame, max_width: u32, quality: u8) -> Option<Vec<u8>> {
     let rgb = frame.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
     let mut picture = image::RgbImage::from_raw(frame.width, frame.height, rgb)?;
     // Another viewer asked for wider pictures than this one.
@@ -71,7 +142,7 @@ fn jpeg(frame: &PreviewFrame, max_width: u32) -> Option<Vec<u8>> {
         picture = image::imageops::resize(&picture, max_width, height, image::imageops::FilterType::Triangle);
     }
     let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY).encode_image(&picture).ok()?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode_image(&picture).ok()?;
     Some(out)
 }
 
@@ -124,6 +195,7 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
     let (mut check_due, mut stats_due, mut chat_due) = (now, now, now);
     // The program's picture and the edited scene's.
     let mut picture_due = [now, now];
+    let mut flow = Flow::new(now);
     let (mut connected, mut last_line) = (None, 0);
     loop {
         match socket.read() {
@@ -131,6 +203,11 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
                 if let Some(asked) = preview_request(text.as_str()) {
                     (max_width, fps, edit) = asked;
                     session.preview(max_width, fps, edit);
+                }
+            }
+            Ok(Message::Pong(data)) => {
+                if let Ok(number) = <[u8; 8]>::try_from(&data[..]) {
+                    flow.answered(u64::from_be_bytes(number), Instant::now());
                 }
             }
             Ok(_) => {}
@@ -147,19 +224,24 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
                 return Ok(());
             }
         }
-        // Only ever the newest picture: a slow client gets fewer, not later ones.
         for (which, due) in [PROGRAM, EDITED].into_iter().zip(&mut picture_due) {
-            if fps == 0 || now < *due || (which == EDITED && !edit) {
+            let now = Instant::now();
+            if fps == 0 || now + SLACK < *due || (which == EDITED && !edit) || !flow.open(1 + u64::from(edit), now) {
                 continue;
             }
+            // Only ever the newest picture: a slow client gets fewer, not later ones.
             let frame = if which == EDITED { session.edit_frame() } else { session.frame() };
-            if let Some(mut picture) = frame.and_then(|frame| jpeg(&frame, max_width)) {
+            if let Some(mut picture) = frame.and_then(|frame| jpeg(&frame, max_width, flow.quality)) {
                 if edit {
                     picture.insert(0, which);
                 }
-                // A little early, so that the source's own pace is not halved.
-                *due = now + (Duration::from_secs(1) / fps).saturating_sub(POLL);
-                send(&mut socket, Message::binary(picture))?;
+                let interval = Duration::from_secs(1) / fps;
+                *due = (*due + interval).max(now);
+                socket.write(Message::binary(picture)).map_err(io::Error::other)?;
+                socket.flush().map_err(io::Error::other)?;
+                let done = Instant::now();
+                let number = flow.sent(done - now, interval, done);
+                send(&mut socket, Message::Ping(number.to_be_bytes().to_vec().into()))?;
             }
         }
         if now >= stats_due {
@@ -187,7 +269,7 @@ mod tests {
     #[test]
     fn preview_is_limited() {
         assert_eq!(preview_request(r#"{"type":"preview","max_width":640,"fps":8}"#), Some((640, 8, false)));
-        assert_eq!(preview_request(r#"{"type":"preview","max_width":99999,"fps":240}"#), Some((960, 15, false)));
+        assert_eq!(preview_request(r#"{"type":"preview","max_width":99999,"fps":240}"#), Some((960, 30, false)));
         assert_eq!(preview_request(r#"{"type":"preview","fps":0}"#), Some((640, 0, false)));
         assert_eq!(preview_request(r#"{"type":"preview","fps":5,"edit":true}"#), Some((640, 5, true)));
         assert_eq!(preview_request(r#"{"type":"other","fps":5}"#), None);
@@ -197,9 +279,38 @@ mod tests {
     #[test]
     fn pictures_are_jpeg_no_wider_than_asked() {
         let frame = PreviewFrame { width: 320, height: 180, bgra: vec![128; 320 * 180 * 4], seq: 1, items: Vec::new() };
-        let decoded = |max| image::load_from_memory(&jpeg(&frame, max).unwrap()).unwrap();
+        let decoded = |max| image::load_from_memory(&jpeg(&frame, max, 70).unwrap()).unwrap();
         assert_eq!((decoded(960).width(), decoded(960).height()), (320, 180));
         assert_eq!((decoded(160).width(), decoded(160).height()), (160, 90));
+    }
+
+    #[test]
+    fn quality_follows_the_client_and_pictures_do_not_pile_up() {
+        let (start, interval) = (Instant::now(), Duration::from_millis(33));
+        let quick = Duration::from_millis(5);
+        let mut flow = Flow::new(start);
+        for _ in 0..IN_FLIGHT {
+            assert!(flow.open(1, start));
+            flow.sent(quick, interval, start);
+        }
+        assert!(!flow.open(1, start), "nothing more until the client answers");
+        assert!(flow.open(2, start), "two streams have room for both");
+        flow.answered(IN_FLIGHT, start);
+        assert!(flow.open(1, start));
+        let before = flow.quality;
+        flow.sent(quick, interval, start);
+        assert_eq!(flow.quality, before - QUALITY_STEP, "a held picture lowers the quality");
+        for _ in 0..20 {
+            flow.sent(interval, interval, start);
+        }
+        assert_eq!(flow.quality, QUALITY_MIN);
+        for _ in 0..200 {
+            flow.sent(quick, interval, start);
+        }
+        assert_eq!(flow.quality, QUALITY_MAX);
+        // A client that never answers is not starved for ever.
+        assert!(!flow.open(1, start));
+        assert!(flow.open(1, start + GIVE_UP));
     }
 
     #[test]

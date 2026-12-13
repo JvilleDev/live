@@ -194,7 +194,7 @@ fn pair_call_revoke_and_turn_off() {
     lan.revoke(&lan.status().devices[0].0).unwrap();
     assert_eq!(call().unwrap().0, 401);
     // The open view ends too.
-    let ended = (0..200).any(|_| !matches!(socket.read(), Ok(Message::Binary(_) | Message::Text(_))));
+    let ended = (0..200).any(|_| !matches!(socket.read(), Ok(Message::Binary(_) | Message::Text(_) | Message::Ping(_) | Message::Pong(_))));
     assert!(ended);
     lan.set_enabled(false).unwrap();
     assert!(call().is_err(), "nothing listens once turned off");

@@ -248,6 +248,8 @@ impl Lan {
             return refuse(&mut tls, 409);
         }
         tls.sock.poll = Some(ws::POLL);
+        // The end of a picture must not wait for the next one.
+        let _ = tls.sock.stream.set_nodelay(true);
         let ended = ws::run(tls, key, self.source.session(), || self.pairing.allows(token));
         self.viewers.fetch_sub(1, Ordering::SeqCst);
         ended

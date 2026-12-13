@@ -9,7 +9,7 @@ use std::{
 };
 
 pub const MAX_WIDTH: u32 = 960;
-pub const MAX_FPS: u32 = 15;
+pub const MAX_FPS: u32 = 30;
 const MIN_WIDTH: u32 = 160;
 
 #[derive(Default)]

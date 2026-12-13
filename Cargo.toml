@@ -62,3 +62,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.live-cam]
 opt-level = 3
+
+# The phone's live view encodes up to 30 JPEGs a second, also in debug builds.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.live-mcp]
+opt-level = 3
