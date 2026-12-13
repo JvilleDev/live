@@ -1,0 +1,44 @@
+//! What `/ws` shows, taken from the running engine.
+
+use crate::ws::{self, Session, Source};
+use live_engine::{ChatMessage, Engine, PcSampler, PreviewFrame, ProgramWatch};
+use serde_json::Value;
+use std::sync::Arc;
+
+pub struct EngineSource(pub Arc<Engine>);
+
+impl Source for EngineSource {
+    fn session(&self) -> Box<dyn Session> {
+        Box::new(EngineSession { engine: self.0.clone(), watch: self.0.watch_program(), seen: 0, pc: PcSampler::default() })
+    }
+}
+
+struct EngineSession {
+    engine: Arc<Engine>,
+    watch: ProgramWatch,
+    seen: u64,
+    pc: PcSampler,
+}
+
+impl Session for EngineSession {
+    fn preview(&mut self, max_width: u32, fps: u32) {
+        self.watch.set(max_width, fps);
+    }
+
+    fn frame(&mut self) -> Option<Arc<PreviewFrame>> {
+        let frame = self.watch.newer(self.seen)?;
+        self.seen = frame.seq;
+        Some(frame)
+    }
+
+    fn stats(&mut self) -> Value {
+        let snapshot = self.engine.snapshot();
+        let viewers = self.engine.twitch().state().channel.as_ref().and_then(|c| c.viewers);
+        ws::stats_message(&self.pc.sample(), &snapshot.metrics, viewers)
+    }
+
+    fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>) {
+        let snapshot = self.engine.snapshot();
+        (snapshot.chat_connected, snapshot.chat)
+    }
+}

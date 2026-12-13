@@ -80,7 +80,7 @@ impl Render for PairPrompt {
             .text_size(px(13.))
             .child(div().font_weight(FontWeight::MEDIUM).child(format!("{} wants to control Live", request.device)))
             .child(div().text_size(px(32.)).font_weight(FontWeight::BOLD).child(code))
-            .child(div().text_color(rgb(MUTED)).child("Accept only if the phone shows this same code. It will see the picture and control scenes, sound and recording."));
+            .child(div().text_color(rgb(MUTED)).child("Accept only if the phone shows this same code. It will see the picture and the chat, and control scenes, sound and recording."));
         let frame = Frame {
             glyph: "radio",
             title: "Connection request".into(),

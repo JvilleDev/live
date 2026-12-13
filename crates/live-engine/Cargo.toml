@@ -40,4 +40,5 @@ windows = { workspace = true, features = [
   "Win32_Graphics_Gdi",
   "Win32_Media_Multimedia",
   "Win32_System_SystemInformation",
+  "Win32_System_Performance",
 ] }

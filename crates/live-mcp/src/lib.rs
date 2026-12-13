@@ -7,7 +7,9 @@
 mod http;
 mod lan;
 mod pairing;
+mod remote;
 mod tools;
+mod ws;
 
 pub use lan::{Lan, Status};
 pub use pairing::Pending;
@@ -53,7 +55,8 @@ pub fn start(engine: Arc<Engine>) -> Result<ServerInfo, String> {
     let token = token()?;
     let dir = live_engine::config_dir().ok_or("no configuration directory")?;
     let shared = engine.clone();
-    let lan = Lan::open(&dir, (lan::PORT, lan::DISCOVERY_PORT), Box::new(move |msg| handle(&shared, msg)))
+    let source: Arc<dyn ws::Source> = Arc::new(remote::EngineSource(engine.clone()));
+    let lan = Lan::open(&dir, (lan::PORT, lan::DISCOVERY_PORT), Box::new(move |msg| handle(&shared, msg)), source.clone())
         .inspect_err(|e| tracing::warn!("network access unavailable: {e}"))
         .ok();
     let info = ServerInfo { url: format!("http://127.0.0.1:{port}/mcp"), token: token.clone(), lan };
@@ -64,8 +67,8 @@ pub fn start(engine: Arc<Engine>) -> Result<ServerInfo, String> {
         .name("live-mcp".into())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (engine, token) = (engine.clone(), token.clone());
-                std::thread::spawn(move || serve(stream, &engine, &token));
+                let (engine, token, source) = (engine.clone(), token.clone(), source.clone());
+                std::thread::spawn(move || serve(stream, &engine, &token, source.as_ref()));
             }
         })
         .map_err(|e| e.to_string())?;
@@ -73,18 +76,28 @@ pub fn start(engine: Arc<Engine>) -> Result<ServerInfo, String> {
     Ok(info)
 }
 
-fn serve(mut stream: TcpStream, engine: &Engine, token: &str) {
+fn serve(mut stream: TcpStream, engine: &Engine, token: &str, source: &dyn ws::Source) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let (status, reply) = answer(&mut stream, engine, token);
+    let (status, reply) = match http::read(&mut stream) {
+        // The same live view as on the network, for the phone on the USB cable.
+        Ok(req) if req.path == "/ws" => match http::check(&req, token).and_then(|_| ws::upgrade_key(&req).ok_or(400)) {
+            Ok(key) => {
+                let ready = stream.set_read_timeout(Some(ws::POLL)).and_then(|_| stream.set_write_timeout(Some(Duration::from_secs(10))));
+                if let Err(e) = ready.and_then(|_| ws::run(stream, key, source.session(), || true)) {
+                    tracing::debug!(error = %e, "live view ended");
+                }
+                return;
+            }
+            Err(status) => (status, None),
+        },
+        Ok(req) => answer(&req, engine, token),
+        Err(status) => (status, None),
+    };
     let _ = http::respond(&mut stream, status, reply.as_ref());
 }
 
-fn answer(stream: &mut TcpStream, engine: &Engine, token: &str) -> (u16, Option<Value>) {
-    let req = match http::read(stream) {
-        Ok(r) => r,
-        Err(status) => return (status, None),
-    };
-    if let Err(status) = http::check(&req, token) {
+fn answer(req: &http::Request, engine: &Engine, token: &str) -> (u16, Option<Value>) {
+    if let Err(status) = http::check(req, token) {
         return (status, None);
     }
     if req.path != "/mcp" {

@@ -5,6 +5,7 @@
 use crate::{
     http,
     pairing::{self, ANSWER_IN, Pairing, Pending},
+    ws,
 };
 use rustls::{
     ServerConfig, ServerConnection, StreamOwned,
@@ -28,6 +29,8 @@ pub const PORT: u16 = 47802;
 pub const DISCOVERY_PORT: u16 = 47803;
 const DISCOVER: &[u8] = b"LIVE_DISCOVER 1";
 const MAX_CONNECTIONS: usize = 16;
+/// Live views stay open, so they may not take every connection.
+const MAX_VIEWERS: usize = 4;
 /// For the handshake and the whole request, so that a slow peer cannot hold a connection.
 const READ_WITHIN: Duration = Duration::from_secs(10);
 
@@ -57,6 +60,8 @@ pub struct Lan {
     tls: Arc<ServerConfig>,
     cert_sha256: [u8; 32],
     handler: Handler,
+    source: Arc<dyn ws::Source>,
+    viewers: AtomicUsize,
     ports: (u16, u16),
     running: Mutex<Option<Running>>,
     error: Mutex<Option<String>>,
@@ -74,13 +79,15 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Lan {
     /// Keeps its files in `dir`, and starts listening if it was left on.
-    pub(crate) fn open(dir: &Path, ports: (u16, u16), handler: Handler) -> Result<Arc<Self>, String> {
+    pub(crate) fn open(dir: &Path, ports: (u16, u16), handler: Handler, source: Arc<dyn ws::Source>) -> Result<Arc<Self>, String> {
         let (cert, key) = certificate(dir)?;
         let lan = Arc::new(Self {
             pairing: Pairing::load(dir.join("lan.json")),
             cert_sha256: Sha256::digest(&cert).into(),
             tls: Arc::new(server_config(cert, key)?),
             handler,
+            source,
+            viewers: AtomicUsize::new(0),
             ports,
             running: Mutex::new(None),
             error: Mutex::new(None),
@@ -191,8 +198,13 @@ impl Lan {
         stream.set_write_timeout(Some(READ_WITHIN))?;
         let local = stream.local_addr()?;
         let connection = ServerConnection::new(self.tls.clone()).map_err(io::Error::other)?;
-        let mut tls = StreamOwned::new(connection, Deadline { stream, until: Instant::now() + READ_WITHIN });
+        let mut tls = StreamOwned::new(connection, Deadline { stream, until: Instant::now() + READ_WITHIN, poll: None });
         let request = http::read(&mut tls);
+        if let Ok(request) = &request {
+            if request.path == "/ws" {
+                return self.watch(tls, request, local);
+            }
+        }
         let mut approved = None;
         let (status, body) = match request {
             Ok(request) => self.answer(&request, local, &mut approved),
@@ -209,6 +221,36 @@ impl Lan {
             let _ = self.pairing.revoke(&device_id);
         }
         sent
+    }
+
+    /// `/ws`, for as long as the device stays paired and access stays on.
+    fn watch(&self, mut tls: StreamOwned<ServerConnection, Deadline>, request: &http::Request, local: SocketAddr) -> io::Result<()> {
+        let token = http::bearer(request).unwrap_or("");
+        let checked = if !self.pairing.enabled() || !http::addressed_to(request, local) {
+            Err(403)
+        } else if !self.pairing.allows(token) {
+            Err(401)
+        } else {
+            ws::upgrade_key(request).ok_or(400)
+        };
+        let refuse = |tls: &mut StreamOwned<ServerConnection, Deadline>, status: u16| -> io::Result<()> {
+            tls.sock.until = Instant::now() + READ_WITHIN;
+            http::respond(tls, status, None)?;
+            tls.conn.send_close_notify();
+            tls.flush()
+        };
+        let key = match checked {
+            Ok(key) => key,
+            Err(status) => return refuse(&mut tls, status),
+        };
+        if self.viewers.fetch_add(1, Ordering::SeqCst) >= MAX_VIEWERS {
+            self.viewers.fetch_sub(1, Ordering::SeqCst);
+            return refuse(&mut tls, 409);
+        }
+        tls.sock.poll = Some(ws::POLL);
+        let ended = ws::run(tls, key, self.source.session(), || self.pairing.allows(token));
+        self.viewers.fetch_sub(1, Ordering::SeqCst);
+        ended
     }
 
     fn answer(&self, request: &http::Request, local: SocketAddr, approved: &mut Option<String>) -> (u16, Option<Value>) {
@@ -256,15 +298,16 @@ impl Lan {
     }
 }
 
-/// A socket whose reads all end by `until`.
+/// A socket whose reads all end by `until`; or, once watching, each wait `poll` at most.
 struct Deadline {
     stream: TcpStream,
     until: Instant,
+    poll: Option<Duration>,
 }
 
 impl Read for Deadline {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let left = self.until.saturating_duration_since(Instant::now());
+        let left = self.poll.unwrap_or_else(|| self.until.saturating_duration_since(Instant::now()));
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }

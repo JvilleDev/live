@@ -1,5 +1,6 @@
 use crate::{
     audio::{self, AudioShared},
+    feed::{Feed, ProgramWatch},
     output::{self, Output, SessionSlot},
     snapshot::*,
     sources::Sources,
@@ -83,6 +84,7 @@ pub struct Engine {
     accounts: crate::platforms::Accounts,
     discord: Arc<live_discord::Discord>,
     tx: Sender<Command>,
+    feed: Arc<Feed>,
     snap: Arc<Mutex<Snapshot>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -98,12 +100,14 @@ impl Engine {
         let tw2 = twitch.clone();
         let discord = Arc::new(live_discord::Discord::start(Arc::new(crate::secrets::DiscordStore)));
         let dc2 = discord.clone();
+        let feed = Arc::new(Feed::default());
+        let fd2 = feed.clone();
         let thread = std::thread::Builder::new()
             .name("live-engine".into())
-            .spawn(move || run(rx, s2, st2, tw2, dc2))
+            .spawn(move || run(rx, s2, st2, tw2, dc2, fd2))
             .expect("spawn engine thread");
         let accounts = crate::platforms::Accounts::start();
-        Self { history: Mutex::default(), hotkey_failures: Mutex::default(), studio, twitch, accounts, discord, tx, snap, thread: Some(thread) }
+        Self { history: Mutex::default(), hotkey_failures: Mutex::default(), studio, twitch, accounts, discord, tx, feed, snap, thread: Some(thread) }
     }
 
     /// The connection to the Discord app on this PC.
@@ -220,6 +224,11 @@ impl Engine {
         let _ = self.tx.send(c);
     }
 
+    /// Watch what is on air, for somebody who is not looking at the window.
+    pub fn watch_program(&self) -> ProgramWatch {
+        self.feed.watch()
+    }
+
     /// Number of the newest preview picture, cheap enough to poll between frames.
     pub fn preview_seq(&self) -> u64 {
         let snap = self.snap.lock().unwrap();
@@ -244,7 +253,7 @@ fn db(x: f32) -> Metric<f32> {
     Metric::Value((20.0 * x.max(1e-5).log10()).max(-96.0))
 }
 
-fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Studio>>, twitch: Arc<Twitch>, discord: Arc<live_discord::Discord>) {
+fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Studio>>, twitch: Arc<Twitch>, discord: Arc<live_discord::Discord>, feed: Arc<Feed>) {
     let mut cfg: VideoOutputConfig = studio.lock().unwrap().video.clone();
     let d3d = match D3dContext::new_preferring_nvidia() {
         Ok(d) => Arc::new(d),
@@ -263,6 +272,9 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
     let mut preview: Option<PreviewReader> = None;
     // The stream's picture inside the app, only needed while studio mode is on.
     let mut program_preview: Option<PreviewReader> = None;
+    // The program for remote viewers: its reader, the next time it is due and its number.
+    let mut remote: Option<PreviewReader> = None;
+    let (mut remote_due, mut remote_seq) = (Instant::now(), 0u64);
     let codecs: Vec<String> = Vec::new();
     {
         let mut s = snap.lock().unwrap();
@@ -662,6 +674,30 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                     }
                 }
             }
+        }
+
+        // ---- the program for remote viewers, only while somebody asks
+        if let Some((width, fps)) = feed.wanted() {
+            let width = width.min(canvas.0) & !1;
+            let size = (width, ((width as u64 * canvas.1 as u64 / canvas.0 as u64) as u32).max(2) & !1);
+            if remote.as_ref().map(|r| (r.width, r.height)) != Some(size) {
+                remote = PreviewReader::new(&d3d.device, &d3d.context, size.0, size.1).ok();
+                comp.clear_caches();
+            }
+            let now = Instant::now();
+            if let Some(reader) = remote.as_mut().filter(|_| now >= remote_due) {
+                let interval = Duration::from_secs(1) / fps;
+                remote_due = (remote_due + interval).max(now);
+                let layers = picture.layers(canvas, size);
+                if comp.render(&reader.target, [0.0, 0.0, 0.0, 1.0], &layers).is_ok() {
+                    if let Some(bgra) = reader.read_previous(false) {
+                        remote_seq += 1;
+                        feed.publish(PreviewFrame { width: size.0, height: size.1, bgra, seq: remote_seq, items: Vec::new() });
+                    }
+                }
+            }
+        } else if remote.take().is_some() {
+            comp.clear_caches();
         }
 
         // ---- snapshot at 10 Hz

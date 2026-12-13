@@ -73,7 +73,30 @@ to port 47800) keeps working and does not need it.
   (no names: DNS rebinding) and requests with an `Origin` are refused.
 - `start_stream` still needs "May start and stop the stream".
 
-A paired device can do everything an agent can: see the picture and change scenes, sound and output.
+A paired device can do everything an agent can (see the picture, change scenes, sound and output)
+and also watch the live view below.
+
+### Live view: `/ws`
+
+A WebSocket at `wss://<ip>:47802/ws` (and `ws://127.0.0.1:47800/ws` over the cable, with the token in
+`mcp.json`), with the same `Authorization: Bearer` header and `Host`/`Origin` checks. It is not part
+of the MCP tools. Up to four network views at once (`409` beyond that); a removed device, or access
+turned off, closes its view.
+
+The client sends text: `{"type":"preview","max_width":640,"fps":8}`. Width is limited to 160..960 and
+`fps` to 15; `fps` 0 stops. Live renders these pictures only while somebody asks, also while its
+window is minimized. A slow client gets fewer pictures.
+
+Live sends:
+
+- binary: one JPEG of what is on air.
+- every second: `{"type":"stats","pc":{"cpu_pct","ram_used_mb","ram_total_mb","gpu_pct"},`
+  `"live":{"cpu_pct","ram_mb","render_fps","dropped_encoder"},`
+  `"stream":{"kbps","fps","dropped_network","viewers"}}`. `pc` is the whole computer (`gpu_pct` is its
+  busiest 3D engine), `live` this program. `null` means not measured: `stream` while not streaming,
+  `dropped_encoder` while nothing is encoding, `viewers` without a connected Twitch channel.
+- `{"type":"chat","connected":true,"messages":[{"id","author","color","text"}]}`: up to 50 recent
+  lines on connecting, then only new ones. `color` is `#RRGGBB` or `null`. Read only.
 
 ### How a client connects
 
@@ -99,7 +122,7 @@ Every request is one connection, sends `Content-Length` and gets `Connection: cl
 | 403 | Refused by the user, access off, or wrong `Host`/`Origin` |
 | 404 | Unknown path or `pairing_id` |
 | 408 | No answer in 60 s, or `finish` came more than 30 s after `start` |
-| 409 | Another request is waiting |
+| 409 | Another request is waiting, or too many live views |
 | 429 | Just refused or ignored: wait 10 s |
 
 ## Audio, editing and shortcuts

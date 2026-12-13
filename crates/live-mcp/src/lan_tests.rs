@@ -8,6 +8,8 @@ use rustls::{
     crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
     pki_types::{ServerName, UnixTime},
 };
+use live_engine::{ChatMessage, PreviewFrame};
+use tungstenite::{Message, client::IntoClientRequest};
 
 #[derive(Debug)]
 struct Pinned {
@@ -37,7 +39,7 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-fn post(address: SocketAddr, pin: [u8; 32], path: &str, host: &str, token: &str, body: &str) -> io::Result<(u16, Value)> {
+fn connect(address: SocketAddr, pin: [u8; 32]) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     #[allow(deprecated)]
     let config = ClientConfig::builder_with_provider(provider.clone())
@@ -47,7 +49,11 @@ fn post(address: SocketAddr, pin: [u8; 32], path: &str, host: &str, token: &str,
         .with_custom_certificate_verifier(Arc::new(Pinned { cert_sha256: pin, provider }))
         .with_no_client_auth();
     let connection = ClientConnection::new(Arc::new(config), ServerName::from(address.ip())).map_err(io::Error::other)?;
-    let mut tls = StreamOwned::new(connection, TcpStream::connect(address)?);
+    Ok(StreamOwned::new(connection, TcpStream::connect(address)?))
+}
+
+fn post(address: SocketAddr, pin: [u8; 32], path: &str, host: &str, token: &str, body: &str) -> io::Result<(u16, Value)> {
+    let mut tls = connect(address, pin)?;
     write!(tls, "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
     let mut answer = String::new();
     tls.read_to_string(&mut answer)?;
@@ -56,8 +62,41 @@ fn post(address: SocketAddr, pin: [u8; 32], path: &str, host: &str, token: &str,
     Ok((status, json))
 }
 
+/// Stands for the engine: one picture, fixed numbers and one chat line.
+struct Still;
+
+impl ws::Source for Still {
+    fn session(&self) -> Box<dyn ws::Session> {
+        Box::new(Still)
+    }
+}
+
+impl ws::Session for Still {
+    fn preview(&mut self, _: u32, _: u32) {}
+
+    fn frame(&mut self) -> Option<Arc<PreviewFrame>> {
+        Some(Arc::new(PreviewFrame { width: 4, height: 4, bgra: vec![0; 64], seq: 1, items: Vec::new() }))
+    }
+
+    fn stats(&mut self) -> Value {
+        json!({ "type": "stats" })
+    }
+
+    fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>) {
+        (true, Arc::new(vec![ChatMessage { id: 1, user: "Ann".into(), text: "hi".into(), ..Default::default() }]))
+    }
+}
+
 fn open(dir: &Path) -> Arc<Lan> {
-    Lan::open(dir, (0, 0), Box::new(|msg| Some(json!({ "echo": msg["n"] })))).unwrap()
+    Lan::open(dir, (0, 0), Box::new(|msg| Some(json!({ "echo": msg["n"] }))), Arc::new(Still)).unwrap()
+}
+
+fn watch(address: SocketAddr, pin: [u8; 32], token: &str) -> Result<tungstenite::WebSocket<StreamOwned<ClientConnection, TcpStream>>, String> {
+    let mut request = format!("ws://{address}/ws").into_client_request().map_err(|e| e.to_string())?;
+    request.headers_mut().insert("authorization", format!("Bearer {token}").parse().map_err(|_| "token")?);
+    let stream = connect(address, pin).map_err(|e| e.to_string())?;
+    stream.sock.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    tungstenite::client(request, stream).map(|(socket, _)| socket).map_err(|e| e.to_string())
 }
 
 #[test]
@@ -116,8 +155,26 @@ fn pair_call_revoke_and_turn_off() {
     let call = || post(address, pin, "/mcp", &address.to_string(), token, r#"{"n":3}"#);
     assert_eq!(call().unwrap().0, 200);
 
+    assert!(watch(address, pin, "guess").is_err(), "the live view needs a paired token");
+    let mut socket = watch(address, pin, token).unwrap();
+    socket.send(Message::text(r#"{"type":"preview","max_width":320,"fps":5}"#)).unwrap();
+    let (mut picture, mut stats, mut chat) = (false, false, false);
+    while !(picture && stats && chat) {
+        match socket.read().unwrap() {
+            Message::Binary(data) => picture = data.starts_with(&[0xff, 0xd8]),
+            Message::Text(text) => {
+                stats |= text.as_str().contains("\"stats\"");
+                chat |= text.as_str().contains("\"Ann\"");
+            }
+            _ => {}
+        }
+    }
+
     lan.revoke(&lan.status().devices[0].0).unwrap();
     assert_eq!(call().unwrap().0, 401);
+    // The open view ends too.
+    let ended = (0..200).any(|_| !matches!(socket.read(), Ok(Message::Binary(_) | Message::Text(_))));
+    assert!(ended);
     lan.set_enabled(false).unwrap();
     assert!(call().is_err(), "nothing listens once turned off");
     let _ = std::fs::remove_dir_all(dir);
