@@ -5,7 +5,7 @@ App nativa de Android (Kotlin + Jetpack Compose) para controlar desde el móvil 
 ## Qué hace
 
 - Cambiar de escena.
-- Silenciar canales de audio y ajustar su volumen.
+- Silenciar canales de audio (tocar) y ajustar su volumen (mantener pulsado).
 - Iniciar y parar el directo (con confirmación) y la grabación.
 - Ver el estado del directo y de cada destino.
 
