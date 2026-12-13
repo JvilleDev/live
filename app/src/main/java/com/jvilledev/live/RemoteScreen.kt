@@ -1,12 +1,10 @@
 package com.jvilledev.live
 
 import android.text.format.DateUtils
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,10 +38,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -59,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
@@ -77,7 +76,9 @@ import androidx.compose.ui.unit.sp
 import java.util.Locale
 
 private enum class Tab(val title: String, val icon: ImageVector) {
-    Control("Control", Icons.grid),
+    Scenes("Scenes", Icons.grid),
+    Sources("Sources", Icons.layers),
+    Audio("Audio", Icons.faders),
     Chat("Chat", Icons.chat),
     Stats("Stats", Icons.stats),
 }
@@ -113,8 +114,7 @@ fun RemoteScreen(model: RemoteViewModel) {
 
 @Composable
 private fun Deck(state: StudioState, model: RemoteViewModel) {
-    var tab by rememberSaveable { mutableStateOf(Tab.Control) }
-    var volumeOf by rememberSaveable { mutableStateOf<String?>(null) }
+    var tab by rememberSaveable { mutableStateOf(Tab.Scenes) }
     var confirming by rememberSaveable { mutableStateOf(false) }
     // The question is void once the stream has changed by other means.
     var askedWhileStreaming by rememberSaveable { mutableStateOf(state.streaming) }
@@ -140,20 +140,22 @@ private fun Deck(state: StudioState, model: RemoteViewModel) {
         }
         Box(Modifier.weight(1f)) {
             when (tab) {
-                Tab.Control -> Control(state, model, onVolume = { volumeOf = it }) {
-                    askedWhileStreaming = state.streaming
-                    confirming = true
-                }
+                Tab.Scenes -> ScenesTab(state, model)
+                Tab.Sources -> SourcesTab(state, model)
+                Tab.Audio -> AudioTab(state, model)
                 Tab.Chat -> Chat(feed)
                 Tab.Stats -> StatsTab(state, feed)
+            }
+        }
+        if (tab == Tab.Scenes || tab == Tab.Sources || tab == Tab.Audio) {
+            StreamActions(state, model) {
+                askedWhileStreaming = state.streaming
+                confirming = true
             }
         }
         NavigationBar(tab) { tab = it }
     }
 
-    state.channels.firstOrNull { it.name == volumeOf }?.let { channel ->
-        VolumeSheet(channel, model) { volumeOf = null }
-    }
     if (confirming && askedWhileStreaming == state.streaming) {
         ConfirmSheet(state, onConfirm = { model.setStreaming(!state.streaming) }) { confirming = false }
     }
@@ -161,6 +163,16 @@ private fun Deck(state: StudioState, model: RemoteViewModel) {
 
 @Composable
 private fun Preview(state: StudioState, feed: Feed) {
+    if (state.studioMode && state.studioReady) {
+        Row(
+            Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding(),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            StudioPicture(feed.nextFrame, "Preview", Warning, Modifier.weight(1f))
+            StudioPicture(feed.frame, if (state.streaming) "Live" else "Program", Accent, Modifier.weight(1f))
+        }
+        return
+    }
     Box(Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding().aspectRatio(16f / 9f)) {
         val frame = feed.frame
         if (frame != null) {
@@ -189,6 +201,14 @@ private fun Preview(state: StudioState, feed: Feed) {
         feed.stats?.viewers?.let {
             Box(Modifier.align(Alignment.BottomEnd).padding(10.dp)) { Badge("$it viewers") }
         }
+    }
+}
+
+@Composable
+private fun StudioPicture(frame: ImageBitmap?, label: String, color: Color, modifier: Modifier) {
+    Box(modifier.aspectRatio(16f / 9f).border(2.dp, color)) {
+        if (frame != null) Image(frame, label, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        Box(Modifier.align(Alignment.TopStart).padding(6.dp)) { Badge(label) }
     }
 }
 
@@ -259,33 +279,52 @@ private fun NavigationBar(current: Tab, onSelect: (Tab) -> Unit) {
 }
 
 @Composable
-private fun Control(state: StudioState, model: RemoteViewModel, onVolume: (String) -> Unit, onStream: () -> Unit) {
-    Column(Modifier.fillMaxSize()) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(3),
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            item(span = { GridItemSpan(maxLineSpan) }) { SectionLabel("Scenes") }
-            items(state.scenes, key = { it.id }) { scene -> SceneTile(scene) { model.selectScene(scene.id) } }
-            item(span = { GridItemSpan(maxLineSpan) }) { SectionLabel("Audio · hold for volume") }
-            items(state.channels, key = { "audio:" + it.name }) { channel ->
-                ChannelTile(
-                    channel,
-                    onToggle = { model.setMuted(channel.name, !channel.muted) },
-                    onHold = { onVolume(channel.name) },
+private fun ScenesTab(state: StudioState, model: RemoteViewModel) {
+    val studio = state.studioMode && state.studioReady
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(3),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Studio mode", color = Bright, fontSize = 15.sp)
+                    if (!state.studioReady) Text("Update Live on your PC to use it.", color = Muted, fontSize = 12.sp)
+                }
+                if (studio) {
+                    Button(
+                        onClick = model::transition,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentStrong, contentColor = Color.White),
+                        modifier = Modifier.padding(end = 12.dp),
+                    ) { Text("Transition", fontWeight = FontWeight.SemiBold) }
+                }
+                Switch(
+                    checked = studio,
+                    onCheckedChange = model::setStudioMode,
+                    enabled = state.studioReady,
+                    colors = SwitchDefaults.colors(checkedTrackColor = AccentStrong, checkedThumbColor = Color.White),
                 )
             }
         }
-        Row(
-            Modifier.padding(horizontal = 16.dp).padding(top = 6.dp, bottom = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            RecordButton(state.recordingSecs != null) { model.setRecording(state.recordingSecs == null) }
-            BigButton(if (state.streaming) "Stop stream" else "Go live", Modifier.weight(1f), onClick = onStream)
+        items(state.scenes, key = { it.id }) { scene ->
+            SceneTile(scene, next = studio && scene.id == state.editSceneId) {
+                if (studio) model.previewScene(scene.id) else model.selectScene(scene.id)
+            }
         }
+    }
+}
+
+@Composable
+private fun StreamActions(state: StudioState, model: RemoteViewModel, onStream: () -> Unit) {
+    Row(
+        Modifier.padding(horizontal = 16.dp).padding(top = 6.dp, bottom = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        RecordButton(state.recordingSecs != null) { model.setRecording(state.recordingSecs == null) }
+        BigButton(if (state.streaming) "Stop stream" else "Go live", Modifier.weight(1f), onClick = onStream)
     }
 }
 
@@ -431,14 +470,14 @@ private fun SectionLabel(text: String) {
 }
 
 @Composable
-private fun SceneTile(scene: Scene, onClick: () -> Unit) {
+private fun SceneTile(scene: Scene, next: Boolean, onClick: () -> Unit) {
     val shape = RoundedCornerShape(16.dp)
     Box(
         Modifier
-            .height(56.dp)
+            .height(64.dp)
             .clip(shape)
             .background(if (scene.active) Selected else Raised)
-            .border(2.dp, if (scene.active) Accent else Raised, shape)
+            .border(2.dp, if (next) Warning else if (scene.active) Accent else Raised, shape)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { selected = scene.active }
             .padding(horizontal = 8.dp),
@@ -452,43 +491,6 @@ private fun SceneTile(scene: Scene, onClick: () -> Unit) {
             fontWeight = if (scene.active) FontWeight.SemiBold else FontWeight.Normal,
             textAlign = TextAlign.Center,
             maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun ChannelTile(channel: Channel, onToggle: () -> Unit, onHold: () -> Unit) {
-    val icon = when {
-        channel.name.contains("mic", ignoreCase = true) -> if (channel.muted) Icons.micOff else Icons.mic
-        channel.muted -> Icons.speakerOff
-        channel.name.equals("media", ignoreCase = true) -> Icons.media
-        else -> Icons.speaker
-    }
-    Row(
-        Modifier
-            .height(56.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (channel.muted) AccentStrong else Raised)
-            .combinedClickable(
-                role = Role.Switch,
-                onClickLabel = if (channel.muted) "Unmute" else "Mute",
-                onLongClickLabel = "Volume",
-                onLongClick = onHold,
-                onClick = onToggle,
-            )
-            .semantics { contentDescription = if (channel.muted) "${channel.name}, muted" else channel.name }
-            .padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-    ) {
-        Icon(icon, null, Modifier.size(20.dp), tint = Bright)
-        Text(
-            channel.name,
-            color = if (channel.error != null) Warning else Bright,
-            fontSize = 13.sp,
-            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -527,30 +529,6 @@ private fun Sheet(onClose: () -> Unit, content: @Composable ColumnScope.() -> Un
         containerColor = Raised,
     ) {
         Column(Modifier.fillMaxWidth().padding(start = 28.dp, end = 28.dp, bottom = 24.dp), content = content)
-    }
-}
-
-@Composable
-private fun VolumeSheet(channel: Channel, model: RemoteViewModel, onClose: () -> Unit) {
-    // Shows the finger's value until the desktop reports a new one, or refuses it.
-    var dragged by remember(channel.name, channel.gain, model.actionError) { mutableStateOf<Float?>(null) }
-    val gain = dragged ?: channel.gain
-
-    Sheet(onClose) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(channel.name, color = Bright, fontSize = 22.sp, modifier = Modifier.weight(1f))
-            Text("${(gain * 100).toInt()}%", color = Bright, fontSize = 36.sp, fontFamily = Mono)
-        }
-        channel.error?.let { Text(it, color = Warning, fontSize = 14.sp) }
-        Slider(
-            value = gain.coerceIn(0f, 4f),
-            onValueChange = { dragged = it },
-            onValueChangeFinished = { dragged?.let { model.setGain(channel.name, it) } },
-            valueRange = 0f..4f,
-            colors = SliderDefaults.colors(thumbColor = Bright, activeTrackColor = Accent, inactiveTrackColor = Track),
-            modifier = Modifier.padding(top = 24.dp),
-        )
-        BigButton("Done", Modifier.fillMaxWidth().padding(top = 32.dp), Track, onClose)
     }
 }
 

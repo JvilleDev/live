@@ -88,13 +88,21 @@ fun parseFeed(json: String): FeedMessage? = try {
     null
 }
 
-private const val PREVIEW = """{"type":"preview","max_width":640,"fps":8}"""
+private const val PREVIEW = """{"type":"preview","max_width":640,"fps":8,"edit":true}"""
 private const val CHAT_KEPT = 100
 
 /** What Live pushes while the screen is on: the picture, the numbers and the chat. */
 class Feed {
     var frame by mutableStateOf<ImageBitmap?>(null)
         private set
+    /** The scene being prepared in studio mode. */
+    var nextFrame by mutableStateOf<ImageBitmap?>(null)
+        private set
+
+    fun dropNextFrame() {
+        nextFrame = null
+    }
+
     var stats by mutableStateOf<Stats?>(null)
         private set
     var chat by mutableStateOf(emptyList<ChatLine>())
@@ -124,12 +132,14 @@ class Feed {
                 listen(client, request)
                 // What is on screen is no longer true.
                 frame = null
+                nextFrame = null
                 stats = null
                 chatConnected = false
                 delay(3_000)
             }
         } finally {
             frame = null
+            nextFrame = null
             stats = null
             chat = emptyList()
             client.dispatcher.executorService.shutdown()
@@ -148,8 +158,12 @@ class Feed {
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                     if (!done.isActive) return
-                    val jpeg = bytes.toByteArray()
-                    BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)?.let { frame = it.asImageBitmap() }
+                    val data = bytes.toByteArray()
+                    // A bare JPEG starts with 0xFF; otherwise a byte says which picture follows.
+                    val tagged = data.isNotEmpty() && data[0] != 0xFF.toByte()
+                    val offset = if (tagged) 1 else 0
+                    val picture = BitmapFactory.decodeByteArray(data, offset, data.size - offset)?.asImageBitmap() ?: return
+                    if (tagged && data[0] == 1.toByte()) nextFrame = picture else frame = picture
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {

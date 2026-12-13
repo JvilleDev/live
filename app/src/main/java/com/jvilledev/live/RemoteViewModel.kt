@@ -121,6 +121,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             if (client !== current) return
             state = next
             connectionError = null
+            if (!next.studioMode) feed.dropNextFrame()
         } catch (e: StudioException) {
             if (client !== current) return
             state = null
@@ -134,8 +135,39 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun setMuted(channel: String, muted: Boolean) =
         run("set_audio", JSONObject().put("channel", channel).put("muted", muted))
 
-    fun setGain(channel: String, gain: Float) =
-        run("set_audio", JSONObject().put("channel", channel).put("gain", gain.toDouble()))
+    private val wantedGain = mutableMapOf<String, Float>()
+    private val sendingGain = mutableSetOf<String>()
+
+    /** A moving fader asks many times: one request at a time, always with the latest value. */
+    fun setGain(channel: String, gain: Float) {
+        val current = client ?: return
+        wantedGain[channel] = gain
+        if (!sendingGain.add(channel)) return
+        viewModelScope.launch {
+            try {
+                while (true) {
+                    val next = wantedGain.remove(channel) ?: break
+                    current.call("set_audio", JSONObject().put("channel", channel).put("gain", next.toDouble()))
+                }
+                actionError = null
+                refresh()
+            } catch (e: StudioException) {
+                wantedGain.remove(channel)
+                actionError = e.message
+            } finally {
+                sendingGain.remove(channel)
+            }
+        }
+    }
+
+    fun setVisible(item: String, visible: Boolean) =
+        run("update_item", JSONObject().put("item_id", item).put("visible", visible))
+
+    fun setStudioMode(on: Boolean) = run("set_studio_mode", JSONObject().put("enabled", on))
+
+    fun previewScene(id: String) = run("select_preview_scene", JSONObject().put("scene_id", id))
+
+    fun transition() = run("studio_transition")
 
     fun setStreaming(on: Boolean) = run(if (on) "start_stream" else "stop_stream")
 
