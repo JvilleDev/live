@@ -238,7 +238,7 @@ private fun NavigationBar(current: Tab, onSelect: (Tab) -> Unit) {
             Column(
                 Modifier
                     .weight(1f)
-                    .height(64.dp)
+                    .height(56.dp)
                     .clickable(role = Role.Tab) { onSelect(tab) }
                     .semantics { selected = on },
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -427,7 +427,7 @@ private fun SceneTile(scene: Scene, onClick: () -> Unit) {
     val shape = RoundedCornerShape(16.dp)
     Box(
         Modifier
-            .height(64.dp)
+            .height(56.dp)
             .clip(shape)
             .background(if (scene.active) Selected else Raised)
             .border(2.dp, if (scene.active) Accent else Raised, shape)
@@ -440,10 +440,10 @@ private fun SceneTile(scene: Scene, onClick: () -> Unit) {
             scene.name,
             color = Bright,
             fontSize = 13.sp,
-            lineHeight = 17.sp,
+            lineHeight = 15.sp,
             fontWeight = if (scene.active) FontWeight.SemiBold else FontWeight.Normal,
             textAlign = TextAlign.Center,
-            maxLines = 3,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
     }
