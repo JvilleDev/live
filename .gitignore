@@ -1,4 +1,15 @@
-/target
-*.bmp
-/captures
+.gradle/
+build/
+local.properties
+.idea/
+.kotlin/
+*.iml
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Left over from the Windows project on `main`.
+/target/
 /watch.log
+/.cargo/

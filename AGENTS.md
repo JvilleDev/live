@@ -1,7 +1,6 @@
 # Agent guide
-- Build/test in debug: `cargo build`, `cargo test`. Do not run release builds unless asked.
-- MSVC toolchain only (`rust-toolchain.toml`).
-- No fake data, fake metrics or simulated streaming in production code; mark unimplemented UI as such.
-- Unsafe only in FFI-facing code with a `SAFETY` comment. No DLL injection or game hooks.
-- Panel names and layout schema are persisted: bump `LAYOUT_VERSION` on incompatible changes.
-- Never log tokens or stream keys.
+- Branch `app`: a native Android app (Kotlin, Jetpack Compose) that remote-controls the Windows studio on `main`.
+- Build: `./gradlew assembleDebug`; tests: `./gradlew testDebugUnitTest`. No release builds unless asked.
+- The protocol is the desktop app's local server (`git show main:crates/live-mcp/src/tools.rs`).
+- No fake data or simulated state in production code.
+- The token is stored encrypted and never logged. It only travels in cleartext to 127.0.0.1.
