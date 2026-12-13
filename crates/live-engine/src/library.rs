@@ -143,7 +143,7 @@ impl Studio {
 
     /// Nothing has been put in the collection in use.
     pub(crate) fn collection_is_untouched(&self) -> bool {
-        self.collection.sources.is_empty() && self.collection.scenes.len() == 1 && self.collection.scenes[0].items.is_empty()
+        self.collection.sources.is_empty() && self.collection.groups.is_empty() && self.collection.scenes.len() == 1 && self.collection.scenes[0].items.is_empty()
     }
 
     fn stash_collection(&self) -> Result<(), String> {

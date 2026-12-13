@@ -10,6 +10,7 @@ use uuid::Uuid;
 pub type SourceId = Uuid;
 pub type SceneId = Uuid;
 pub type ItemId = Uuid;
+pub type GroupId = Uuid;
 
 impl SourceKind {
     /// An avatar with just the two required pictures.
@@ -432,6 +433,34 @@ pub struct Scene {
     pub name: String,
     /// Bottom-to-top draw order.
     pub items: Vec<SceneItem>,
+    /// The group it is listed under, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupId>,
+}
+
+/// A named, foldable set of scenes in the list. It only organises them: nothing about it is drawn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneGroup {
+    pub id: GroupId,
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+/// One line of the scene list at its top level.
+#[derive(Debug, PartialEq)]
+pub enum Listed<'a> {
+    Scene(&'a Scene),
+    Group(&'a SceneGroup, Vec<&'a Scene>),
+}
+
+impl<'a> Listed<'a> {
+    fn scenes(&self) -> &[&'a Scene] {
+        match self {
+            Self::Scene(scene) => std::slice::from_ref(scene),
+            Self::Group(_, scenes) => scenes,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -442,6 +471,8 @@ pub enum SceneError {
     UnknownSource(SourceId),
     #[error("adding this nested scene would create a cycle")]
     Cycle,
+    #[error("unknown group {0}")]
+    UnknownGroup(GroupId),
 }
 
 pub const COLLECTION_FORMAT_VERSION: u32 = 1;
@@ -452,16 +483,18 @@ pub struct SceneCollection {
     pub name: String,
     pub sources: HashMap<SourceId, Source>,
     pub scenes: Vec<Scene>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<SceneGroup>,
 }
 
 impl SceneCollection {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { format_version: COLLECTION_FORMAT_VERSION, name: name.into(), sources: HashMap::new(), scenes: vec![] }
+        Self { format_version: COLLECTION_FORMAT_VERSION, name: name.into(), sources: HashMap::new(), scenes: vec![], groups: vec![] }
     }
 
     pub fn add_scene(&mut self, name: impl Into<String>) -> SceneId {
         let id = Uuid::new_v4();
-        self.scenes.push(Scene { id, name: name.into(), items: vec![] });
+        self.scenes.push(Scene { id, name: name.into(), items: vec![], group: None });
         id
     }
 
@@ -524,6 +557,136 @@ impl SceneCollection {
         Ok(false)
     }
 
+    /// The group a scene is listed under; `None` also if the one it names is gone.
+    pub fn group_of(&self, scene: &Scene) -> Option<&SceneGroup> {
+        self.groups.iter().find(|g| Some(g.id) == scene.group)
+    }
+
+    /// The scene list as it is shown: each group where its first scene is, with all of its scenes,
+    /// and the empty groups at the end.
+    pub fn listed(&self) -> Vec<Listed<'_>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for scene in &self.scenes {
+            match self.group_of(scene) {
+                None => out.push(Listed::Scene(scene)),
+                Some(group) if seen.insert(group.id) => out.push(Listed::Group(group, self.scenes.iter().filter(|s| s.group == Some(group.id)).collect())),
+                Some(_) => {}
+            }
+        }
+        out.extend(self.groups.iter().filter(|g| !seen.contains(&g.id)).map(|g| Listed::Group(g, Vec::new())));
+        out
+    }
+
+    /// Store the scenes in the order they are listed.
+    fn arrange(&mut self) {
+        let order: Vec<SceneId> = self.listed().iter().flat_map(Listed::scenes).map(|s| s.id).collect();
+        self.reorder_scenes(&order);
+    }
+
+    fn reorder_scenes(&mut self, order: &[SceneId]) {
+        self.scenes.sort_by_key(|s| order.iter().position(|id| *id == s.id));
+    }
+
+    pub fn add_group(&mut self, name: impl Into<String>) -> GroupId {
+        let id = Uuid::new_v4();
+        self.groups.push(SceneGroup { id, name: name.into(), collapsed: false });
+        id
+    }
+
+    fn group_mut(&mut self, id: GroupId) -> Result<&mut SceneGroup, SceneError> {
+        self.groups.iter_mut().find(|g| g.id == id).ok_or(SceneError::UnknownGroup(id))
+    }
+
+    pub fn rename_group(&mut self, id: GroupId, name: impl Into<String>) -> Result<(), SceneError> {
+        self.group_mut(id)?.name = name.into();
+        Ok(())
+    }
+
+    pub fn set_group_collapsed(&mut self, id: GroupId, collapsed: bool) -> Result<(), SceneError> {
+        self.group_mut(id)?.collapsed = collapsed;
+        Ok(())
+    }
+
+    /// Delete a group. Its scenes stay where they are.
+    pub fn remove_group(&mut self, id: GroupId) -> Result<(), SceneError> {
+        self.group_mut(id)?;
+        self.arrange();
+        for scene in self.scenes.iter_mut().filter(|s| s.group == Some(id)) {
+            scene.group = None;
+        }
+        self.groups.retain(|g| g.id != id);
+        Ok(())
+    }
+
+    /// Put a scene in a group (after the ones it has), or take it out of the one it is in (right
+    /// after that group). A group with no scenes takes it where it is.
+    pub fn set_scene_group(&mut self, scene: SceneId, group: Option<GroupId>) -> Result<(), SceneError> {
+        if let Some(id) = group {
+            self.group_mut(id)?;
+        }
+        self.arrange();
+        let at = self.scenes.iter().position(|s| s.id == scene).ok_or(SceneError::UnknownScene(scene))?;
+        let old = self.group_of(&self.scenes[at]).map(|g| g.id);
+        if old == group {
+            return Ok(());
+        }
+        let mut moved = self.scenes.remove(at);
+        moved.group = group;
+        // Next to the scenes it now belongs with, or else those it has just left.
+        let after = |group: Option<GroupId>| group.and_then(|g| self.scenes.iter().rposition(|s| s.group == Some(g))).map(|last| last + 1);
+        let to = after(group).or_else(|| after(old)).unwrap_or(at);
+        self.scenes.insert(to, moved);
+        self.arrange();
+        Ok(())
+    }
+
+    /// Move a scene one place up or down: among its group's scenes, or else past the whole
+    /// neighbouring line of the list. Nothing happens at either end.
+    pub fn step_scene(&mut self, scene: SceneId, up: bool) -> Result<(), SceneError> {
+        self.arrange();
+        let at = self.scenes.iter().position(|s| s.id == scene).ok_or(SceneError::UnknownScene(scene))?;
+        let Some(group) = self.group_of(&self.scenes[at]).map(|g| g.id) else {
+            self.step_line(|line| matches!(line, Listed::Scene(s) if s.id == scene), up);
+            return Ok(());
+        };
+        let to = if up { at.checked_sub(1) } else { Some(at + 1) };
+        if let Some(to) = to.filter(|&to| self.scenes.get(to).is_some_and(|s| s.group == Some(group))) {
+            self.scenes.swap(at, to);
+        }
+        Ok(())
+    }
+
+    /// Move a group and its scenes past the neighbouring line. An empty group has no place to move.
+    pub fn step_group(&mut self, id: GroupId, up: bool) -> Result<(), SceneError> {
+        self.group_mut(id)?;
+        self.step_line(|line| matches!(line, Listed::Group(g, _) if g.id == id), up);
+        Ok(())
+    }
+
+    fn step_line(&mut self, which: impl Fn(&Listed) -> bool, up: bool) {
+        let listed = self.listed();
+        let Some(at) = listed.iter().position(which) else { return };
+        let mut lines: Vec<Vec<SceneId>> = listed.iter().map(|line| line.scenes().iter().map(|s| s.id).collect()).collect();
+        drop(listed);
+        let to = if up { at.checked_sub(1) } else { Some(at + 1) };
+        // Empty groups are always last: there is nothing to trade places with.
+        if let Some(to) = to.filter(|&to| !lines[at].is_empty() && lines.get(to).is_some_and(|l| !l.is_empty())) {
+            lines.swap(at, to);
+        }
+        self.reorder_scenes(&lines.concat());
+    }
+
+    /// Fold and unfold the groups as they are in `from`: folding is how the list is being looked
+    /// at, not a change to the collection that can be undone.
+    pub fn keep_folds(&mut self, from: &Self) {
+        for group in &mut self.groups {
+            if let Some(same) = from.groups.iter().find(|g| g.id == group.id) {
+                group.collapsed = same.collapsed;
+            }
+        }
+    }
+
     /// Move an item within its scene's draw order (drag-and-drop reorder).
     pub fn move_item(&mut self, scene: SceneId, from: usize, to: usize) -> Result<(), SceneError> {
         let s = self.scenes.iter_mut().find(|s| s.id == scene).ok_or(SceneError::UnknownScene(scene))?;
@@ -575,5 +738,109 @@ mod tests {
         let json = serde_json::to_string(&c).unwrap();
         let back: SceneCollection = serde_json::from_str(&json).unwrap();
         assert_eq!(back, c);
+    }
+
+    /// The list as text: a group is `name[its scenes]`.
+    fn shown(c: &SceneCollection) -> String {
+        let lines: Vec<String> = c
+            .listed()
+            .iter()
+            .map(|line| match line {
+                Listed::Scene(s) => s.name.clone(),
+                Listed::Group(g, scenes) => format!("{}[{}]", g.name, scenes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(" ")),
+            })
+            .collect();
+        lines.join(" ")
+    }
+
+    fn abcd() -> (SceneCollection, [SceneId; 4]) {
+        let mut c = SceneCollection::new("t");
+        let ids = ["A", "B", "C", "D"].map(|n| c.add_scene(n));
+        (c, ids)
+    }
+
+    #[test]
+    fn scenes_go_in_and_out_of_groups() {
+        let (mut c, [a, b, cc, d]) = abcd();
+        let g = c.add_group("g");
+        assert_eq!(shown(&c), "A B C D g[]");
+        c.set_scene_group(b, Some(g)).unwrap();
+        assert_eq!(shown(&c), "A g[B] C D");
+        c.set_scene_group(d, Some(g)).unwrap();
+        c.set_scene_group(a, Some(g)).unwrap();
+        assert_eq!(shown(&c), "g[B D A] C");
+        c.set_scene_group(b, None).unwrap();
+        assert_eq!(shown(&c), "g[D A] B C");
+        let h = c.add_group("h");
+        c.set_scene_group(d, Some(h)).unwrap();
+        assert_eq!(shown(&c), "g[A] h[D] B C");
+        c.set_scene_group(a, None).unwrap();
+        assert_eq!(shown(&c), "A h[D] B C g[]");
+        // The stored order is the listed one.
+        assert_eq!(c.scenes.iter().map(|s| s.id).collect::<Vec<_>>(), [a, d, b, cc]);
+        assert!(c.set_scene_group(a, Some(Uuid::new_v4())).is_err());
+        assert!(c.set_scene_group(Uuid::new_v4(), Some(g)).is_err());
+    }
+
+    #[test]
+    fn removing_a_group_keeps_its_scenes() {
+        let (mut c, [_, b, _, d]) = abcd();
+        let g = c.add_group("g");
+        c.set_scene_group(b, Some(g)).unwrap();
+        c.set_scene_group(d, Some(g)).unwrap();
+        c.remove_group(g).unwrap();
+        assert_eq!(shown(&c), "A B D C");
+        assert!(c.groups.is_empty() && c.scenes.iter().all(|s| s.group.is_none()));
+        assert_eq!(c.remove_group(g), Err(SceneError::UnknownGroup(g)));
+    }
+
+    #[test]
+    fn moving_scenes_and_groups() {
+        let (mut c, [a, b, cc, d]) = abcd();
+        let g = c.add_group("g");
+        c.set_scene_group(b, Some(g)).unwrap();
+        c.set_scene_group(cc, Some(g)).unwrap();
+        c.step_scene(a, true).unwrap();
+        assert_eq!(shown(&c), "A g[B C] D");
+        c.step_scene(a, false).unwrap();
+        assert_eq!(shown(&c), "g[B C] A D");
+        // A grouped scene does not leave its group by moving.
+        c.step_scene(b, true).unwrap();
+        c.step_scene(cc, false).unwrap();
+        assert_eq!(shown(&c), "g[B C] A D");
+        c.step_scene(cc, true).unwrap();
+        assert_eq!(shown(&c), "g[C B] A D");
+        c.step_group(g, false).unwrap();
+        assert_eq!(shown(&c), "A g[C B] D");
+        let empty = c.add_group("e");
+        c.step_group(empty, true).unwrap();
+        c.step_scene(d, false).unwrap();
+        assert_eq!(shown(&c), "A g[C B] D e[]");
+    }
+
+    #[test]
+    fn groups_are_saved_and_older_files_still_load() {
+        let (mut c, [a, ..]) = abcd();
+        let plain = serde_json::to_value(&c).unwrap();
+        // What was saved before groups existed: neither field.
+        assert!(plain.get("groups").is_none() && plain["scenes"][0].get("group").is_none());
+        assert_eq!(serde_json::from_value::<SceneCollection>(plain).unwrap(), c);
+        let g = c.add_group("g");
+        c.set_scene_group(a, Some(g)).unwrap();
+        c.set_group_collapsed(g, true).unwrap();
+        let back: SceneCollection = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+        assert!(back.groups[0].collapsed);
+    }
+
+    #[test]
+    fn folds_are_carried_over() {
+        let mut c = SceneCollection::new("t");
+        let g = c.add_group("g");
+        let before = c.clone();
+        c.set_group_collapsed(g, true).unwrap();
+        let mut restored = before.clone();
+        restored.keep_folds(&c);
+        assert_eq!(restored, c);
     }
 }

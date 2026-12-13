@@ -147,6 +147,9 @@ Every request is one connection, sends `Content-Length` and gets `Connection: cl
 - Double-click a scene to rename it, or a source to open its properties; right-click a source (in
   the list or the preview) for its menu. As in OBS, Properties (the source itself: address, CSS,
   files, avatar pictures) and Transform (its place in the scene) are dialogs.
+- Scene groups: the folder button of the Scenes panel makes one; right-click a scene to move it in
+  or out. A click on a group folds it, a double click renames it, and deleting it keeps its scenes.
+  They are saved with the scene collection; `get_state` gives each scene's `group` and `group_id`.
 - Scene transitions: cut and fade, plus any number of swipe, slide, fade to color, luma wipe and
   stinger (a video with transparency and a transition point) transitions, each with its settings.
 - Ctrl+Z / Ctrl+Y (or the title bar) undo and redo.

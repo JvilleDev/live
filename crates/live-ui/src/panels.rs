@@ -8,7 +8,7 @@ use gpui_kit::{
     prelude::*, px, relative, rgb, rgba,
 };
 use live_core::Metric;
-use live_engine::{Effect, Engine, ItemPatch, Service, StreamState, Transition, platforms, scene::SourceKind, secrets, twitch::Login};
+use live_engine::{Effect, Engine, ItemPatch, Service, StreamState, Studio, Transition, platforms, scene::{GroupId, Listed, Scene, SceneGroup, SceneId, SourceKind}, secrets, twitch::Login};
 use crate::output_controls::OutputControls;
 use std::{
     cell::Cell,
@@ -145,13 +145,14 @@ pub struct LivePanel {
     /// The fade's duration field, and what it was last filled with.
     duration: Option<(Entity<InputState>, Subscription)>,
     duration_for: Option<u32>,
-    /// The scene whose name is being typed.
+    /// The scene or group whose name is being typed.
     renaming: Option<(Renaming, Entity<InputState>, Subscription)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Renaming {
-    Scene(live_engine::scene::SceneId),
+    Scene(SceneId),
+    Group(GroupId),
 }
 
 impl LivePanel {
@@ -206,8 +207,10 @@ impl LivePanel {
         let watch = cx.subscribe_in(&input, window, move |this, input, event, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) && this.renaming.take().is_some() {
                 let name = input.read(cx).value().to_string();
-                let Renaming::Scene(id) = what;
-                this.edit(cx, |s| s.rename_scene(id, &name));
+                this.edit(cx, |s| match what {
+                    Renaming::Scene(id) => s.rename_scene(id, &name),
+                    Renaming::Group(id) => s.rename_group(id, &name),
+                });
             }
         });
         self.renaming = Some((what, input, watch));
@@ -438,47 +441,28 @@ impl LivePanel {
     fn scenes(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let studio = self.engine.studio();
         let mut list = div().id("scene-list").flex_1().overflow_y_scroll().flex().flex_col();
-        for (i, scene) in studio.collection.scenes.iter().enumerate() {
-            let id = scene.id;
-            let name = scene.name.clone();
-            let menu_name = scene.name.clone();
-            let on_top = studio.overlay_scene == Some(id);
-            // In studio mode the picked row is the one being edited, not always the one on air.
-            let on_air = studio.program.is_some() && studio.program_scene() == id;
-            let row = list_row(("scene", i), id == studio.active_scene)
-                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                    this.edit(cx, |s| s.set_active(id));
-                    if e.click_count() == 2 {
-                        this.rename(Renaming::Scene(id), name.clone(), window, cx);
+        // Counts the scene rows, for their element ids.
+        let mut at = 0;
+        for (j, line) in studio.collection.listed().into_iter().enumerate() {
+            match line {
+                Listed::Scene(scene) => {
+                    list = list.child(self.scene_row(&studio, scene, at, cx));
+                    at += 1;
+                }
+                Listed::Group(group, scenes) => {
+                    list = list.child(self.group_row(&studio, group, &scenes, j, cx));
+                    if !group.collapsed {
+                        for scene in scenes {
+                            list = list.child(self.scene_row(&studio, scene, at, cx));
+                            at += 1;
+                        }
                     }
-                }))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    let engine = this.engine.clone();
-                    let panel = cx.weak_entity();
-                    let current = menu_name.clone();
-                    let entries = vec![
-                        crate::menu::item("Rename", move |window, cx| {
-                            let current = current.clone();
-                            let _ = panel.update(cx, |this, cx| this.rename(Renaming::Scene(id), current, window, cx));
-                        }),
-                        crate::menu::change("Duplicate", &engine, move |s| s.duplicate_scene(id).and_then(|new| s.set_active(new))),
-                        crate::menu::change(if on_top { "Stop showing over all scenes" } else { "Show over all scenes" }, &engine, move |s| s.set_overlay_scene((!on_top).then_some(id))),
-                        crate::menu::Entry::Separator,
-                        crate::menu::change("Move up", &engine, move |s| s.move_scene(id, i.saturating_sub(1))),
-                        crate::menu::change("Move down", &engine, move |s| s.move_scene(id, i + 1)),
-                        crate::menu::Entry::Separator,
-                        crate::menu::change("Remove", &engine, move |s| s.remove_scene(id)),
-                    ];
-                    crate::menu::open(e.position, entries, cx);
-                }))
-                .child(self.name_or_field(Renaming::Scene(id), scene.name.clone()))
-                .children(on_top.then(|| icon("pin").text_color(rgb(ACCENT))))
-                .children(on_air.then(|| icon("radio").text_color(rgb(ACCENT))));
-            list = list.child(row);
+                }
+            }
         }
         let next = studio.collection.scenes.len() + 1;
+        let next_group = studio.collection.groups.len() + 1;
         let active = studio.active_scene;
-        let position = studio.collection.scenes.iter().position(|s| s.id == active).unwrap_or(0);
         let footer = div()
             .p(px(4.))
             .flex()
@@ -489,14 +473,153 @@ impl LivePanel {
                     s.set_active(id)
                 })
             })))
+            .child(icon_button("scene-group-add", "folder-plus").on_click(cx.listener(move |this, _, window, cx| this.new_group(next_group, None, window, cx))))
             .child(icon_button("scene-del", "trash").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.remove_scene(active)))))
-            .child(icon_button("scene-up", "chevron-up").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.move_scene(active, position.saturating_sub(1))))))
-            .child(icon_button("scene-down", "chevron-down").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.move_scene(active, position + 1)))));
+            .child(icon_button("scene-up", "chevron-up").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.step_scene(active, true)))))
+            .child(icon_button("scene-down", "chevron-down").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.step_scene(active, false)))));
         let mut col = div().size_full().flex().flex_col().child(list);
         if let Some(m) = &self.message {
             col = col.child(div().px(px(8.)).text_size(px(11.)).text_color(rgb(ACCENT)).child(m.clone()));
         }
         col.child(footer).into_any_element()
+    }
+
+    /// A new group, with `scene` already in it if one is given, and its name ready to be typed.
+    fn new_group(&mut self, number: usize, scene: Option<SceneId>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = format!("Group {number}");
+        let made = self.engine.edit(|s| {
+            let group = s.add_group(&name)?;
+            if let Some(scene) = scene {
+                s.set_scene_group(scene, Some(group))?;
+            }
+            Ok(group)
+        });
+        match made {
+            Ok(group) => {
+                self.message = None;
+                self.rename(Renaming::Group(group), name, window, cx);
+            }
+            Err(e) => {
+                self.message = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    fn scene_row(&self, studio: &Studio, scene: &Scene, i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = scene.id;
+        let name = scene.name.clone();
+        let menu_name = scene.name.clone();
+        let group = studio.collection.group_of(scene).map(|g| g.id);
+        let others: Vec<(GroupId, String)> = studio.collection.groups.iter().filter(|g| Some(g.id) != group).map(|g| (g.id, g.name.clone())).collect();
+        let next_group = studio.collection.groups.len() + 1;
+        let on_top = studio.overlay_scene == Some(id);
+        // In studio mode the picked row is the one being edited, not always the one on air.
+        let on_air = studio.program.is_some() && studio.program_scene() == id;
+        let row = list_row(("scene", i), id == studio.active_scene);
+        // Set in from the name of its group.
+        let row = if group.is_some() { row.pl(px(24.)) } else { row };
+        row.on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+            this.edit(cx, |s| s.set_active(id));
+            if e.click_count() == 2 {
+                this.rename(Renaming::Scene(id), name.clone(), window, cx);
+            }
+        }))
+        .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+            let engine = this.engine.clone();
+            let panel = cx.weak_entity();
+            let current = menu_name.clone();
+            let mut entries = vec![
+                crate::menu::item("Rename", move |window, cx| {
+                    let current = current.clone();
+                    let _ = panel.update(cx, |this, cx| this.rename(Renaming::Scene(id), current, window, cx));
+                }),
+                crate::menu::change("Duplicate", &engine, move |s| s.duplicate_scene(id).and_then(|new| s.set_active(new))),
+                crate::menu::change(if on_top { "Stop showing over all scenes" } else { "Show over all scenes" }, &engine, move |s| s.set_overlay_scene((!on_top).then_some(id))),
+                crate::menu::Entry::Separator,
+                crate::menu::change("Move up", &engine, move |s| s.step_scene(id, true)),
+                crate::menu::change("Move down", &engine, move |s| s.step_scene(id, false)),
+                crate::menu::Entry::Separator,
+                {
+                    let (engine, others, panel) = (engine.clone(), others.clone(), cx.weak_entity());
+                    crate::menu::item("Move to group\u{2026}", move |window, cx| {
+                        let mut choices: Vec<_> = others
+                            .iter()
+                            .map(|(group, name)| {
+                                let group = *group;
+                                crate::menu::change(name.clone(), &engine, move |s| s.set_scene_group(id, Some(group)))
+                            })
+                            .collect();
+                        if !choices.is_empty() {
+                            choices.push(crate::menu::Entry::Separator);
+                        }
+                        let panel = panel.clone();
+                        choices.push(crate::menu::item("New group", move |window, cx| {
+                            let _ = panel.update(cx, |this, cx| this.new_group(next_group, Some(id), window, cx));
+                        }));
+                        crate::menu::open(window.mouse_position(), choices, cx);
+                    })
+                },
+            ];
+            if group.is_some() {
+                entries.push(crate::menu::change("Remove from group", &engine, move |s| s.set_scene_group(id, None)));
+            }
+            entries.push(crate::menu::Entry::Separator);
+            entries.push(crate::menu::change("Remove", &engine, move |s| s.remove_scene(id)));
+            crate::menu::open(e.position, entries, cx);
+        }))
+        .child(self.name_or_field(Renaming::Scene(id), scene.name.clone()))
+        .children(on_top.then(|| icon("pin").text_color(rgb(ACCENT))))
+        .children(on_air.then(|| icon("radio").text_color(rgb(ACCENT))))
+    }
+
+    /// The line of a group: a click folds or unfolds it, a double click renames it.
+    fn group_row(&self, studio: &Studio, group: &SceneGroup, scenes: &[&Scene], i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (id, collapsed, empty) = (group.id, group.collapsed, scenes.is_empty());
+        let name = group.name.clone();
+        let menu_name = group.name.clone();
+        // While folded, the group shows the marks of the scenes it hides.
+        let holds = |scene: SceneId| collapsed && scenes.iter().any(|s| s.id == scene);
+        let on_top = studio.overlay_scene.is_some_and(holds);
+        let on_air = studio.program.is_some() && holds(studio.program_scene());
+        list_row(("scene-group", i), holds(studio.active_scene))
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                // A click in the name being typed is for the field.
+                if this.renaming.as_ref().is_some_and(|r| r.0 == Renaming::Group(id)) {
+                    return;
+                }
+                let folded = this.engine.studio().collection.groups.iter().any(|g| g.id == id && g.collapsed);
+                this.edit(cx, |s| s.set_group_collapsed(id, !folded));
+                // The first of the two clicks folded it, and this one has just put it back.
+                if e.click_count() == 2 {
+                    this.rename(Renaming::Group(id), name.clone(), window, cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                let engine = this.engine.clone();
+                let panel = cx.weak_entity();
+                let current = menu_name.clone();
+                let mut entries = vec![
+                    crate::menu::item("Rename", move |window, cx| {
+                        let current = current.clone();
+                        let _ = panel.update(cx, |this, cx| this.rename(Renaming::Group(id), current, window, cx));
+                    }),
+                    crate::menu::change(if collapsed { "Expand" } else { "Collapse" }, &engine, move |s| s.set_group_collapsed(id, !collapsed)),
+                ];
+                if !empty {
+                    entries.push(crate::menu::Entry::Separator);
+                    entries.push(crate::menu::change("Move up", &engine, move |s| s.step_group(id, true)));
+                    entries.push(crate::menu::change("Move down", &engine, move |s| s.step_group(id, false)));
+                }
+                entries.push(crate::menu::Entry::Separator);
+                entries.push(crate::menu::change("Delete group (keeps scenes)", &engine, move |s| s.remove_group(id)));
+                crate::menu::open(e.position, entries, cx);
+            }))
+            .child(icon(if collapsed { "chevron-right" } else { "chevron-down" }).text_color(rgb(MUTED)))
+            .child(self.name_or_field(Renaming::Group(id), group.name.clone()).font_weight(FontWeight::SEMIBOLD))
+            .children(on_top.then(|| icon("pin").text_color(rgb(ACCENT))))
+            .children(on_air.then(|| icon("radio").text_color(rgb(ACCENT))))
+            .child(muted_text(scenes.len().to_string()))
     }
 
     fn sources(&mut self, cx: &mut Context<Self>) -> AnyElement {

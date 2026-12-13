@@ -70,6 +70,8 @@ impl History {
         if !collection.scenes.iter().any(|s| s.id == studio.active_scene) {
             studio.active_scene = active;
         }
+        let mut collection = collection;
+        collection.keep_folds(&studio.collection);
         studio.collection = collection;
         studio.overlay_scene = overlay;
         true
@@ -163,7 +165,10 @@ impl Engine {
         let out = f(&mut next)?;
         next.revision += 1;
         next.save()?;
-        if next.collection != cur.collection {
+        // Folding a group alone leaves nothing to undo.
+        let mut before = cur.collection.clone();
+        before.keep_folds(&next.collection);
+        if next.collection != before {
             let mut history = self.history.lock().unwrap();
             if next.collection.name == cur.collection.name {
                 history.remember(&cur);

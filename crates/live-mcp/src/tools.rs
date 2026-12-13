@@ -12,7 +12,7 @@ pub fn list() -> Vec<Value> {
     let id = |d: &str| json!({ "type": "string", "description": d });
     let num = |d: &str| json!({ "type": "number", "description": d });
     vec![
-        tool("get_state", "Scenes, items, sources, video settings, stream status, audio meters and performance metrics.", json!({}), &[]),
+        tool("get_state", "Scenes and their groups, items, sources, video settings, stream status, audio meters and performance metrics.", json!({}), &[]),
         tool("countdown_control", "Pause/resume, reset or adjust a countdown that is on screen.", json!({ "item_id": id("item id"), "action": { "type": "string", "enum": ["toggle", "reset", "add"] }, "seconds": num("for add; negative removes") }), &["item_id", "action"]),
         tool("set_scene_collection", "Switch to another scene collection (see get_state).", json!({ "name": id("collection name") }), &["name"]),
         tool("set_profile", "Switch to another output profile. Not while streaming or recording, and only if the user enabled agent stream control.", json!({ "name": id("profile name") }), &["name"]),
@@ -160,7 +160,8 @@ fn state(engine: &Engine) -> Value {
                     })
                 })
                 .collect();
-            json!({ "scene_id": sc.id, "name": sc.name, "active": sc.id == st.program_scene(), "items_bottom_to_top": items })
+            let group = st.collection.group_of(sc);
+            json!({ "scene_id": sc.id, "name": sc.name, "group_id": group.map(|g| g.id), "group": group.map(|g| &g.name), "active": sc.id == st.program_scene(), "items_bottom_to_top": items })
         })
         .collect();
     let audio: Vec<Value> = s
@@ -170,6 +171,8 @@ fn state(engine: &Engine) -> Value {
         .collect();
     json!({
         "scenes": scenes,
+        // Every group of the scene list, the empty ones too.
+        "scene_groups": st.collection.groups.iter().map(|g| json!({ "group_id": g.id, "name": g.name, "collapsed": g.collapsed })).collect::<Vec<_>>(),
         "overlay_scene_id": st.overlay_scene,
         // While on, edits to scenes are not on the stream until the user sends them.
         "studio_mode": st.program.is_some(),

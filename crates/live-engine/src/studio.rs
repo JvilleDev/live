@@ -3,7 +3,7 @@
 
 use crate::transitions::Custom;
 use live_core::VideoOutputConfig;
-use live_scene::{Filter, FilterKind, ItemId, Scene, SceneCollection, SceneId, SourceKind};
+use live_scene::{Filter, FilterKind, GroupId, ItemId, Scene, SceneCollection, SceneId, SourceKind};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -440,13 +440,34 @@ impl Studio {
         Ok(())
     }
 
-    /// Move a scene to `index` in the list (0 = first).
-    pub fn move_scene(&mut self, scene: SceneId, index: usize) -> Result<(), String> {
-        let scenes = &mut self.collection.scenes;
-        let from = scenes.iter().position(|s| s.id == scene).ok_or("unknown scene")?;
-        let moved = scenes.remove(from);
-        scenes.insert(index.min(scenes.len()), moved);
-        Ok(())
+    /// Move a scene one place up or down the list (see `SceneCollection::step_scene`).
+    pub fn step_scene(&mut self, scene: SceneId, up: bool) -> Result<(), String> {
+        self.collection.step_scene(scene, up).map_err(|e| e.to_string())
+    }
+
+    pub fn add_group(&mut self, name: &str) -> Result<GroupId, String> {
+        Ok(self.collection.add_group(valid_name(name)?))
+    }
+
+    pub fn rename_group(&mut self, group: GroupId, name: &str) -> Result<(), String> {
+        self.collection.rename_group(group, valid_name(name)?).map_err(|e| e.to_string())
+    }
+
+    /// Delete a group, not the scenes in it.
+    pub fn remove_group(&mut self, group: GroupId) -> Result<(), String> {
+        self.collection.remove_group(group).map_err(|e| e.to_string())
+    }
+
+    pub fn set_scene_group(&mut self, scene: SceneId, group: Option<GroupId>) -> Result<(), String> {
+        self.collection.set_scene_group(scene, group).map_err(|e| e.to_string())
+    }
+
+    pub fn set_group_collapsed(&mut self, group: GroupId, collapsed: bool) -> Result<(), String> {
+        self.collection.set_group_collapsed(group, collapsed).map_err(|e| e.to_string())
+    }
+
+    pub fn step_group(&mut self, group: GroupId, up: bool) -> Result<(), String> {
+        self.collection.step_group(group, up).map_err(|e| e.to_string())
     }
 
     /// A copy right after the original. The sources are shared, as in OBS.
@@ -463,6 +484,7 @@ impl Studio {
         };
         let id = self.collection.add_scene(name);
         let mut copy = self.collection.scenes.pop().ok_or("unknown scene")?;
+        copy.group = original.group;
         copy.items = original.items.into_iter().map(|i| live_scene::SceneItem { id: uuid::Uuid::new_v4(), ..i }).collect();
         self.collection.scenes.insert(at + 1, copy);
         Ok(id)
@@ -923,13 +945,30 @@ mod tests {
         let (a, b) = (&s.collection.scenes[0], &s.collection.scenes[1]);
         assert_eq!((b.id, b.name.as_str()), (copy, "Scene 1 2"));
         assert!(a.items[0].source == b.items[0].source && a.items[0].id != b.items[0].id);
-        s.move_scene(copy, 0).unwrap();
+        s.step_scene(copy, true).unwrap();
         assert_eq!(s.collection.scenes[0].id, copy);
         s.rename_scene(copy, " Game ").unwrap();
         assert!(s.collection.scenes[0].name == "Game" && s.rename_scene(copy, "  ").is_err());
         let source = s.collection.scenes[0].items[0].source;
         s.add_existing(Some(first), source).unwrap();
         assert_eq!(s.collection.sources.len(), 1);
+    }
+
+    #[test]
+    fn scene_groups() {
+        let mut s = Studio::default();
+        let first = s.active_scene;
+        assert!(s.add_group("  ").is_err());
+        let group = s.add_group(" Games ").unwrap();
+        assert_eq!(s.collection.groups[0].name, "Games");
+        assert!(s.rename_group(group, "").is_err());
+        s.rename_group(group, "Play").unwrap();
+        s.set_scene_group(first, Some(group)).unwrap();
+        let copy = s.duplicate_scene(first).unwrap();
+        assert!(s.collection.scenes.iter().any(|x| x.id == copy && x.group == Some(group)));
+        s.remove_group(group).unwrap();
+        assert_eq!(s.collection.scenes.len(), 2);
+        assert!(s.collection.groups.is_empty());
     }
 
     #[test]
