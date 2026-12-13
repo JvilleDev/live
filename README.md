@@ -10,6 +10,7 @@ App nativa de Android (Kotlin + Jetpack Compose) para controlar desde el móvil 
 - Ver el estado del directo y de cada destino.
 - Escenas, fuentes y audio (con faders) en pestañas; modo estudio si Live lo ofrece.
 - Previa del programa, estadísticas del PC y del directo, y chat de Twitch (solo lectura), por WebSocket. Requiere una versión de Live que ofrezca `/ws`.
+- Avisar al abrir la app de un release nuevo en GitHub, descargarlo e instalarlo si lo confirmas.
 
 ## Conexión por la red local
 

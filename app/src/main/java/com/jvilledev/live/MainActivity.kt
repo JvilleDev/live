@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
                         usb -> ConnectScreen { port, token -> model.connect(Connection.usb(port, token)) }
                         else -> DiscoverScreen(model) { usb = true }
                     }
+                    UpdateDialog(viewModel())
                 }
             }
         }
