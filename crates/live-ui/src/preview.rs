@@ -1,14 +1,14 @@
 //! The preview picture, edited with the pointer as in OBS: click to select, drag to move, drag a
 //! handle to resize (Shift: free proportions, Alt: crop), Ctrl to stop snapping, arrows to nudge.
 
-use crate::components::{ACCENT, GREEN, MUTED, RAISED, chip, muted_text};
+use crate::components::{ACCENT, GREEN, MUTED, RAISED, muted_text, primary_button};
 use crate::panels::{LivePanel, SelectedItem, selected};
 use gpui_kit::{
     AnyElement, Bounds, Context, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Role, Window, canvas, div, img, prelude::*,
     px, rgb,
 };
 use live_engine::{
-    Grip, GripKeys, ItemPatch, drag, item_rect,
+    Grip, GripKeys, ItemPatch, PreviewFrame, drag, item_rect,
     scene::{ItemId, SourceKind, Transform},
 };
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -59,6 +59,31 @@ fn grip_point(r: [f32; 4], g: (i8, i8)) -> (f32, f32) {
 
 fn contains(r: [f32; 4], p: (f32, f32)) -> bool {
     p.0 >= r[0] && p.1 >= r[1] && p.0 <= r[0] + r[2] && p.1 <= r[1] + r[3]
+}
+
+/// Turn the engine's newest picture into one GPUI can draw, releasing the previous one.
+fn upload(shown: &mut Option<(u64, Arc<RenderImage>)>, frame: Option<&PreviewFrame>, window: &mut Window, cx: &mut Context<LivePanel>) {
+    let Some(p) = frame else {
+        if let Some((_, old)) = shown.take() {
+            cx.drop_image(old, Some(window));
+        }
+        return;
+    };
+    if shown.as_ref().map(|(s, _)| *s) == Some(p.seq) {
+        return;
+    }
+    let Some(rgba) = image::RgbaImage::from_raw(p.width, p.height, p.bgra.clone()) else { return };
+    let new = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+    if let Some((_, old)) = shown.replace((p.seq, new)) {
+        cx.drop_image(old, Some(window));
+    }
+}
+
+/// One of the two halves of studio mode: its name above its picture.
+fn half(title: &'static str, content: impl IntoElement) -> gpui_kit::Div {
+    div().flex_1().min_w(px(0.)).h_full().flex().flex_col()
+        .child(div().flex_shrink_0().h(px(20.)).flex().justify_center().items_center().child(muted_text(title)))
+        .child(content)
 }
 
 impl LivePanel {
@@ -185,16 +210,9 @@ impl LivePanel {
     pub(crate) fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.engine.snapshot();
         let studio = self.engine.studio();
-        if let Some(p) = &snap.preview {
-            if self.image.as_ref().map(|(s, _)| *s) != Some(p.seq) {
-                if let Some(rgba) = image::RgbaImage::from_raw(p.width, p.height, p.bgra.clone()) {
-                    let new = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
-                    if let Some((_, old)) = self.image.replace((p.seq, new)) {
-                        cx.drop_image(old, Some(window));
-                    }
-                }
-            }
-        }
+        upload(&mut self.image, snap.preview.as_deref(), window, cx);
+        let studio_mode = studio.program.is_some();
+        upload(&mut self.program_image, snap.program.as_deref().filter(|_| studio_mode), window, cx);
         let bounds: Rc<Cell<Bounds<Pixels>>> = self.preview_bounds.clone();
         let measure = canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full();
         let view = self.view();
@@ -226,7 +244,11 @@ impl LivePanel {
         }
         area = area.child(canvas_frame).child(at(full).border_1().border_color(rgb(0x666971)));
         // Outline and handles of the selected item; cropped sides and their handles are green, as in OBS.
-        if let Some((_, rect, locked, _, t)) = selected(cx).and_then(|id| self.placed_items().into_iter().find(|i| i.0 == id)) {
+        if let Some((id, rect, locked, native, t)) = selected(cx).and_then(|id| self.placed_items().into_iter().find(|i| i.0 == id)) {
+            // Where the picture on screen has it, so the box does not run ahead while dragging.
+            let size = (studio.video.canvas_width, studio.video.canvas_height);
+            let seen = snap.preview.as_ref().and_then(|p| p.items.iter().find(|i| i.0 == id));
+            let (rect, t) = seen.and_then(|(_, then)| Some((item_rect(size, native, then)?, *then))).unwrap_or((rect, t));
             let r = view.place(rect);
             let color = rgb(if locked { MUTED } else { ACCENT });
             area = area.child(at(r).border_1().border_color(color));
@@ -246,16 +268,24 @@ impl LivePanel {
                 }
             }
         }
-        // OBS's bar under the preview: the picked source and its two dialogs.
-        let picked = selected(cx).and_then(|id| studio.active().items.iter().find(|i| i.id == id)).map(|i| (i.id, i.source));
-        let name = picked.and_then(|(_, s)| studio.collection.sources.get(&s)).map(|s| s.name.clone()).unwrap_or_else(|| "No source selected".to_string());
-        let mut bar = div().flex_shrink_0().h(px(32.)).px(px(8.)).flex().items_center().gap(px(8.)).child(div().w(px(180.)).overflow_hidden().whitespace_nowrap().child(name));
-        if let Some((id, source)) = picked {
-            bar = bar.child(chip("bar-props", "Properties").on_click(move |_, _, cx| crate::add_source::edit(source, cx)));
-            if !studio.collection.sources.get(&source).is_some_and(|s| s.kind.is_audio()) {
-                bar = bar.child(chip("bar-transform", "Transform").on_click(move |_, _, cx| crate::dialogs::transform(id, cx)));
-            }
+        if !studio_mode {
+            return div().size_full().flex().flex_col().child(area).into_any_element();
         }
-        div().size_full().flex().flex_col().child(area).child(bar).into_any_element()
+        // As OBS's studio mode: what is edited on the left, what viewers see on the right.
+        let mut program = div().flex_1().min_h(px(0.)).w_full().p(px(8.)).bg(rgb(RAISED));
+        if let Some((_, picture)) = &self.program_image {
+            program = program.child(img(picture.clone()).size_full());
+        }
+        let send = primary_button("studio-transition", "Transition").on_click(cx.listener(|this, _, _, cx| {
+            this.edit(cx, |s| {
+                s.publish();
+                Ok(())
+            })
+        }));
+        let halves = div().flex_1().min_h(px(0.)).w_full().flex()
+            .child(half("Preview", area))
+            .child(div().flex_shrink_0().flex().flex_col().justify_center().px(px(6.)).child(send))
+            .child(half("Program", program));
+        div().size_full().flex().flex_col().child(halves).into_any_element()
     }
 }

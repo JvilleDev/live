@@ -22,6 +22,10 @@ serde_json.workspace = true
 uuid.workspace = true
 image.workspace = true
 sherpa-onnx = "=2.0.4"
+# Kick and YouTube accounts; the same versions the other crates already build.
+native-tls = "0.2"
+sha2 = "0.10"
+ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

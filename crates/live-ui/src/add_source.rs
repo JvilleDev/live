@@ -815,6 +815,9 @@ impl AddSourceDialog {
             row = row.child(chip("dlg-link-copy", "Copy").h(px(28.)).rounded(px(6.)).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(link.clone())))));
         }
         let mut section = components::section("Link").child(row);
+        if let Some(link) = live_engine::external_cam_link(&self.token) {
+            section = section.child(qr_code(&link));
+        }
         let status = match self.editing {
             None => "Add the source, then open the link on the phone.".to_string(),
             Some(id) => {
@@ -1615,4 +1618,40 @@ mod tests {
         assert_eq!(parse_clock("21:30"), Some((21, 30)));
         assert_eq!(parse_clock("24:00"), None);
     }
+}
+
+/// The link as a QR code to scan with the phone: a white square with its quiet zone, drawn
+/// as one block per horizontal run of dark modules.
+fn qr_code(text: &str) -> Div {
+    use qrcode::{Color, QrCode};
+    const MODULE: f32 = 5.;
+    const QUIET: usize = 4;
+    let Ok(code) = QrCode::new(text.as_bytes()) else { return div() };
+    let width = code.width();
+    let colors = code.to_colors();
+    let side = (width + 2 * QUIET) as f32 * MODULE;
+    let mut grid = div().relative().w(px(side)).h(px(side)).bg(rgb(0xffffff)).flex_shrink_0();
+    for y in 0..width {
+        let mut x = 0;
+        while x < width {
+            if colors[y * width + x] != Color::Dark {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < width && colors[y * width + x] == Color::Dark {
+                x += 1;
+            }
+            grid = grid.child(
+                div()
+                    .absolute()
+                    .left(px((start + QUIET) as f32 * MODULE))
+                    .top(px((y + QUIET) as f32 * MODULE))
+                    .w(px((x - start) as f32 * MODULE))
+                    .h(px(MODULE))
+                    .bg(rgb(0x000000)),
+            );
+        }
+    }
+    div().flex().justify_center().py(px(6.)).child(grid)
 }

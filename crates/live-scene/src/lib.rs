@@ -305,6 +305,75 @@ pub struct Source {
     /// Color of its row in the list of sources (RGB), to tell it apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
+    /// Applied in order, the first one first. They belong to the source, so every scene that shows
+    /// it sees and hears the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<Filter>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Filter {
+    pub id: Uuid,
+    pub enabled: bool,
+    pub kind: FilterKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FilterKind {
+    Gain { db: f32 },
+    NoiseGate { threshold_db: f32 },
+    Compressor { threshold_db: f32, ratio: f32 },
+    Limiter { threshold_db: f32 },
+    /// Brightness is added (-1..1); contrast and saturation multiply (0..2); opacity 0..1.
+    ColorCorrection { brightness: f32, contrast: f32, saturation: f32, opacity: f32 },
+    /// Makes one color transparent. Similarity is how far from it still goes; smoothness softens the edge.
+    ChromaKey { color: [u8; 3], similarity: f32, smoothness: f32 },
+}
+
+impl FilterKind {
+    /// What can be added to a sound, with its starting values.
+    pub const AUDIO: [FilterKind; 4] = [
+        Self::Gain { db: 0.0 },
+        Self::NoiseGate { threshold_db: -45.0 },
+        Self::Compressor { threshold_db: -18.0, ratio: 4.0 },
+        Self::Limiter { threshold_db: -6.0 },
+    ];
+    /// What can be added to a picture.
+    pub const VIDEO: [FilterKind; 2] = [
+        Self::ColorCorrection { brightness: 0.0, contrast: 1.0, saturation: 1.0, opacity: 1.0 },
+        Self::ChromaKey { color: [0, 255, 0], similarity: 0.4, smoothness: 0.08 },
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gain { .. } => "Gain",
+            Self::NoiseGate { .. } => "Noise gate",
+            Self::Compressor { .. } => "Compressor",
+            Self::Limiter { .. } => "Limiter",
+            Self::ColorCorrection { .. } => "Color correction",
+            Self::ChromaKey { .. } => "Chroma key",
+        }
+    }
+
+    pub fn is_audio(self) -> bool {
+        !matches!(self, Self::ColorCorrection { .. } | Self::ChromaKey { .. })
+    }
+
+    /// The same filter with every value inside its range.
+    pub fn clamped(self) -> Self {
+        let c = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { lo.max(0.0).min(hi) };
+        match self {
+            Self::Gain { db } => Self::Gain { db: c(db, -30.0, 30.0) },
+            Self::NoiseGate { threshold_db } => Self::NoiseGate { threshold_db: c(threshold_db, -90.0, 0.0) },
+            Self::Compressor { threshold_db, ratio } => Self::Compressor { threshold_db: c(threshold_db, -60.0, 0.0), ratio: c(ratio, 1.0, 20.0) },
+            Self::Limiter { threshold_db } => Self::Limiter { threshold_db: c(threshold_db, -30.0, 0.0) },
+            Self::ColorCorrection { brightness, contrast, saturation, opacity } => {
+                Self::ColorCorrection { brightness: c(brightness, -1.0, 1.0), contrast: c(contrast, 0.0, 2.0), saturation: c(saturation, 0.0, 2.0), opacity: c(opacity, 0.0, 1.0) }
+            }
+            Self::ChromaKey { color, similarity, smoothness } => Self::ChromaKey { color, similarity: c(similarity, 0.01, 1.0), smoothness: c(smoothness, 0.001, 0.5) },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -398,7 +467,7 @@ impl SceneCollection {
 
     pub fn add_source(&mut self, name: impl Into<String>, kind: SourceKind) -> SourceId {
         let id = Uuid::new_v4();
-        self.sources.insert(id, Source { id, name: name.into(), kind, color: None });
+        self.sources.insert(id, Source { id, name: name.into(), kind, color: None, filters: Vec::new() });
         id
     }
 

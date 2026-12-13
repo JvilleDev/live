@@ -2,10 +2,10 @@
 //! Each source contributes what it has; a starved source contributes silence, an over-full source
 //! is trimmed (bounded latency, no unbounded queues).
 
-use crate::dynamics::Dynamics;
+use crate::dynamics::{AudioFilter, Chain};
 use crate::{AAC_FRAME, CHANNELS, ring::Consumer};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
@@ -20,15 +20,17 @@ pub struct SourceHandle {
     rms: AtomicU32,
     clipped: AtomicBool,
     underruns: AtomicU32,
-    gate_db: AtomicU32,
-    compress: AtomicBool,
+    filters: Mutex<Vec<AudioFilter>>,
 }
 
 impl SourceHandle {
-    /// Noise gate threshold (`None` disables it) and compressor.
-    pub fn set_filters(&self, gate_db: Option<f32>, compress: bool) {
-        self.gate_db.store(gate_db.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
-        self.compress.store(compress, Ordering::Relaxed);
+    /// What the sound goes through before the volume, in this order.
+    pub fn set_filters(&self, filters: &[AudioFilter]) {
+        let mut current = self.filters.lock().unwrap();
+        if *current != filters {
+            current.clear();
+            current.extend_from_slice(filters);
+        }
     }
 
     pub fn set_gain(&self, g: f32) {
@@ -65,7 +67,7 @@ struct Source {
     handle: Arc<SourceHandle>,
     rx: Consumer,
     scratch: Vec<f32>,
-    dynamics: Dynamics,
+    chain: Chain,
 }
 
 pub struct MixedChunk {
@@ -104,10 +106,9 @@ impl Mixer {
             rms: AtomicU32::new(0),
             clipped: AtomicBool::new(false),
             underruns: AtomicU32::new(0),
-            gate_db: AtomicU32::new(f32::NAN.to_bits()),
-            compress: AtomicBool::new(false),
+            filters: Mutex::default(),
         });
-        self.sources.push(Source { handle: h.clone(), rx, scratch: vec![0.0; AAC_FRAME * CHANNELS], dynamics: Dynamics::default() });
+        self.sources.push(Source { handle: h.clone(), rx, scratch: vec![0.0; AAC_FRAME * CHANNELS], chain: Chain::default() });
         h
     }
 
@@ -136,9 +137,11 @@ impl Mixer {
                 s.scratch[got..need].fill(0.0);
                 s.handle.underruns.fetch_add(1, Ordering::Relaxed);
             }
-            let gate = f32::from_bits(s.handle.gate_db.load(Ordering::Relaxed));
-            let compress = s.handle.compress.load(Ordering::Relaxed);
-            s.dynamics.process(&mut s.scratch[..need], (!gate.is_nan()).then_some(gate), compress);
+            // While they are being changed, the chunk goes through the previous ones.
+            if let Ok(filters) = s.handle.filters.try_lock() {
+                s.chain.follow(&filters);
+            }
+            s.chain.process(&mut s.scratch[..need]);
             let gain = if s.handle.muted.load(Ordering::Relaxed) { 0.0 } else { f32::from_bits(s.handle.gain.load(Ordering::Relaxed)) };
             let heard = !s.handle.off_air.load(Ordering::Relaxed);
             let (mut peak, mut sq) = (0.0f32, 0.0f32);

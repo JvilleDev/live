@@ -11,6 +11,9 @@ mod stinger;
 mod transitions;
 pub use transitions::{Custom, Direction, Effect, Shape};
 mod countdown;
+mod destinations;
+pub mod platforms;
+pub use destinations::{Destination, Service};
 mod engine;
 pub mod fonts;
 mod gesture;
@@ -46,6 +49,6 @@ pub use live_cam::{Control as CameraControl, link as external_cam_link, preview 
 pub use live_scene as scene;
 pub use live_twitch as twitch;
 pub use live_discord as discord;
-pub use snapshot::{AudioMeter, Command, Metrics, CountdownAction, CountdownStatus, PreviewFrame, Recording, Screenshot, Snapshot, SourceStatus, StreamState, WindowEntry};
-pub use studio::{AudioSettings, DEVICE_OFF, ItemPatch, Level, MicFilters, Studio, Transition, VideoPatch, WEB_AUDIO, channel_name, config_dir};
+pub use snapshot::{AudioMeter, Command, Metrics, CountdownAction, CountdownStatus, PreviewFrame, Recording, Screenshot, Snapshot, SourceStatus, StreamState, Target, TargetStatus, WindowEntry};
+pub use studio::{AudioSettings, DEVICE_OFF, ItemPatch, Level, MicFilters, Program, Studio, Transition, VideoPatch, WEB_AUDIO, channel_name, config_dir};
 pub use live_audio::{AudioDevice, devices as audio_devices, playing_applications};

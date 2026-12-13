@@ -5,10 +5,10 @@
 use crate::{
     media::Feed,
     output::SessionSlot,
-    studio::{Level, MicFilters, Studio, WEB_AUDIO},
+    studio::{Level, Studio, WEB_AUDIO},
 };
-use live_scene::{SourceId, SourceKind};
-use live_audio::{AAC_FRAME, AudioCapture, CaptureKind, Mixer, SAMPLE_RATE, SourceHandle, ring};
+use live_scene::{FilterKind, Source, SourceId, SourceKind};
+use live_audio::{AAC_FRAME, AudioCapture, AudioFilter, CaptureKind, Mixer, SAMPLE_RATE, SourceHandle, ring};
 use live_encoder::aac::AacEncoder;
 use std::sync::{
     Arc, Mutex,
@@ -24,6 +24,22 @@ pub(crate) struct Input {
     /// On screen right now, so it is part of the mix.
     pub live: bool,
     pub level: Level,
+    pub filters: Vec<AudioFilter>,
+}
+
+fn filters(source: &Source) -> Vec<AudioFilter> {
+    source
+        .filters
+        .iter()
+        .filter(|f| f.enabled)
+        .filter_map(|f| match f.kind {
+            FilterKind::Gain { db } => Some(AudioFilter::Gain { db }),
+            FilterKind::NoiseGate { threshold_db } => Some(AudioFilter::Gate { threshold_db }),
+            FilterKind::Compressor { threshold_db, ratio } => Some(AudioFilter::Compressor { threshold_db, ratio }),
+            FilterKind::Limiter { threshold_db } => Some(AudioFilter::Limiter { threshold_db }),
+            FilterKind::ColorCorrection { .. } | FilterKind::ChromaKey { .. } => None,
+        })
+        .collect()
 }
 
 /// What to capture and what to mix.
@@ -42,7 +58,7 @@ pub(crate) fn plan(doc: &Studio, on_air: &[SourceId]) -> Plan {
         .sources
         .values()
         .filter(|s| s.kind.is_audio() && placed(s.id))
-        .map(|s| Input { name: s.name.clone(), kind: s.kind.clone(), live: on_air.contains(&s.id), level: doc.audio.level(&s.name) })
+        .map(|s| Input { name: s.name.clone(), kind: s.kind.clone(), live: on_air.contains(&s.id), level: doc.audio.level(&s.name), filters: filters(s) })
         .collect();
     let rank = |k: &SourceKind| match k {
         SourceKind::AudioInput { .. } => 0,
@@ -77,7 +93,7 @@ pub(crate) struct Channel {
 
 #[derive(Default)]
 pub(crate) struct AudioShared {
-    settings: Mutex<(Plan, MicFilters)>,
+    settings: Mutex<Plan>,
     changed: AtomicBool,
     channels: Mutex<Vec<Channel>>,
     /// Video and music players waiting to join the mix.
@@ -87,10 +103,10 @@ pub(crate) struct AudioShared {
 }
 
 impl AudioShared {
-    pub fn apply(&self, plan: &Plan, filters: MicFilters) {
+    pub fn apply(&self, plan: &Plan) {
         let mut current = self.settings.lock().unwrap();
-        if current.0 != *plan || current.1 != filters {
-            *current = (plan.clone(), filters);
+        if *current != *plan {
+            *current = plan.clone();
             self.changed.store(true, Ordering::Release);
         }
     }
@@ -240,8 +256,8 @@ fn reconcile(shared: &AudioShared, plan: &Plan, mixer: &mut Mixer, running: &mut
     *shared.channels.lock().unwrap() = channels;
 }
 
-/// Gain, mute, what is on air and the microphone's filters.
-fn set_controls(plan: &Plan, filters: MicFilters, running: &[Running], media: &[Playing]) {
+/// Gain, mute, what is on air and each source's filters.
+fn set_controls(plan: &Plan, running: &[Running], media: &[Playing]) {
     for (handle, _) in media {
         handle.set_gain(plan.media.gain);
         handle.set_muted(plan.media.muted);
@@ -251,9 +267,7 @@ fn set_controls(plan: &Plan, filters: MicFilters, running: &[Running], media: &[
         r.handle.set_gain(input.level.gain);
         r.handle.set_muted(input.level.muted);
         r.handle.set_live(input.live);
-        if matches!(input.kind, SourceKind::AudioInput { .. }) {
-            r.handle.set_filters(filters.gate_db, filters.compressor);
-        }
+        r.handle.set_filters(&input.filters);
     }
 }
 
@@ -279,10 +293,10 @@ fn run(shared: &AudioShared, slot: SessionSlot, stop: &AtomicBool) {
         let changed = shared.changed.swap(false, Ordering::Acquire);
         let due = checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
         if changed || due {
-            let (plan, filters) = shared.settings.lock().unwrap().clone();
+            let plan = shared.settings.lock().unwrap().clone();
             follow_media(shared, &mut mixer, &mut media);
             reconcile(shared, &plan, &mut mixer, &mut running, &media);
-            set_controls(&plan, filters, &running, &media);
+            set_controls(&plan, &running, &media);
             checked = Some(Instant::now());
         }
         let session = slot.lock().unwrap().clone();

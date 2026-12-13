@@ -3,7 +3,7 @@
 
 use crate::transitions::Custom;
 use live_core::VideoOutputConfig;
-use live_scene::{ItemId, Scene, SceneCollection, SceneId, SourceKind};
+use live_scene::{Filter, FilterKind, ItemId, Scene, SceneCollection, SceneId, SourceKind};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -49,8 +49,28 @@ pub struct Studio {
     /// Height of the preview picture inside the app (it does not affect the output).
     #[serde(default = "default_preview")]
     pub preview_height: u32,
+    /// Studio mode: what the stream shows, apart from the scenes being edited. `None` while the
+    /// mode is off, and then every change goes out at once.
+    #[serde(default)]
+    pub program: Option<Program>,
+    /// Where the stream goes besides Twitch. Their keys are kept apart, encrypted.
+    #[serde(default)]
+    pub destinations: Vec<crate::destinations::Destination>,
+    /// Leave Twitch out even while its account is connected.
+    #[serde(default)]
+    pub twitch_off: bool,
     #[serde(skip)]
     pub revision: u64,
+}
+
+/// The scenes as they were when they were last sent out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Program {
+    pub collection: SceneCollection,
+    pub active_scene: SceneId,
+    pub overlay_scene: Option<SceneId>,
+    /// Counts the sends, so that the engine transitions on each one.
+    pub take: u64,
 }
 
 fn default_profile() -> String {
@@ -194,6 +214,9 @@ impl Default for Studio {
             profile: default_profile(),
             record_dir: String::new(),
             preview_height: default_preview(),
+            program: None,
+            destinations: Vec::new(),
+            twitch_off: false,
             revision: 0,
         }
     }
@@ -207,6 +230,10 @@ impl Studio {
         match serde_json::from_slice::<Self>(&bytes) {
             Ok(mut s) if s.collection.format_version == live_scene::COLLECTION_FORMAT_VERSION && s.collection.scenes.iter().any(|x| x.id == s.active_scene) => {
                 s.migrate_sound();
+                s.migrate_mic_filters();
+                if s.program.as_ref().is_some_and(|p| !p.collection.scenes.iter().any(|x| x.id == p.active_scene)) {
+                    s.program = None;
+                }
                 s
             }
             _ => {
@@ -278,6 +305,81 @@ impl Studio {
 
     pub fn active(&self) -> &Scene {
         self.collection.scenes.iter().find(|s| s.id == self.active_scene).unwrap_or(&self.collection.scenes[0])
+    }
+
+    /// The scene the stream shows.
+    pub fn program_scene(&self) -> SceneId {
+        self.program.as_ref().map_or(self.active_scene, |p| p.active_scene)
+    }
+
+    /// The document as the stream shows it. Only where items are and which scenes are on screen is
+    /// held back: the settings and names of a source are the same everywhere, as in OBS.
+    pub fn on_air(&self) -> Studio {
+        let mut air = self.clone();
+        let Some(program) = &self.program else { return air };
+        air.collection = program.collection.clone();
+        for (id, source) in &mut air.collection.sources {
+            if let Some(now) = self.collection.sources.get(id) {
+                *source = now.clone();
+            }
+        }
+        air.active_scene = program.active_scene;
+        air.overlay_scene = program.overlay_scene;
+        air
+    }
+
+    /// Send what is being edited to the stream (studio mode's "Transition").
+    pub fn publish(&mut self) {
+        let take = self.program.as_ref().map_or(0, |p| p.take + 1);
+        self.program = Some(Program { collection: self.collection.clone(), active_scene: self.active_scene, overlay_scene: self.overlay_scene, take });
+    }
+
+    pub fn set_studio_mode(&mut self, on: bool) {
+        if on {
+            if self.program.is_none() {
+                self.publish();
+            }
+        } else if let Some(program) = self.program.take() {
+            // Stay on the scene the viewers are seeing.
+            if self.collection.scenes.iter().any(|s| s.id == program.active_scene) {
+                self.active_scene = program.active_scene;
+            }
+        }
+    }
+
+    /// A scene change that goes straight to the stream: shortcuts, countdowns and agents. In studio
+    /// mode the scene being edited stays, and so do the unsent changes of what is on screen.
+    pub fn cut_to(&mut self, scene: SceneId) -> Result<(), String> {
+        if self.program.is_none() {
+            return self.set_active(scene);
+        }
+        if !self.collection.scenes.iter().any(|s| s.id == scene) {
+            return Err("unknown scene".into());
+        }
+        let Some(program) = self.program.as_mut().filter(|p| p.active_scene != scene) else { return Ok(()) };
+        // The scene and the ones inside it, as they are now.
+        let (mut todo, mut done) = (vec![scene], Vec::new());
+        while let Some(id) = todo.pop() {
+            if done.contains(&id) {
+                continue;
+            }
+            done.push(id);
+            let Some(new) = self.collection.scenes.iter().find(|s| s.id == id) else { continue };
+            for item in &new.items {
+                let Some(source) = self.collection.sources.get(&item.source) else { continue };
+                if let SourceKind::NestedScene { scene } = source.kind {
+                    todo.push(scene);
+                }
+                program.collection.sources.insert(source.id, source.clone());
+            }
+            match program.collection.scenes.iter_mut().find(|s| s.id == id) {
+                Some(old) => *old = new.clone(),
+                None => program.collection.scenes.push(new.clone()),
+            }
+        }
+        program.active_scene = scene;
+        program.take += 1;
+        Ok(())
     }
 
     pub fn add_scene(&mut self, name: &str) -> Result<SceneId, String> {
@@ -476,11 +578,70 @@ impl Studio {
         Ok(())
     }
 
+    /// Set the noise gate and compressor of every microphone at once.
     pub fn set_mic_filters(&mut self, f: MicFilters) -> Result<(), String> {
         if f.gate_db.is_some_and(|v| !(-90.0..=0.0).contains(&v)) {
             return Err("gate_db must be -90..0".into());
         }
-        self.mic_filters = f;
+        let gate = f.gate_db.map(|threshold_db| FilterKind::NoiseGate { threshold_db });
+        let compressor = f.compressor.then_some(FilterKind::Compressor { threshold_db: -18.0, ratio: 4.0 });
+        for source in self.collection.sources.values_mut().filter(|s| matches!(s.kind, SourceKind::AudioInput { .. })) {
+            for (wanted, is_gate) in [(gate, true), (compressor, false)] {
+                let same = |k: &FilterKind| if is_gate { matches!(k, FilterKind::NoiseGate { .. }) } else { matches!(k, FilterKind::Compressor { .. }) };
+                let at = source.filters.iter().position(|x| same(&x.kind));
+                match (wanted, at) {
+                    (Some(kind), Some(i)) => (source.filters[i].kind, source.filters[i].enabled) = (kind, true),
+                    (Some(kind), None) => source.filters.push(Filter { id: uuid::Uuid::new_v4(), enabled: true, kind }),
+                    (None, Some(i)) => {
+                        source.filters.remove(i);
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Files from before filters had one setting for all microphones: it becomes their filters.
+    pub(crate) fn migrate_mic_filters(&mut self) {
+        let old = std::mem::take(&mut self.mic_filters);
+        if old != MicFilters::default() {
+            let _ = self.set_mic_filters(old);
+        }
+    }
+
+    fn filtered(&mut self, source: live_scene::SourceId) -> Result<&mut Vec<Filter>, String> {
+        Ok(&mut self.collection.sources.get_mut(&source).ok_or("unknown source")?.filters)
+    }
+
+    /// Put a filter at the end of a source's chain.
+    pub fn add_filter(&mut self, source: live_scene::SourceId, kind: FilterKind) -> Result<(), String> {
+        let sound = self.collection.sources.get(&source).ok_or("unknown source")?.kind.is_audio();
+        if kind.is_audio() != sound {
+            return Err(format!("{} does not fit this source", kind.label()));
+        }
+        self.filtered(source)?.push(Filter { id: uuid::Uuid::new_v4(), enabled: true, kind: kind.clamped() });
+        Ok(())
+    }
+
+    /// Change a filter's values and whether it is on.
+    pub fn set_filter(&mut self, source: live_scene::SourceId, filter: Filter) -> Result<(), String> {
+        let found = self.filtered(source)?.iter_mut().find(|f| f.id == filter.id).ok_or("unknown filter")?;
+        *found = Filter { kind: filter.kind.clamped(), ..filter };
+        Ok(())
+    }
+
+    pub fn remove_filter(&mut self, source: live_scene::SourceId, id: uuid::Uuid) -> Result<(), String> {
+        self.filtered(source)?.retain(|f| f.id != id);
+        Ok(())
+    }
+
+    /// Move a filter one step earlier or later in the chain.
+    pub fn move_filter(&mut self, source: live_scene::SourceId, id: uuid::Uuid, up: bool) -> Result<(), String> {
+        let filters = self.filtered(source)?;
+        let at = filters.iter().position(|f| f.id == id).ok_or("unknown filter")?;
+        let to = if up { at.saturating_sub(1) } else { (at + 1).min(filters.len() - 1) };
+        filters.swap(at, to);
         Ok(())
     }
 
@@ -780,6 +941,27 @@ mod tests {
         let names: Vec<_> = s.active().items.iter().map(|i| s.collection.sources[&i.source].name.clone()).collect();
         assert_eq!(names, ["Discord", "Mic"]);
         assert!(s.sound_as_sources && s.audio.apps.is_empty());
+    }
+
+    #[test]
+    fn studio_mode_holds_changes_until_they_are_sent() {
+        let mut s = Studio::default();
+        let first = s.active_scene;
+        let item = s.add_source(None, "red", SourceKind::Color { rgba: vec![255, 0, 0, 255] }).unwrap();
+        let second = s.add_scene("two").unwrap();
+        s.set_studio_mode(true);
+        s.update_item(item, &ItemPatch { x: Some(50.0), ..Default::default() }).unwrap();
+        assert_eq!(s.on_air().active().items[0].transform.x, 0.0);
+        s.set_active(second).unwrap();
+        assert_eq!((s.on_air().active_scene, s.program_scene()), (first, first));
+        s.publish();
+        assert_eq!(s.on_air().active_scene, second);
+        // A shortcut goes out at once and leaves the edited scene alone.
+        s.cut_to(first).unwrap();
+        assert_eq!((s.program_scene(), s.active_scene), (first, second));
+        assert_eq!(s.on_air().active().items[0].transform.x, 50.0);
+        s.set_studio_mode(false);
+        assert_eq!((s.active_scene, s.program.is_none()), (first, true));
     }
 
     #[test]

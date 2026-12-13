@@ -120,7 +120,7 @@ fn main() {
             Err(e) => panic!("{e}"),
         };
         let dest = fit_rect(info.width, info.height, cfg.canvas_width, cfg.canvas_height);
-        comp.render(enc.slot_texture(slot), [0.0, 0.0, 0.0, 1.0], &[Layer { texture: &tex, uv: [0.0, 0.0, 1.0, 1.0], dest, opacity: 1.0, opaque: true, wipe: None }]).expect("render");
+        comp.render(enc.slot_texture(slot), [0.0, 0.0, 0.0, 1.0], &[Layer { texture: &tex, uv: [0.0, 0.0, 1.0, 1.0], dest, opacity: 1.0, opaque: true, wipe: None, look: Default::default() }]).expect("render");
         let idr = want_key.swap(false, Ordering::Relaxed);
         let pkts = enc.submit(slot, ticks - 1, idr).expect("submit");
         let mut pb = publisher.lock().unwrap();

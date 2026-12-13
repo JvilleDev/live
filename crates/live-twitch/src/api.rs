@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Public identifier of the registered application (not a secret).
-const CLIENT_ID: &str = "witrya9g0xkb3kij1zevmrpoyv7mc2";
+const CLIENT_ID: &str = "ildpksi8sy2pl95uyxedzawd2xxjqi";
 const AUTH: &str = "https://id.twitch.tv/oauth2";
 const HELIX: &str = "https://api.twitch.tv/helix";
 
@@ -257,6 +257,12 @@ impl Session {
             return Ok(());
         }
         self.helix("PATCH", "/channels", &[("broadcaster_id", &user.id)], Some(&Value::Object(body))).map(|_| ())
+    }
+
+    /// Names of the categories that match what has been typed, as Twitch ranks them.
+    pub fn search_categories(&self, query: &str) -> Result<Vec<String>, Error> {
+        let found = self.helix("GET", "/search/categories", &[("query", query), ("first", "8")], None)?;
+        Ok(found["data"].as_array().into_iter().flatten().filter_map(|c| c["name"].as_str().map(str::to_string)).collect())
     }
 
     pub fn send_chat(&self, user: &User, message: &str) -> Result<(), Error> {

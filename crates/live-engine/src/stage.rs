@@ -10,8 +10,8 @@ use crate::{
     transitions::{self, Effect},
 };
 use live_capture::D3dContext;
-use live_renderer::{Compositor, Layer, Rect, RenderError, Wipe};
-use live_scene::{SceneCollection, SceneId, SourceId, SourceKind, Transform};
+use live_renderer::{Compositor, Layer, Look, Rect, RenderError, Wipe};
+use live_scene::{FilterKind, SceneCollection, SceneId, Source, SourceId, SourceKind, Transform};
 use std::time::{Duration, Instant};
 use windows::{
     Win32::Graphics::{Direct3D11::*, Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC}},
@@ -28,6 +28,24 @@ struct Draw {
     placed: Placed,
     opaque: bool,
     wipe: Option<Wipe>,
+    look: Look,
+}
+
+/// What a source's picture filters add up to, on top of what its container already does.
+fn look_of(source: &Source, mut look: Look, opacity: &mut f32) -> Look {
+    for filter in source.filters.iter().filter(|f| f.enabled) {
+        match filter.kind {
+            FilterKind::ColorCorrection { brightness, contrast, saturation, opacity: own } => {
+                look.brightness += brightness;
+                look.contrast *= contrast;
+                look.saturation *= saturation;
+                *opacity *= own;
+            }
+            FilterKind::ChromaKey { color, similarity, smoothness } => look.key = Some((color, similarity, smoothness)),
+            _ => {}
+        }
+    }
+    look
 }
 
 /// One composed moment, ready to be drawn at any resolution.
@@ -45,7 +63,7 @@ impl Picture {
             (Rect { x: r.x * sx, y: r.y * sy, w: r.w * sx, h: r.h * sy }, d.placed.opacity, d.placed.uv, d.opaque)
         };
         fn build<'a>(d: &'a Draw, (dest, opacity, uv, opaque): (Rect, f32, [f32; 4], bool)) -> Layer<'a> {
-            Layer { texture: &d.tex, dest, opacity, uv, opaque, wipe: d.wipe }
+            Layer { texture: &d.tex, dest, opacity, uv, opaque, wipe: d.wipe, look: d.look }
         }
         let mut out: Vec<Layer> = self.draws.iter().map(|d| build(d, layer(d))).collect();
         out.extend(self.top.iter().map(|d| build(d, layer(d))));
@@ -79,6 +97,10 @@ pub struct Stage {
     /// The outgoing scene, still shown until the stinger reaches its transition point.
     held: Option<SceneId>,
     stinger_tex: Option<(ID3D11Texture2D, (u32, u32))>,
+    /// The scenes as they were before the last send of studio mode, while they are still on screen.
+    before: Option<SceneCollection>,
+    /// A send that has not started its transition yet.
+    sent: bool,
 }
 
 fn wanted_of(c: &SceneCollection, scene: SceneId, depth: u32, out: &mut Vec<(SourceId, SourceKind)>) {
@@ -104,7 +126,10 @@ fn draws_of(c: &SceneCollection, scene: SceneId, sources: &Sources, canvas: (u32
     let mut out = Vec::new();
     for item in scene.items.iter().filter(|i| i.visible) {
         let t: &Transform = &item.transform;
-        match c.sources.get(&item.source).map(|s| &s.kind) {
+        let source = c.sources.get(&item.source);
+        // How many draws there were, to filter the ones this item adds.
+        let before = out.len();
+        match source.map(|s| &s.kind) {
             Some(SourceKind::NestedScene { scene }) if depth < MAX_NESTING => {
                 let Some(outer) = place(canvas, canvas, t) else { continue };
                 for d in draws_of(c, *scene, sources, canvas, depth + 1) {
@@ -135,13 +160,32 @@ fn draws_of(c: &SceneCollection, scene: SceneId, sources: &Sources, canvas: (u32
                         rect.h *= scale;
                         placed.opacity *= opacity;
                     }
-                    out.push(Draw { tex: image.tex, placed, opaque: image.opaque, wipe: None });
+                    out.push(Draw { tex: image.tex, placed, opaque: image.opaque, wipe: None, look: Look::default() });
                 }
             }
             None => {}
         }
+        if let Some(source) = source {
+            for draw in &mut out[before..] {
+                draw.look = look_of(source, draw.look, &mut draw.placed.opacity);
+            }
+        }
     }
     out
+}
+
+/// A scene as it is, without transitions: the editable picture of studio mode.
+pub fn still(c: &SceneCollection, scene: SceneId, top: Option<SceneId>, sources: &Sources, canvas: (u32, u32)) -> Picture {
+    let top = top.filter(|t| *t != scene).map(|t| draws_of(c, t, sources, canvas, 0)).unwrap_or_default();
+    Picture { draws: draws_of(c, scene, sources, canvas, 0), top }
+}
+
+/// Add the sources `still` draws to those that must be running.
+pub fn wanted_still(c: &SceneCollection, scene: SceneId, top: Option<SceneId>, out: &mut Vec<(SourceId, SourceKind)>) {
+    wanted_of(c, scene, 0, out);
+    if let Some(top) = top {
+        wanted_of(c, top, 0, out);
+    }
 }
 
 fn visual_placement(native: (u32, u32), t: &Transform, source: SourceId, sources: &Sources, canvas: (u32, u32)) -> Option<Placed> {
@@ -156,7 +200,17 @@ fn visual_placement(native: (u32, u32), t: &Transform, source: SourceId, sources
 
 impl Stage {
     pub fn new(scene: SceneId) -> Self {
-        Self { shown: scene, loading: None, running: None, mix: [None, None], color: None, stinger: Player::default(), held: None, stinger_tex: None }
+        Self { shown: scene, loading: None, running: None, mix: [None, None], color: None, stinger: Player::default(), held: None, stinger_tex: None, before: None, sent: false }
+    }
+
+    /// Studio mode sent new scenes: keep showing `before` until the new pictures are ready, then
+    /// change with the transition, even if the scene is the same one.
+    pub fn send(&mut self, before: SceneCollection) {
+        // While an earlier one is still waiting, what is on screen is older than `before`.
+        if !(self.sent || self.held.is_some()) {
+            self.before = Some(before);
+        }
+        self.sent = true;
     }
 
     /// Start a transition if the active scene changed. Returns true if the set of sources changed.
@@ -169,7 +223,7 @@ impl Stage {
         self.stinger.prepare(stinger.map(|s| s.0));
         // Load the destination before starting any transition. A stinger can reveal it
         // on the first frame, so its playback time is not enough to prepare the sources.
-        let mut change = active != self.shown;
+        let mut change = active != self.shown || self.sent;
         if !change {
             changed |= self.loading.take().is_some();
         } else {
@@ -188,6 +242,7 @@ impl Stage {
         }
         if change {
             self.loading = None;
+            self.sent = false;
             if let Some((path, point_ms)) = stinger {
                 // A change during a stinger lets it finish with the newest scene.
                 if !self.stinger.playing() {
@@ -214,12 +269,16 @@ impl Stage {
             self.running = None;
             changed = true;
         }
+        if !self.sent && self.running.is_none() && self.held.is_none() {
+            self.before = None;
+        }
         changed
     }
 
     pub fn wanted(&self, c: &SceneCollection, top: Option<SceneId>) -> Vec<(SourceId, SourceKind)> {
         let mut out = Vec::new();
-        wanted_of(c, self.shown, 0, &mut out);
+        let old = self.before.as_ref().unwrap_or(c);
+        wanted_of(if self.sent { old } else { c }, self.shown, 0, &mut out);
         if let Some((next, _)) = self.loading {
             wanted_of(c, next, 0, &mut out);
         }
@@ -227,7 +286,7 @@ impl Stage {
             wanted_of(c, top, 0, &mut out);
         }
         if let Some(from) = self.running.as_ref().map(|r| r.from).or(self.held) {
-            wanted_of(c, from, 0, &mut out);
+            wanted_of(old, from, 0, &mut out);
         }
         out
     }
@@ -310,19 +369,23 @@ impl Stage {
             unsafe { d3d.context.UpdateSubresource(tex, 0, None, px.as_ptr() as *const _, w * 4, 0) };
         }
         let rect = Rect { x: 0.0, y: 0.0, w: canvas.0 as f32, h: canvas.1 as f32 };
-        Ok(Some(Draw { tex: tex.clone(), placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: 1.0 }, opaque: false, wipe: None }))
+        Ok(Some(Draw { tex: tex.clone(), placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: 1.0 }, opaque: false, wipe: None, look: Look::default() }))
     }
 
     pub fn picture(&mut self, d3d: &D3dContext, comp: &mut Compositor, c: &SceneCollection, sources: &Sources, canvas: (u32, u32), top: Option<SceneId>) -> Result<Picture, RenderError> {
         let shown = self.held.unwrap_or(self.shown);
-        let current = draws_of(c, shown, sources, canvas, 0);
+        let now = match &self.before {
+            Some(before) if self.sent || self.held.is_some() => before,
+            _ => c,
+        };
+        let current = draws_of(now, shown, sources, canvas, 0);
         // Not drawn twice while the overlay scene itself is the active one.
         let mut top = top.filter(|t| *t != shown).map(|t| draws_of(c, t, sources, canvas, 0)).unwrap_or_default();
         top.extend(self.stinger_draw(d3d, canvas)?);
         let Some(running) = &self.running else { return Ok(Picture { draws: current, top }) };
         let t = (running.start.elapsed().as_secs_f32() / running.duration.as_secs_f32()).clamp(0.0, 1.0);
         let parts = transitions::parts(running.effect.as_ref(), t);
-        let outgoing = draws_of(c, running.from, sources, canvas, 0);
+        let outgoing = draws_of(self.before.as_ref().unwrap_or(c), running.from, sources, canvas, 0);
         let mut scenes = Vec::with_capacity(2);
         for (slot, draws) in [outgoing, current].into_iter().enumerate() {
             let target = self.mix_target(slot, d3d, canvas)?;
@@ -339,7 +402,7 @@ impl Stage {
             };
             let rect = Rect { x: part.offset.0 * w, y: part.offset.1 * h, w, h };
             let wipe = part.wipe.map(|(shape, softness, invert)| Wipe { shape, progress: t, softness, invert });
-            draws.push(Draw { tex, placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: part.opacity }, opaque: true, wipe });
+            draws.push(Draw { tex, placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: part.opacity }, opaque: true, wipe, look: Look::default() });
         }
         Ok(Picture { draws, top })
     }

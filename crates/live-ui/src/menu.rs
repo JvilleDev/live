@@ -155,6 +155,7 @@ pub fn item_entries(engine: &Arc<Engine>, id: ItemId) -> Vec<Entry> {
         entries.drain(1..7);
         entries.insert(1, Entry::Separator);
     }
+    entries.insert(1, item("Filters\\u{2026}", move |_, cx| crate::filters::request(source, cx)));
     entries
 }
 

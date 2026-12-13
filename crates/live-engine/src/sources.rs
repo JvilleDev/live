@@ -346,6 +346,14 @@ struct Runtime {
     kind: Kind,
     spec: SourceKind,
     since: Instant,
+    /// Whether it was started for the stream, not only for the preview of studio mode.
+    aired: bool,
+}
+
+/// What begins when it reaches the stream: in the preview it is silent and does not act, and it
+/// starts over when it is sent.
+fn starts_on_air(spec: &SourceKind) -> bool {
+    matches!(spec, SourceKind::Video { .. } | SourceKind::MusicPlaylist { .. } | SourceKind::Countdown(_) | SourceKind::Slideshow { .. })
 }
 
 /// A source's current picture.
@@ -496,7 +504,7 @@ fn open_video(opaque: bool, open: impl FnOnce() -> Result<Opened, String> + Send
     Ok(Kind::Opening { ready, opaque })
 }
 
-fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &SourceKind) -> Kind {
+fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &SourceKind, aired: bool) -> Kind {
     let dev = &d3d.device;
     let made = match spec {
         SourceKind::WindowCapture { title, class, exe } => match find_window(&enumerate_windows(), title, class, exe) {
@@ -521,7 +529,7 @@ fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &So
             let (path, looping) = (path.clone(), *looping);
             open_video(false, move || {
                 let decoder = VideoDecoder::start(&path, looping)?;
-                let sound = has_audio(&path).then(|| AudioPlayer::start(vec![path.clone()], looping)).transpose()?;
+                let sound = (aired && has_audio(&path)).then(|| AudioPlayer::start(vec![path.clone()], looping)).transpose()?;
                 Ok((decoder, sound))
             })
         }
@@ -541,7 +549,8 @@ fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &So
             if images.is_empty() { Err("none of the pictures could be read".into()) } else { Ok(Kind::Slideshow { images, seconds: (*seconds).max(1) }) }
         }
         SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::AppAudio { .. } => Ok(Kind::Sound),
-        SourceKind::MusicPlaylist { files } => player(audio, files.clone(), true).map(|_player| Kind::Music { _player }),
+        SourceKind::MusicPlaylist { files } if aired => player(audio, files.clone(), true).map(|_player| Kind::Music { _player }),
+        SourceKind::MusicPlaylist { .. } => Ok(Kind::Sound),
         SourceKind::Browser { url, width, height, css } => {
             Page::open(web.clone(), PageSpec { url: url.clone(), width: *width, height: *height, css: css.clone() }).and_then(|page| {
                 let tex = frame_texture(dev, page.width, page.height)?;
@@ -621,12 +630,14 @@ impl Sources {
             let closed = matches!(&r.kind, Kind::Capture(c) if c.is_closed())
                 || matches!((&r.kind, &r.spec), (Kind::Video { decoder, .. }, SourceKind::Camera { .. }) if decoder.ended() && r.since.elapsed() > Duration::from_secs(2));
             let retry = matches!(r.kind, Kind::Failed(_)) && r.since.elapsed() > Duration::from_secs(2);
-            !closed && !retry && wanted.iter().any(|(w, spec)| w == id && *spec == r.spec)
+            let moved = starts_on_air(&r.spec) && r.aired != self.on_air.contains(id);
+            !closed && !retry && !moved && wanted.iter().any(|(w, spec)| w == id && *spec == r.spec)
         });
         let mut changed = self.live.len() != before;
         for (id, spec) in wanted {
             if !self.live.contains_key(id) {
-                self.live.insert(*id, Runtime { kind: create(d3d, &self.web, &self.audio, spec), spec: spec.clone(), since: Instant::now() });
+                let aired = self.on_air.contains(id);
+                self.live.insert(*id, Runtime { kind: create(d3d, &self.web, &self.audio, spec, aired), spec: spec.clone(), since: Instant::now(), aired });
                 changed = true;
             }
         }
@@ -732,7 +743,9 @@ impl Sources {
                     }
                     if !*ended && timer.seconds_left() == 0 {
                         *ended = true;
-                        next_scene = spec.next_scene.or(next_scene);
+                        if r.aired {
+                            next_scene = spec.next_scene.or(next_scene);
+                        }
                     }
                 }
                 Kind::Chat { list, canvas, image, empty } => {
@@ -832,6 +845,8 @@ impl Sources {
     /// better by waiting.
     pub fn ready(&self, id: SourceId) -> bool {
         self.live.get(&id).is_some_and(|r| match &r.kind {
+            // The preview's silent copy is about to be replaced by the one that goes out.
+            _ if !r.aired && starts_on_air(&r.spec) => false,
             Kind::Opening { .. } => false,
             Kind::Capture(c) => c.latest().is_some(),
             Kind::Video { seen, .. } | Kind::Web { seen, .. } => *seen > 0,

@@ -182,6 +182,7 @@ impl Studio {
         self.custom_transitions = file.custom_transitions;
         self.custom_in_use = file.custom_in_use;
         self.mic_filters = file.mic_filters;
+        self.migrate_mic_filters();
         Ok(())
     }
 

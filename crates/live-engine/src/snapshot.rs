@@ -10,6 +10,27 @@ pub enum StreamState {
     Error(String),
 }
 
+/// One place to publish to.
+#[derive(Clone)]
+pub struct Target {
+    pub name: String,
+    /// Full RTMP(S) URL including the stream key. Never logged.
+    pub url: String,
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target").field("name", &self.name).finish_non_exhaustive()
+    }
+}
+
+/// How one destination of the running stream is doing.
+#[derive(Debug, Clone)]
+pub struct TargetStatus {
+    pub name: String,
+    pub state: StreamState,
+}
+
 #[derive(Debug, Clone)]
 pub struct WindowEntry {
     pub hwnd: isize,
@@ -91,11 +112,16 @@ pub struct PreviewFrame {
     pub height: u32,
     pub bgra: Vec<u8>,
     pub seq: u64,
+    /// Where the edited scene's items were in this picture: it arrives a little after the document
+    /// changes, and outlines must follow what is seen.
+    pub items: Vec<(live_scene::ItemId, live_scene::Transform)>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    /// All destinations together: live while any of them is.
     pub stream: StreamState,
+    pub destinations: Vec<TargetStatus>,
     pub uptime_secs: Option<u64>,
     pub gpu_name: Option<String>,
     pub engine_error: Option<String>,
@@ -107,7 +133,10 @@ pub struct Snapshot {
     /// The microphone's level, even while it is not on screen.
     pub mic_db: Option<f32>,
     pub metrics: Metrics,
+    /// The scenes being edited; the stream's picture too while studio mode is off.
     pub preview: Option<Arc<PreviewFrame>>,
+    /// The stream's picture, only while studio mode is on.
+    pub program: Option<Arc<PreviewFrame>>,
     pub encoder_codecs: Vec<String>,
     /// The video encoder of the running stream or recording.
     pub encoder_name: Option<String>,
@@ -148,6 +177,7 @@ impl Default for Snapshot {
     fn default() -> Self {
         Self {
             stream: StreamState::Idle,
+            destinations: vec![],
             uptime_secs: None,
             gpu_name: None,
             engine_error: None,
@@ -157,6 +187,7 @@ impl Default for Snapshot {
             mic_db: None,
             metrics: Metrics::default(),
             preview: None,
+            program: None,
             encoder_codecs: vec![],
             encoder_name: None,
             recording: None,
@@ -174,8 +205,8 @@ pub enum Command {
     RefreshWindows,
     /// Render the program output once and return its pixels.
     Screenshot { max_width: u32, reply: std::sync::mpsc::SyncSender<Result<Screenshot, String>> },
-    /// Full RTMP(S) URL including the stream key. Never logged.
-    StartStream { url: String },
+    /// Publish the same encoded stream to each of these.
+    StartStream { targets: Vec<Target> },
     StopStream,
     StartRecording,
     Countdown { source: live_scene::SourceId, action: CountdownAction },

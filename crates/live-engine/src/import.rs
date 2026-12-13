@@ -336,6 +336,7 @@ pub fn import_obs(studio: &mut Studio, json: &str) -> Result<ImportReport, Strin
             _ => {}
         }
     }
+    studio.migrate_mic_filters();
     Ok(report)
 }
 
@@ -431,7 +432,8 @@ mod tests {
         assert!(matches!(s.collection.sources[&drawn[1].source].kind, SourceKind::NestedScene { .. }));
         assert!(!drawn[1].visible);
         assert!(s.collection.sources.values().any(|x| x.kind == SourceKind::Color { rgba: vec![0x1e, 0x1f, 0x24, 0xff] }));
-        assert!(s.mic_filters.compressor && s.transition.duration_ms == 400);
+        let compressed = |x: &live_scene::Source| x.filters.iter().any(|f| matches!(f.kind, live_scene::FilterKind::Compressor { .. }));
+        assert!(s.collection.sources.values().any(compressed) && s.transition.duration_ms == 400);
         assert!(r.notes.iter().any(|n| n.contains("Web chat")) && !r.notes.iter().any(|n| n.contains("secret-token")));
     }
 
@@ -449,7 +451,7 @@ mod tests {
         let mut s = Studio::default();
         let r = import_obs(&mut s, &json).unwrap();
         println!("{} scenes, {} items, active {}", r.scenes, r.items, s.active().name);
-        println!("mic filters {:?}", s.mic_filters);
+        println!("filters {:?}", s.collection.sources.values().flat_map(|x| &x.filters).collect::<Vec<_>>());
         r.notes.iter().for_each(|n| println!("- {n}"));
     }
 }

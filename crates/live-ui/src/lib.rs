@@ -4,8 +4,10 @@
 //! or rearranging panels cannot interrupt a stream.
 
 mod add_source;
+mod brands;
 mod components;
 mod dialogs;
+mod filters;
 mod menu;
 mod modal;
 mod moderation;

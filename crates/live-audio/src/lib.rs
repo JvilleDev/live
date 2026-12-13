@@ -18,6 +18,7 @@ pub use capture::{AudioCapture, CaptureKind, CaptureStats};
 #[cfg(windows)]
 pub use devices::{AudioDevice, Process, default_device, devices, playing_applications, playing_processes, processes, rest_of_system, root_process};
 pub use mixer::{MixedChunk, Mixer, SourceHandle};
+pub use dynamics::AudioFilter;
 pub use ring::{Consumer, Producer, ring};
 
 pub const SAMPLE_RATE: u32 = 48_000;

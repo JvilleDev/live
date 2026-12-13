@@ -20,6 +20,8 @@ pub fn apply(cx: &mut App) {
         t.radius = gpui_kit::px(3.);
         t.radius_lg = gpui_kit::px(4.);
         t.shadow = false;
+        // Things jump to where they belong. The dock's drop indicator trailed the pointer badly.
+        t.motion.spring_move = t.motion.spring_move.with_travel(false);
         t.font_family = fonts::TEXT.into();
         t.mono_font_family = fonts::MONO.into();
         t.mono_font_size = gpui_kit::px(12.);

@@ -62,10 +62,10 @@ fn act(engine: &Arc<Engine>, action: &str) {
     match action {
         RECORD => engine.send(if snap.recording.is_some() { Command::StopRecording } else { Command::StartRecording }),
         STREAM if matches!(snap.stream, StreamState::Idle | StreamState::Error(_)) => {
-            // Asking Twitch for the key may wait on the network.
+            // Asking Twitch for its key may wait on the network.
             let engine = engine.clone();
-            std::thread::spawn(move || match engine.stream_url() {
-                Ok(url) => engine.send(Command::StartStream { url }),
+            std::thread::spawn(move || match engine.stream_targets() {
+                Ok(targets) => engine.send(Command::StartStream { targets }),
                 Err(e) => tracing::warn!("hotkey could not start the stream: {e}"),
             });
         }
@@ -73,7 +73,7 @@ fn act(engine: &Arc<Engine>, action: &str) {
         _ => {
             let result = match action.split_once(':') {
                 Some(("scene", id)) => match id.parse() {
-                    Ok(id) => engine.edit(|s| s.set_active(id)),
+                    Ok(id) => engine.edit(|s| s.cut_to(id)),
                     Err(_) => return,
                 },
                 Some(("mute", channel)) => engine.edit(|s| {

@@ -47,6 +47,8 @@ pub struct State {
     pub error: Option<String>,
     /// `None` until the first successful query.
     pub channel: Option<ChannelStatus>,
+    /// The last category search and what it found.
+    pub categories: Option<(String, Vec<String>)>,
     /// Newest last, each with an increasing sequence number.
     pub alerts: Vec<(u64, Alert)>,
     /// Alert types Twitch refused for this channel.
@@ -84,6 +86,7 @@ enum Request {
     SignOut,
     SetChannel { title: Option<String>, category: Option<String> },
     SendChat(String),
+    SearchCategories(String),
     Moderate(Action),
     StreamKey(SyncSender<Result<String, String>>),
 }
@@ -120,6 +123,11 @@ impl Twitch {
 
     pub fn set_channel(&self, title: Option<String>, category: Option<String>) {
         let _ = self.tx.send(Request::SetChannel { title, category });
+    }
+
+    /// The answer is left in [`State::categories`].
+    pub fn search_categories(&self, query: &str) {
+        let _ = self.tx.send(Request::SearchCategories(query.to_string()));
     }
 
     pub fn send_chat(&self, message: &str) {
@@ -268,6 +276,14 @@ fn worker(rx: Receiver<Request>, shared: Arc<Shared>, store: Arc<dyn TokenStore>
                             shared.update(|s| s.error = None);
                             a.next_status = Instant::now() + Duration::from_secs(1);
                         }
+                        Err(e) => failed = Some(e),
+                    }
+                }
+            }
+            Ok(Request::SearchCategories(query)) => {
+                if let Some(a) = &active {
+                    match a.session.search_categories(&query) {
+                        Ok(names) => shared.update(|s| s.categories = Some((query, names))),
                         Err(e) => failed = Some(e),
                     }
                 }

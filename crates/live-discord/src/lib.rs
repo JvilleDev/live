@@ -66,6 +66,9 @@ pub struct Member {
 pub struct State {
     pub link: Link,
     pub error: Option<String>,
+    /// The connection failed for now (Discord closed or out of reach) and is being tried again, so
+    /// there is nothing for the user to set up.
+    pub waiting: bool,
     /// Name of the voice channel the user is in.
     pub channel: Option<String>,
     pub members: Vec<Member>,
@@ -230,7 +233,7 @@ fn worker(rx: Receiver<Request>, state: Arc<Mutex<State>>, store: Arc<dyn Store>
                     keys.refresh_token.clear();
                 }
                 next_try = Instant::now() + RETRY_EVERY;
-                *state.lock().unwrap() = State { error: Some(failure.message), ..State::default() };
+                *state.lock().unwrap() = State { error: Some(failure.message), waiting: failure.retry, ..State::default() };
             }
         }
         // Once approved, later attempts use the stored sign-in.
@@ -358,8 +361,8 @@ fn session(keys: &mut Keys, ask: bool, rx: &Receiver<Request>, state: &Mutex<Sta
         };
     }
     let reply = |nonce: String| move |m: &Value| m["nonce"] == nonce.as_str();
-    *state.lock().unwrap() = State { link: Link::Connecting, ..State::default() };
     let mut pipe = Pipe::open()?;
+    *state.lock().unwrap() = State { link: Link::Connecting, ..State::default() };
     pipe.write(HANDSHAKE, &json!({ "v": 1, "client_id": keys.client_id }))?;
     wait!(pipe, Duration::from_secs(10), |m| m["evt"] == "READY");
     let (access, refresh) = if ask || keys.refresh_token.is_empty() {

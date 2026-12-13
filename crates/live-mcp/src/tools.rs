@@ -50,12 +50,12 @@ pub fn list() -> Vec<Value> {
         tool("remove_item", "Remove an item (and its source if unused).", json!({ "item_id": id("item id") }), &["item_id"]),
         tool("set_audio", "Mute or set linear gain of a mixer channel (see get_state audio).", json!({ "channel": id("mixer channel name"), "muted": { "type": "boolean" }, "gain": num("0..4") }), &["channel"]),
         tool("set_video_config", "Change output settings (rejected while streaming).", json!({ "bitrate_kbps": num("500..20000"), "fps": num("30 or 60"), "output_width": num("even"), "output_height": num("even"), "encoder": { "type": "string", "enum": ["auto", "nvenc", "hardware", "software"] } }), &[]),
-        tool("start_stream", "Go live on Twitch with the saved key. Only works if the user enabled agent stream control in the app.", json!({}), &[]),
+        tool("start_stream", "Go live on every destination the user turned on (Twitch and the others). Only works if the user enabled agent stream control in the app.", json!({}), &[]),
         tool("stop_stream", "Stop the current stream.", json!({}), &[]),
         tool("start_recording", "Record the program output to a file in the user's Videos\\Live folder.", json!({}), &[]),
         tool("stop_recording", "Stop recording.", json!({}), &[]),
         tool("set_transition", "How scene changes look.", json!({ "fade": { "type": "boolean" }, "duration_ms": num("50..5000") }), &["fade"]),
-        tool("set_mic_filters", "Noise gate and compressor of the microphone.", json!({ "gate_db": num("-90..0; omit to disable the gate"), "compressor": { "type": "boolean" } }), &["compressor"]),
+        tool("set_mic_filters", "Noise gate and compressor of every microphone source.", json!({ "gate_db": num("-90..0; omit to disable the gate"), "compressor": { "type": "boolean" } }), &["compressor"]),
         tool("import_obs", "Import an OBS scene collection file as a new collection and switch to it. Returns what could not be imported.", json!({ "path": id("absolute path of the .json") }), &["path"]),
     ]
 }
@@ -157,7 +157,7 @@ fn state(engine: &Engine) -> Value {
                     })
                 })
                 .collect();
-            json!({ "scene_id": sc.id, "name": sc.name, "active": sc.id == st.active_scene, "items_bottom_to_top": items })
+            json!({ "scene_id": sc.id, "name": sc.name, "active": sc.id == st.program_scene(), "items_bottom_to_top": items })
         })
         .collect();
     let audio: Vec<Value> = s
@@ -168,12 +168,15 @@ fn state(engine: &Engine) -> Value {
     json!({
         "scenes": scenes,
         "overlay_scene_id": st.overlay_scene,
+        // While on, edits to scenes are not on the stream until the user sends them.
+        "studio_mode": st.program.is_some(),
         "scene_collection": st.collection.name, "scene_collections": st.collections(),
         "profile": st.profile, "profiles": st.profiles(),
         "video": st.video,
         "stream": {
             "state": match &s.stream { StreamState::Error(e) => format!("error: {e}"), other => format!("{other:?}").to_lowercase() },
             "uptime_secs": s.uptime_secs,
+            "destinations": s.destinations.iter().map(|d| json!({ "name": d.name, "state": match &d.state { StreamState::Error(e) => format!("error: {e}"), other => format!("{other:?}").to_lowercase() } })).collect::<Vec<_>>(),
             "twitch_key_saved": secrets::has_stream_key(&st.profile),
             "agent_may_start_stream": st.allow_agent_stream_control
         },
@@ -181,7 +184,7 @@ fn state(engine: &Engine) -> Value {
         "twitch": twitch_state(engine),
         "discord": discord_state(engine),
         "audio": audio,
-        "mic_filters": st.mic_filters,
+        "filters": st.collection.sources.values().filter(|x| !x.filters.is_empty()).map(|x| (x.name.clone(), json!(x.filters))).collect::<serde_json::Map<_, _>>(),
         "transition": st.transition,
         "recording": s.recording.as_ref().map(|r| json!({ "path": r.path, "secs": r.secs, "bytes": r.bytes })),
         "record_error": s.record_error,
@@ -305,7 +308,7 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
             let id = engine.edit(|s| {
                 let id = s.add_scene(name)?;
                 if activate {
-                    s.set_active(id)?;
+                    s.cut_to(id)?;
                 }
                 Ok(id)
             })?;
@@ -313,7 +316,7 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
         }
         "set_active_scene" => {
             let id = uuid_arg(&a, "scene_id")?;
-            engine.edit(|s| s.set_active(id))?;
+            engine.edit(|s| s.cut_to(id))?;
             text(json!({ "ok": true }))
         }
         "remove_scene" => {
@@ -483,8 +486,8 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
             if !engine.studio().allow_agent_stream_control {
                 return Err("the user has not allowed agents to start streams (Stream panel > Allow agent to go live)".into());
             }
-            let url = engine.stream_url()?;
-            engine.send(Command::StartStream { url });
+            let targets = engine.stream_targets()?;
+            engine.send(Command::StartStream { targets });
             text(json!({ "ok": true, "note": "connecting; check get_state" }))
         }
         "stop_stream" => {

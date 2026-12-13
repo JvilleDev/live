@@ -1,6 +1,6 @@
 use crate::components::{control_button, icon};
 use gpui_kit::{App, Context, Div, Entity, Global, Role, Stateful, prelude::*, px};
-use live_engine::{Command, Engine, Snapshot, StreamState, secrets, twitch::Login};
+use live_engine::{Command, Engine, Snapshot, StreamState, Target};
 use std::sync::Arc;
 
 pub(crate) struct OutputControls {
@@ -31,21 +31,19 @@ impl OutputControls {
         if self.pending.take().is_some() || streaming(&self.engine.snapshot().stream) {
             self.engine.send(Command::StopStream);
         } else if let Ok(url) = std::env::var("LIVE_RTMP_URL") {
-            self.engine.send(Command::StartStream { url });
-        } else if !secrets::has_stream_key(&self.engine.studio().profile)
-            && !matches!(self.engine.twitch().state().login, Login::SignedIn(_))
-        {
+            self.engine.send(Command::StartStream { targets: vec![Target { name: "RTMP".into(), url }] });
+        } else if !self.engine.has_destination() {
             crate::settings::request_connections(cx);
         } else {
             let engine = self.engine.clone();
-            let url = cx
+            let targets = cx
                 .background_executor()
-                .spawn(async move { engine.stream_url() });
+                .spawn(async move { engine.stream_targets() });
             self.pending = Some(cx.spawn(async move |this, cx| {
-                let result = url.await;
+                let result = targets.await;
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok(url) => this.engine.send(Command::StartStream { url }),
+                        Ok(targets) => this.engine.send(Command::StartStream { targets }),
                         Err(error) => this.stream_error = Some(error),
                     }
                     this.pending = None;
@@ -56,29 +54,24 @@ impl OutputControls {
         cx.notify();
     }
 
-    pub fn stream_button(&self, snap: &Snapshot, top: bool) -> Stateful<Div> {
+    pub fn stream_button(&self, snap: &Snapshot) -> Stateful<Div> {
         let active = streaming(&snap.stream) || self.pending.is_some();
         let label = if active { "Stop Streaming" } else { "Start Streaming" };
         let mut button = control_button("toggle-stream", label, !active, active)
             .role(Role::Button)
             .focusable()
             .tab_index(0);
-        if top {
-            button =
-                button
-                    .px(px(12.))
-                    .gap(px(6.))
-                    .child(icon(if active { "square" } else { "radio" }));
-        }
+        button = button.gap(px(8.)).child(icon(if active { "square" } else { "radio" }));
+        // The icon leads.
+        button = button.flex_row_reverse();
         button.on_click(|_, _, cx| Self::shared(cx).update(cx, |this, cx| this.toggle_stream(cx)))
     }
 
-    pub fn record_button(&self, snap: &Snapshot, top: bool) -> Stateful<Div> {
+    pub fn record_button(&self, snap: &Snapshot) -> Stateful<Div> {
         let active = snap.recording.is_some();
-        let label = match (top, &snap.recording) {
-            (_, None) => "Start Recording".to_owned(),
-            (true, Some(_)) => "Stop Recording".to_owned(),
-            (false, Some(r)) => format!(
+        let label = match &snap.recording {
+            None => "Start Recording".to_owned(),
+            Some(r) => format!(
                 "Stop Recording  {:02}:{:02}:{:02}",
                 r.secs / 3600,
                 r.secs / 60 % 60,
@@ -89,13 +82,8 @@ impl OutputControls {
             .role(Role::Button)
             .focusable()
             .tab_index(0);
-        if top {
-            button = button.px(px(12.)).gap(px(6.)).child(icon(if active {
-                "square"
-            } else {
-                "circle"
-            }));
-        }
+        button = button.gap(px(8.)).child(icon(if active { "square" } else { "circle" }));
+        button = button.flex_row_reverse();
         button.on_click(|_, _, cx| {
             let controls = Self::shared(cx);
             let engine = &controls.read(cx).engine;

@@ -72,6 +72,33 @@ pub fn load_stream_key(profile: &str) -> Option<String> {
     read_protected(path(profile)?)
 }
 
+fn destination_path(id: uuid::Uuid) -> Option<PathBuf> {
+    Some(crate::studio::config_dir()?.join("destinations").join(format!("{id}.key")))
+}
+
+/// The stream key of a destination added by the user, encrypted the same way.
+pub fn save_destination_key(id: uuid::Uuid, key: &str) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("empty key".into());
+    }
+    write_protected(destination_path(id).ok_or("no configuration directory")?, key)
+}
+
+pub fn load_destination_key(id: uuid::Uuid) -> Option<String> {
+    read_protected(destination_path(id)?)
+}
+
+pub fn has_destination_key(id: uuid::Uuid) -> bool {
+    destination_path(id).is_some_and(|p| p.exists())
+}
+
+pub fn delete_destination_key(id: uuid::Uuid) {
+    if let Some(p) = destination_path(id) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// The Twitch sign-in, encrypted the same way as the stream key.
 pub(crate) struct SessionStore;
 
@@ -115,6 +142,21 @@ impl live_discord::Store for DiscordStore {
         if let Some(p) = discord_path() {
             let _ = std::fs::remove_file(p);
         }
+    }
+}
+
+/// A platform's application and sign-in, encrypted the same way, in a file of that name.
+pub(crate) fn load_account(name: &str) -> Option<String> {
+    read_protected(crate::studio::config_dir()?.join(name))
+}
+
+pub(crate) fn save_account(name: &str, value: &str) -> Result<(), String> {
+    write_protected(crate::studio::config_dir().ok_or("no configuration directory")?.join(name), value)
+}
+
+pub(crate) fn delete_account(name: &str) {
+    if let Some(dir) = crate::studio::config_dir() {
+        let _ = std::fs::remove_file(dir.join(name));
     }
 }
 

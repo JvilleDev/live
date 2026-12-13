@@ -10,7 +10,7 @@ mod preview;
 #[cfg(windows)]
 pub use preview::PreviewReader;
 #[cfg(windows)]
-pub use compositor::{Compositor, Layer, Wipe};
+pub use compositor::{Compositor, Layer, Wipe, Look};
 
 /// Axis-aligned rectangle in canvas pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]

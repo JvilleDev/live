@@ -12,7 +12,8 @@ use windows::{
 };
 
 const HLSL: &str = r#"
-cbuffer C : register(b0) { float4 rect; float4 params; float4 src; float4 wipe; };   // rect: ndc x0,y0,w,h ; params: opacity, opaque ; src: u0,v0,du,dv ; wipe: shape, progress, softness, invert
+cbuffer C : register(b0) { float4 rect; float4 params; float4 src; float4 wipe; float4 tint; float4 key; };   // rect: ndc x0,y0,w,h ; params: opacity, opaque, key smoothness, key on ; src: u0,v0,du,dv ; wipe: shape, progress, softness, invert
+// tint: brightness, contrast, saturation ; key: r, g, b, similarity
 Texture2D tex : register(t0);
 SamplerState samp : register(s0);
 struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
@@ -23,9 +24,24 @@ VSOut vs(uint id : SV_VertexID) {
     o.uv = src.xy + uv * src.zw;
     return o;
 }
+float2 chroma(float3 v) {
+    return float2(dot(v, float3(-0.1146, -0.3854, 0.5)), dot(v, float3(0.5, -0.4542, -0.0458)));
+}
 float4 ps(VSOut i) : SV_TARGET {
     float4 c = tex.Sample(samp, i.uv);
     c.a = (params.y > 0.5) ? params.x : c.a * params.x;
+    float3 luma = float3(0.2126, 0.7152, 0.0722);
+    if (params.w > 0.5) {
+        // Distance in color only, so shadows on the screen key out too.
+        float d = distance(chroma(c.rgb), chroma(key.rgb));
+        float kept = saturate((d - key.w) / params.z);
+        c.a *= kept;
+        // Take the screen's cast off the edges that stay.
+        float spill = saturate((d - key.w) / (params.z + 0.1));
+        c.rgb = lerp(dot(c.rgb, luma).xxx, c.rgb, spill);
+    }
+    c.rgb = lerp(dot(c.rgb, luma).xxx, c.rgb, tint.z);
+    c.rgb = saturate((c.rgb - 0.5) * tint.y + 0.5 + tint.x);
     if (wipe.x > 0.5) {
         // When each point of the picture is uncovered, 0 first and 1 last.
         float2 p = i.uv - 0.5;
@@ -54,6 +70,24 @@ pub struct Layer<'a> {
     pub opaque: bool,
     /// Draw only the part a luma wipe has uncovered so far.
     pub wipe: Option<Wipe>,
+    /// The source's picture filters.
+    pub look: Look,
+}
+
+/// How a layer's colors are changed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    /// Color to make transparent, its similarity and smoothness.
+    pub key: Option<([u8; 3], f32, f32)>,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self { brightness: 0.0, contrast: 1.0, saturation: 1.0, key: None }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -142,7 +176,7 @@ impl Compositor {
 
             let mut cbuf = None;
             device.CreateBuffer(
-                &D3D11_BUFFER_DESC { ByteWidth: 64, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() },
+                &D3D11_BUFFER_DESC { ByteWidth: 96, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() },
                 None,
                 Some(&mut cbuf),
             )?;
@@ -250,15 +284,19 @@ impl Compositor {
                 let srv = self.srv(l.texture)?;
                 let r = l.dest;
                 let w = l.wipe.map_or([0.0; 4], |w| [w.shape as f32, w.progress, w.softness, if w.invert { 1.0 } else { 0.0 }]);
-                let data: [f32; 16] = [
+                let (key, smoothness, keyed) = match l.look.key {
+                    Some(([r, g, b], similarity, smoothness)) => ([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, similarity], smoothness.max(0.001), 1.0),
+                    None => ([0.0; 4], 1.0, 0.0),
+                };
+                let data: [f32; 24] = [
                     r.x / cw * 2.0 - 1.0,
                     1.0 - r.y / ch * 2.0,
                     r.w / cw * 2.0,
                     -(r.h / ch * 2.0),
                     l.opacity,
                     if l.opaque { 1.0 } else { 0.0 },
-                    0.0,
-                    0.0,
+                    smoothness,
+                    keyed,
                     l.uv[0],
                     l.uv[1],
                     l.uv[2],
@@ -267,6 +305,14 @@ impl Compositor {
                     w[1],
                     w[2],
                     w[3],
+                    l.look.brightness,
+                    l.look.contrast,
+                    l.look.saturation,
+                    0.0,
+                    key[0],
+                    key[1],
+                    key[2],
+                    key[3],
                 ];
                 self.ctx.UpdateSubresource(&self.cbuf, 0, None, data.as_ptr() as *const _, 0, 0);
                 self.ctx.PSSetShaderResources(0, Some(&[Some(srv)]));

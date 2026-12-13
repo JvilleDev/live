@@ -17,6 +17,7 @@ tracing.workspace = true
 live-capture.workspace = true
 live-mcp.workspace = true
 native-tls = "0.2"
+qrcode = { version = "0.14", default-features = false }
 semver = "1"
 sha2 = "0.10"
 ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }

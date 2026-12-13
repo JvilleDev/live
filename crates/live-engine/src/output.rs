@@ -17,6 +17,7 @@ use std::{
 pub type SessionSlot = Arc<Mutex<Option<Arc<Output>>>>;
 
 struct Stream {
+    name: String,
     publisher: Publisher,
     base: Option<u64>,
     since: Instant,
@@ -31,7 +32,8 @@ struct Record {
 
 #[derive(Default)]
 struct Sinks {
-    stream: Option<Stream>,
+    /// One per destination, each with its own connection and queue.
+    streams: Vec<Stream>,
     record: Option<Record>,
 }
 
@@ -80,8 +82,8 @@ impl Output {
             .clone()
     }
 
-    pub fn start_stream(&self, publisher: Publisher) {
-        self.sinks.lock().unwrap().stream = Some(Stream { publisher, base: None, since: Instant::now() });
+    pub fn start_stream(&self, name: String, publisher: Publisher) {
+        self.sinks.lock().unwrap().streams.push(Stream { name, publisher, base: None, since: Instant::now() });
         self.want_key.store(true, Ordering::Relaxed);
     }
 
@@ -96,15 +98,16 @@ impl Output {
     }
 
     pub fn is_streaming(&self) -> bool {
-        self.sinks.lock().unwrap().stream.is_some()
+        !self.sinks.lock().unwrap().streams.is_empty()
     }
 
-    pub fn stream_connected(&self) -> Option<bool> {
-        self.sinks.lock().unwrap().stream.as_ref().map(|s| s.publisher.stats.connected.load(Ordering::Relaxed))
+    /// Each destination and whether it is connected.
+    pub fn connections(&self) -> Vec<(String, bool)> {
+        self.sinks.lock().unwrap().streams.iter().map(|s| (s.name.clone(), s.publisher.stats.connected.load(Ordering::Relaxed))).collect()
     }
 
-    pub fn stream_stats(&self) -> Option<(Arc<PublisherStats>, Instant)> {
-        self.sinks.lock().unwrap().stream.as_ref().map(|s| (s.publisher.stats.clone(), s.since))
+    pub fn stream_stats(&self) -> Vec<(Arc<PublisherStats>, Instant)> {
+        self.sinks.lock().unwrap().streams.iter().map(|s| (s.publisher.stats.clone(), s.since)).collect()
     }
 
     pub fn recording(&self) -> Option<Recording> {
@@ -120,7 +123,8 @@ impl Output {
     }
 
     pub fn take_keyframe_request(&self) -> bool {
-        let from_network = self.sinks.lock().unwrap().stream.as_ref().is_some_and(|s| s.publisher.want_keyframe.swap(false, Ordering::Relaxed));
+        // Every flag is cleared, not only the first one set.
+        let from_network = self.sinks.lock().unwrap().streams.iter().fold(false, |any, s| s.publisher.want_keyframe.swap(false, Ordering::Relaxed) | any);
         self.want_key.swap(false, Ordering::Relaxed) | from_network
     }
 
@@ -136,15 +140,15 @@ impl Output {
 
     pub fn send_video(&self, packet: EncodedPacket) {
         let mut sinks = self.sinks.lock().unwrap();
-        let Sinks { stream, record } = &mut *sinks;
+        let Sinks { streams, record } = &mut *sinks;
         if let Some(r) = record {
             if let Some(pts) = rebase(&mut r.base, packet.pts, packet.keyframe) {
                 r.recorder.send_video(packet.data.clone(), pts);
             }
         }
-        if let Some(s) = stream {
+        for s in streams {
             if let Some(pts) = rebase(&mut s.base, packet.pts, packet.keyframe) {
-                s.publisher.send_video(packet.data, packet.keyframe, pts);
+                s.publisher.send_video(packet.data.clone(), packet.keyframe, pts);
             }
         }
     }
@@ -159,9 +163,9 @@ impl Output {
                 r.recorder.send_audio(aac.clone(), ts);
             }
         }
-        if let Some(s) = &mut sinks.stream {
+        for s in &mut sinks.streams {
             if let Some(ts) = local(s.base) {
-                s.publisher.send_audio(aac, ts);
+                s.publisher.send_audio(aac.clone(), ts);
             }
         }
     }
@@ -186,7 +190,7 @@ fn detach(slot: &SessionSlot, enc: &mut Option<VideoEncoder>, stream: bool, reco
     };
     let last = {
         let s = output.sinks.lock().unwrap();
-        (stream || s.stream.is_none()) && (record || s.record.is_none())
+        (stream || s.streams.is_empty()) && (record || s.record.is_none())
     };
     if last {
         flush(&output, enc);
@@ -196,7 +200,7 @@ fn detach(slot: &SessionSlot, enc: &mut Option<VideoEncoder>, stream: bool, reco
     // Take them out before dropping so the audio thread is not blocked while they close.
     let (s, r) = {
         let mut sinks = output.sinks.lock().unwrap();
-        (if stream { sinks.stream.take() } else { None }, if record { sinks.record.take() } else { None })
+        (if stream { std::mem::take(&mut sinks.streams) } else { Vec::new() }, if record { sinks.record.take() } else { None })
     };
     drop((s, r));
 }
