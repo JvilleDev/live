@@ -212,12 +212,19 @@ private fun percent(value: Double?) = whole(value)?.let { "$it%" }
 
 @Composable
 private fun HealthStrip(state: StudioState, stats: Stats?) {
-    val streaming = state.streaming
     Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)) {
-        Figure("Bitrate", bitrate(stats?.kbps?.takeIf { streaming }))
-        Figure("FPS", whole(stats?.fps?.takeIf { streaming }))
-        Figure("Dropped", stats?.droppedNetwork?.takeIf { streaming }?.toString())
-        Figure("PC CPU", percent(stats?.pcCpu))
+        // Off air there is no output to report, so the room goes to the PC.
+        if (state.streaming) {
+            Figure("Bitrate", bitrate(stats?.kbps))
+            Figure("FPS", whole(stats?.fps))
+            Figure("Dropped", stats?.droppedNetwork?.toString())
+            Figure("PC CPU", percent(stats?.pcCpu))
+        } else {
+            Figure("FPS", whole(stats?.renderFps))
+            Figure("CPU", percent(stats?.pcCpu))
+            Figure("GPU", percent(stats?.pcGpu))
+            Figure("RAM", stats?.ramUsedMb?.let { String.format(Locale.US, "%.1f GB", it / 1024) })
+        }
     }
     Box(Modifier.fillMaxWidth().height(1.dp).background(Track))
 }
@@ -353,6 +360,7 @@ private fun StatsTab(state: StudioState, feed: Feed) {
         )
         SectionLabel("Stream")
         Tiles(
+            "Render FPS" to whole(stats?.renderFps),
             "Output" to bitrate(stats?.kbps),
             "Output FPS" to whole(stats?.fps),
             "Dropped (network)" to stats?.droppedNetwork?.toString(),
