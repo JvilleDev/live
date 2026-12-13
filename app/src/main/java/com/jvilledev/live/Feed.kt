@@ -88,7 +88,7 @@ fun parseFeed(json: String): FeedMessage? = try {
     null
 }
 
-private const val PREVIEW = """{"type":"preview","max_width":640,"fps":8,"edit":true}"""
+private const val PREVIEW = """{"type":"preview","max_width":640,"fps":30,"edit":true}"""
 private const val CHAT_KEPT = 100
 
 /** What Live pushes while the screen is on: the picture, the numbers and the chat. */
