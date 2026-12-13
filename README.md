@@ -91,7 +91,8 @@ turned off, closes its view.
 
 The client sends text: `{"type":"preview","max_width":640,"fps":8}`. Width is limited to 160..960 and
 `fps` to 30; `fps` 0 stops. With `"edit":true` every binary message starts with one byte, `0` for
-what is on air and `1` for the scene being edited (sent only in studio mode), followed by the JPEG;
+what is on air and `1` for the scene being edited (sent only in studio mode, and after choosing a
+scene only once its sources have a picture, at most 2 s later), followed by the JPEG;
 without it they are bare JPEGs. Live renders these pictures only while somebody asks, also while its
 window is minimized. Each picture is followed by a ping and at most three per stream go unanswered,
 so a slow client gets fewer pictures rather than late ones; JPEG quality moves between 40 and 75 to

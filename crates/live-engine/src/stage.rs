@@ -188,6 +188,30 @@ pub fn wanted_still(c: &SceneCollection, scene: SceneId, top: Option<SceneId>, o
     }
 }
 
+/// Holds back the picture of the scene edited in studio mode while its sources load, as `Stage`
+/// does before changing what is on air. Whoever watches keeps the last picture meanwhile.
+#[derive(Default)]
+pub struct Hold {
+    scene: Option<SceneId>,
+    /// Since when something in that scene has no picture.
+    since: Option<Instant>,
+}
+
+impl Hold {
+    /// Whether to draw `scene` now; `loading` says that a source of it has no picture yet.
+    pub fn ready(&mut self, scene: SceneId, loading: bool, now: Instant) -> bool {
+        if self.scene != Some(scene) {
+            (self.scene, self.since) = (Some(scene), None);
+        }
+        if !loading {
+            self.since = None;
+            return true;
+        }
+        // One that never sends a picture does not hold the rest back for ever.
+        now.duration_since(*self.since.get_or_insert(now)) >= LOAD_LIMIT
+    }
+}
+
 fn visual_placement(native: (u32, u32), t: &Transform, source: SourceId, sources: &Sources, canvas: (u32, u32)) -> Option<Placed> {
     let mut placed = place(native, canvas, t)?;
     if let Some(motion) = sources.motion(source) {
@@ -405,5 +429,26 @@ impl Stage {
             draws.push(Draw { tex, placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: part.opacity }, opaque: true, wipe, look: Look::default() });
         }
         Ok(Picture { draws, top })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_scene_waits_for_its_sources() {
+        let (a, b) = (SceneId::new_v4(), SceneId::new_v4());
+        let start = Instant::now();
+        let soon = start + LOAD_LIMIT / 2;
+        let mut hold = Hold::default();
+        assert!(hold.ready(a, false, start));
+        assert!(!hold.ready(b, true, start));
+        assert!(!hold.ready(b, true, soon));
+        assert!(hold.ready(b, false, soon), "loaded");
+        // A source started again, e.g. a video sent to air, holds it again.
+        assert!(!hold.ready(b, true, soon));
+        assert!(hold.ready(b, true, soon + LOAD_LIMIT), "it is not waited for without end");
+        assert!(!hold.ready(a, true, soon + LOAD_LIMIT), "another scene starts its own wait");
     }
 }

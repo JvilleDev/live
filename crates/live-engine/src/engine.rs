@@ -295,6 +295,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
     let mut draft: Studio = studio.lock().unwrap().clone();
     let mut doc = draft.on_air();
     let mut stage = Stage::new(doc.active_scene);
+    // The edited scene of studio mode while it loads.
+    let mut hold = stage::Hold::default();
     let mut dirty = true;
     let mut record_error: Option<String> = None;
     let mut chat: Option<ChatClient> = None;
@@ -537,6 +539,15 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             }
         };
         let editing = draft.program.is_some().then(|| stage::still(&draft.collection, draft.active_scene, draft.overlay_scene, &sources, canvas));
+        // Not drawn while its sources load, or the preview would flash empty.
+        let edit_ready = editing.is_some() && {
+            let mut needed = Vec::new();
+            stage::wanted_still(&draft.collection, draft.active_scene, draft.overlay_scene, &mut needed);
+            hold.ready(draft.active_scene, needed.iter().any(|(id, _)| sources.loading(*id)), Instant::now())
+        };
+        if editing.is_none() {
+            hold = Default::default();
+        }
         // Capture textures are reallocated when a window resizes; drop stale views then.
         let mut ptrs = picture.textures();
         ptrs.extend(editing.iter().flat_map(|p| p.textures()));
@@ -655,7 +666,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
         }
         let editing_now = edited.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
         if watched && (editing_now || tick % (cfg.fps / 30).max(1) as u64 == 0) {
-            if let Some(pr) = preview.as_mut() {
+            if let Some(pr) = preview.as_mut().filter(|_| editing.is_none() || edit_ready) {
                 let layers = editing.as_ref().unwrap_or(&picture).layers(canvas, wanted_preview);
                 if comp.render(&pr.target, [0.0, 0.0, 0.0, 1.0], &layers).is_ok() {
                     let pixels = pr.read_previous(false);
@@ -699,7 +710,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
         // A tick that comes a hair early still counts, or every other picture would slip a tick.
         if let Some(wanted) = wanted.filter(|_| now + Duration::from_millis(2) >= remote_due) {
             remote_due = (remote_due + Duration::from_secs(1) / wanted.fps).max(now);
-            let shots = [(remote.as_mut(), Some(&picture), false), (remote_edit.as_mut(), editing.as_ref(), true)];
+            let shots = [(remote.as_mut(), Some(&picture), false), (remote_edit.as_mut(), editing.as_ref().filter(|_| edit_ready), true)];
             for (reader, shot, edited) in shots {
                 let (Some(reader), Some(shot)) = (reader, shot) else { continue };
                 let size = (reader.width, reader.height);

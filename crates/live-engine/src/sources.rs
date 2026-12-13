@@ -856,6 +856,20 @@ impl Sources {
         })
     }
 
+    /// Whether the source is still going to get its first picture. Unlike `ready`, this is about
+    /// what can be drawn now: the silent copy of the preview counts, and a source that has nothing
+    /// to show (an empty chat, no alert) is not waited for.
+    pub fn loading(&self, id: SourceId) -> bool {
+        self.live.get(&id).is_some_and(|r| match &r.kind {
+            Kind::Opening { .. } => true,
+            Kind::Capture(c) => c.latest().is_none(),
+            Kind::Video { decoder, seen, .. } => *seen == 0 && !decoder.ended(),
+            Kind::Web { seen, .. } => *seen == 0,
+            Kind::Viewers(v) => v.shown.is_none(),
+            _ => false,
+        })
+    }
+
     /// How an animated source is moved this frame.
     pub fn motion(&self, id: SourceId) -> Option<Motion> {
         match &self.live.get(&id)?.kind {
