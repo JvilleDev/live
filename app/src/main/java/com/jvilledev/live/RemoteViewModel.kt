@@ -33,6 +33,10 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         private set
 
     val configured: Boolean get() = client != null
+    val connection: Connection? get() = client?.connection
+
+    /** Preview, stats and chat, pushed by the desktop. */
+    val feed = Feed()
 
     /** `null` until the desktop app has answered. */
     var state by mutableStateOf<StudioState?>(null)

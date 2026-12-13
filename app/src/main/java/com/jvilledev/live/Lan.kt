@@ -14,6 +14,7 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -92,10 +93,10 @@ fun verificationCode(certificate: ByteArray, clientNonce: ByteArray, serverNonce
 }
 
 /**
- * An HTTPS connection to Live, whose certificate is self-signed: what identifies the PC is its
- * fingerprint. With no [pin] any certificate is accepted and reported, which is only for pairing.
+ * TLS with Live, whose certificate is self-signed: what identifies the PC is its fingerprint. With
+ * no [pin] any certificate is accepted and reported, which is only for pairing.
  */
-fun secureConnection(url: URL, pin: String?, seen: (ByteArray) -> Unit = {}): HttpURLConnection {
+fun pinnedTls(pin: String?, seen: (ByteArray) -> Unit = {}): Pair<SSLSocketFactory, X509TrustManager> {
     val trust = object : X509TrustManager {
         override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) =
             throw CertificateException("not a server")
@@ -109,12 +110,15 @@ fun secureConnection(url: URL, pin: String?, seen: (ByteArray) -> Unit = {}): Ht
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }
     val context = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
-    return (url.openConnection() as HttpsURLConnection).apply {
-        sslSocketFactory = context.socketFactory
+    return context.socketFactory to trust
+}
+
+fun secureConnection(url: URL, pin: String?, seen: (ByteArray) -> Unit = {}): HttpURLConnection =
+    (url.openConnection() as HttpsURLConnection).apply {
+        sslSocketFactory = pinnedTls(pin, seen).first
         // The certificate is pinned, so the address it is reached at says nothing more.
         setHostnameVerifier { _, _ -> true }
     }
-}
 
 /** One request to join a PC: [code] is to be compared with the one on its screen. */
 class PairingRequest private constructor(

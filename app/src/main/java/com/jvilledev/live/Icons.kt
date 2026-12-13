@@ -38,6 +38,9 @@ object Icons {
     val broadcast = lines("M12 10a2 2 0 1 1 0 4a2 2 0 1 1 0-4M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.6 18.4a9 9 0 0 1 0-12.8M18.4 5.6a9 9 0 0 1 0 12.8")
     val monitor = lines("M3 5h18v11H3zM8 20h8M12 16v4")
     val phone = lines("M8 3h8a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM11 18h2")
+    val grid = lines("M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z")
+    val chat = lines("M4 5h16v11H9l-5 4z")
+    val stats = lines("M5 20V11M12 20V4M19 20v-6")
 }
 
 /** A platform's mark and color, or `null` for a destination that has neither. */

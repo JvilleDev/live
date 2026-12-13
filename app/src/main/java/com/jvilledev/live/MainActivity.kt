@@ -32,6 +32,11 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(lifecycle) {
                         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { model.poll() }
                     }
+                    val connection = model.connection
+                    LaunchedEffect(lifecycle, connection) {
+                        if (connection == null) return@LaunchedEffect
+                        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { model.feed.run(connection) }
+                    }
                     var usb by rememberSaveable { mutableStateOf(false) }
                     BackHandler(enabled = !model.configured && usb) { usb = false }
                     when {
