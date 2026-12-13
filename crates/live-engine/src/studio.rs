@@ -334,6 +334,23 @@ impl Studio {
         self.program = Some(Program { collection: self.collection.clone(), active_scene: self.active_scene, overlay_scene: self.overlay_scene, take });
     }
 
+    /// Choose the scene to edit and preview, leaving the stream as it is.
+    pub fn select_preview(&mut self, scene: SceneId) -> Result<(), String> {
+        if self.program.is_none() {
+            return Err("studio mode is off".into());
+        }
+        self.set_active(scene)
+    }
+
+    /// `publish`, only where there is something held back.
+    pub fn studio_transition(&mut self) -> Result<(), String> {
+        if self.program.is_none() {
+            return Err("studio mode is off".into());
+        }
+        self.publish();
+        Ok(())
+    }
+
     pub fn set_studio_mode(&mut self, on: bool) {
         if on {
             if self.program.is_none() {
@@ -941,6 +958,21 @@ mod tests {
         let names: Vec<_> = s.active().items.iter().map(|i| s.collection.sources[&i.source].name.clone()).collect();
         assert_eq!(names, ["Discord", "Mic"]);
         assert!(s.sound_as_sources && s.audio.apps.is_empty());
+    }
+
+    #[test]
+    fn preview_and_transition_need_studio_mode() {
+        let mut s = Studio::default();
+        let first = s.active_scene;
+        let second = s.add_scene("Second").unwrap();
+        assert!(s.select_preview(second).is_err());
+        assert!(s.studio_transition().is_err());
+        assert_eq!(s.active_scene, first);
+        s.set_studio_mode(true);
+        s.select_preview(second).unwrap();
+        assert_eq!((s.program_scene(), s.active_scene), (first, second));
+        s.studio_transition().unwrap();
+        assert_eq!(s.program_scene(), second);
     }
 
     #[test]

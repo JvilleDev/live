@@ -272,8 +272,10 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
     let mut preview: Option<PreviewReader> = None;
     // The stream's picture inside the app, only needed while studio mode is on.
     let mut program_preview: Option<PreviewReader> = None;
-    // The program for remote viewers: its reader, the next time it is due and its number.
+    // Pictures for remote viewers: the program's reader and the edited scene's, the next time they
+    // are due and their number.
     let mut remote: Option<PreviewReader> = None;
+    let mut remote_edit: Option<PreviewReader> = None;
     let (mut remote_due, mut remote_seq) = (Instant::now(), 0u64);
     let codecs: Vec<String> = Vec::new();
     {
@@ -676,28 +678,42 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             }
         }
 
-        // ---- the program for remote viewers, only while somebody asks
-        if let Some((width, fps)) = feed.wanted() {
-            let width = width.min(canvas.0) & !1;
-            let size = (width, ((width as u64 * canvas.1 as u64 / canvas.0 as u64) as u32).max(2) & !1);
-            if remote.as_ref().map(|r| (r.width, r.height)) != Some(size) {
-                remote = PreviewReader::new(&d3d.device, &d3d.context, size.0, size.1).ok();
+        // ---- pictures for remote viewers, only while somebody asks
+        let wanted = feed.wanted();
+        let remote_size = wanted.map(|w| {
+            let width = w.width.min(canvas.0) & !1;
+            (width, ((width as u64 * canvas.1 as u64 / canvas.0 as u64) as u32).max(2) & !1)
+        });
+        // The edited scene has a picture of its own only in studio mode.
+        let edit_size = remote_size.filter(|_| editing.is_some() && wanted.is_some_and(|w| w.edit));
+        if editing.is_none() {
+            feed.clear_edit();
+        }
+        for (reader, size) in [(&mut remote, remote_size), (&mut remote_edit, edit_size)] {
+            if reader.as_ref().map(|r| (r.width, r.height)) != size {
+                *reader = size.and_then(|(w, h)| PreviewReader::new(&d3d.device, &d3d.context, w, h).ok());
                 comp.clear_caches();
             }
-            let now = Instant::now();
-            if let Some(reader) = remote.as_mut().filter(|_| now >= remote_due) {
-                let interval = Duration::from_secs(1) / fps;
-                remote_due = (remote_due + interval).max(now);
-                let layers = picture.layers(canvas, size);
-                if comp.render(&reader.target, [0.0, 0.0, 0.0, 1.0], &layers).is_ok() {
-                    if let Some(bgra) = reader.read_previous(false) {
-                        remote_seq += 1;
-                        feed.publish(PreviewFrame { width: size.0, height: size.1, bgra, seq: remote_seq, items: Vec::new() });
-                    }
+        }
+        let now = Instant::now();
+        if let Some(wanted) = wanted.filter(|_| now >= remote_due) {
+            remote_due = (remote_due + Duration::from_secs(1) / wanted.fps).max(now);
+            let shots = [(remote.as_mut(), Some(&picture), false), (remote_edit.as_mut(), editing.as_ref(), true)];
+            for (reader, shot, edited) in shots {
+                let (Some(reader), Some(shot)) = (reader, shot) else { continue };
+                let size = (reader.width, reader.height);
+                if comp.render(&reader.target, [0.0, 0.0, 0.0, 1.0], &shot.layers(canvas, size)).is_err() {
+                    continue;
+                }
+                let Some(bgra) = reader.read_previous(false) else { continue };
+                remote_seq += 1;
+                let frame = PreviewFrame { width: size.0, height: size.1, bgra, seq: remote_seq, items: Vec::new() };
+                if edited {
+                    feed.publish_edit(frame);
+                } else {
+                    feed.publish(frame);
                 }
             }
-        } else if remote.take().is_some() {
-            comp.clear_caches();
         }
 
         // ---- snapshot at 10 Hz

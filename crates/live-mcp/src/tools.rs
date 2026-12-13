@@ -24,6 +24,9 @@ pub fn list() -> Vec<Value> {
         tool("screenshot", "PNG of the program output (what viewers would see).", json!({ "max_width": num("160..canvas width, default 960") }), &[]),
         tool("create_scene", "Create a scene.", json!({ "name": id("scene name"), "activate": { "type": "boolean" } }), &["name"]),
         tool("set_active_scene", "Switch the program scene.", json!({ "scene_id": id("scene id") }), &["scene_id"]),
+        tool("set_studio_mode", "Studio mode holds scene edits back from the stream until studio_transition. Turning it off keeps the scene on air and sends the edits.", json!({ "enabled": { "type": "boolean" } }), &["enabled"]),
+        tool("select_preview_scene", "Studio mode only: choose the scene being edited and previewed, without changing what is on air.", json!({ "scene_id": id("scene id") }), &["scene_id"]),
+        tool("studio_transition", "Studio mode only: send the edited scenes to air.", json!({}), &[]),
         tool("remove_scene", "Delete a scene and its items.", json!({ "scene_id": id("scene id") }), &["scene_id"]),
         tool(
             "add_source",
@@ -170,6 +173,8 @@ fn state(engine: &Engine) -> Value {
         "overlay_scene_id": st.overlay_scene,
         // While on, edits to scenes are not on the stream until the user sends them.
         "studio_mode": st.program.is_some(),
+        // The scene being edited and previewed; the same as the one on air while studio mode is off.
+        "edit_scene_id": st.active_scene,
         "scene_collection": st.collection.name, "scene_collections": st.collections(),
         "profile": st.profile, "profiles": st.profiles(),
         "video": st.video,
@@ -317,6 +322,23 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
         "set_active_scene" => {
             let id = uuid_arg(&a, "scene_id")?;
             engine.edit(|s| s.cut_to(id))?;
+            text(json!({ "ok": true }))
+        }
+        "set_studio_mode" => {
+            let enabled = a["enabled"].as_bool().ok_or("enabled (true or false) is required")?;
+            engine.edit(|s| {
+                s.set_studio_mode(enabled);
+                Ok(())
+            })?;
+            text(json!({ "ok": true }))
+        }
+        "select_preview_scene" => {
+            let id = uuid_arg(&a, "scene_id")?;
+            engine.edit(|s| s.select_preview(id))?;
+            text(json!({ "ok": true }))
+        }
+        "studio_transition" => {
+            engine.edit(|s| s.studio_transition())?;
             text(json!({ "ok": true }))
         }
         "remove_scene" => {

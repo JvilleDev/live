@@ -1,5 +1,5 @@
-//! `/ws`: what a paired phone watches, over a WebSocket. The program as JPEG pictures while it asks
-//! for them, the computer's and the stream's numbers every second, and the chat (read only).
+//! `/ws`: what a paired phone watches, over a WebSocket. The program (and in studio mode the
+//! edited scene) as JPEG pictures while it asks for them, the computer's and the stream's numbers every second, and the chat (read only).
 //! Kept apart from the MCP tools on purpose: agents do not get any of this.
 
 use crate::http;
@@ -27,10 +27,12 @@ pub trait Source: Send + Sync {
 
 /// One connection's view; dropping it stops whatever it asked for.
 pub trait Session {
-    /// Ask for pictures of the program; `fps` 0 stops them.
-    fn preview(&mut self, max_width: u32, fps: u32);
-    /// A picture not handed out yet.
+    /// Ask for pictures; `fps` 0 stops them, `edit` adds the edited scene in studio mode.
+    fn preview(&mut self, max_width: u32, fps: u32, edit: bool);
+    /// A picture of the program not handed out yet.
     fn frame(&mut self) -> Option<Arc<PreviewFrame>>;
+    /// The same of the edited scene.
+    fn edit_frame(&mut self) -> Option<Arc<PreviewFrame>>;
     /// The `stats` message.
     fn stats(&mut self) -> Value;
     /// Whether the chat is connected, and its latest lines, oldest first.
@@ -45,15 +47,19 @@ pub fn upgrade_key(request: &http::Request) -> Option<&str> {
         .flatten()
 }
 
-/// `{"type":"preview","max_width":640,"fps":8}`, within the limits.
-fn preview_request(text: &str) -> Option<(u32, u32)> {
+/// The first byte of each picture for who asked with `"edit":true`.
+const PROGRAM: u8 = 0;
+const EDITED: u8 = 1;
+
+/// `{"type":"preview","max_width":640,"fps":8,"edit":true}`, within the limits.
+fn preview_request(text: &str) -> Option<(u32, u32, bool)> {
     let message: Value = serde_json::from_str(text).ok()?;
     if message["type"] != "preview" {
         return None;
     }
     let fps = message["fps"].as_f64()?.clamp(0.0, REMOTE_MAX_FPS as f64) as u32;
     let width = message["max_width"].as_f64().unwrap_or(640.0).clamp(160.0, REMOTE_MAX_WIDTH as f64) as u32;
-    Some((width, fps))
+    Some((width, fps, message["edit"].as_bool().unwrap_or(false)))
 }
 
 fn jpeg(frame: &PreviewFrame, max_width: u32) -> Option<Vec<u8>> {
@@ -113,16 +119,18 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
     let mut socket = WebSocket::from_raw_socket(stream, Role::Server, Some(config));
     let send = |socket: &mut WebSocket<S>, message: Message| socket.send(message).map_err(io::Error::other);
 
-    let (mut max_width, mut fps) = (0, 0);
+    let (mut max_width, mut fps, mut edit) = (0, 0, false);
     let now = Instant::now();
-    let (mut check_due, mut frame_due, mut stats_due, mut chat_due) = (now, now, now, now);
+    let (mut check_due, mut stats_due, mut chat_due) = (now, now, now);
+    // The program's picture and the edited scene's.
+    let mut picture_due = [now, now];
     let (mut connected, mut last_line) = (None, 0);
     loop {
         match socket.read() {
             Ok(Message::Text(text)) => {
                 if let Some(asked) = preview_request(text.as_str()) {
-                    (max_width, fps) = asked;
-                    session.preview(max_width, fps);
+                    (max_width, fps, edit) = asked;
+                    session.preview(max_width, fps, edit);
                 }
             }
             Ok(_) => {}
@@ -140,10 +148,17 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
             }
         }
         // Only ever the newest picture: a slow client gets fewer, not later ones.
-        if fps > 0 && now >= frame_due {
-            if let Some(picture) = session.frame().and_then(|frame| jpeg(&frame, max_width)) {
+        for (which, due) in [PROGRAM, EDITED].into_iter().zip(&mut picture_due) {
+            if fps == 0 || now < *due || (which == EDITED && !edit) {
+                continue;
+            }
+            let frame = if which == EDITED { session.edit_frame() } else { session.frame() };
+            if let Some(mut picture) = frame.and_then(|frame| jpeg(&frame, max_width)) {
+                if edit {
+                    picture.insert(0, which);
+                }
                 // A little early, so that the source's own pace is not halved.
-                frame_due = now + (Duration::from_secs(1) / fps).saturating_sub(POLL);
+                *due = now + (Duration::from_secs(1) / fps).saturating_sub(POLL);
                 send(&mut socket, Message::binary(picture))?;
             }
         }
@@ -171,9 +186,10 @@ mod tests {
 
     #[test]
     fn preview_is_limited() {
-        assert_eq!(preview_request(r#"{"type":"preview","max_width":640,"fps":8}"#), Some((640, 8)));
-        assert_eq!(preview_request(r#"{"type":"preview","max_width":99999,"fps":240}"#), Some((960, 15)));
-        assert_eq!(preview_request(r#"{"type":"preview","fps":0}"#), Some((640, 0)));
+        assert_eq!(preview_request(r#"{"type":"preview","max_width":640,"fps":8}"#), Some((640, 8, false)));
+        assert_eq!(preview_request(r#"{"type":"preview","max_width":99999,"fps":240}"#), Some((960, 15, false)));
+        assert_eq!(preview_request(r#"{"type":"preview","fps":0}"#), Some((640, 0, false)));
+        assert_eq!(preview_request(r#"{"type":"preview","fps":5,"edit":true}"#), Some((640, 5, true)));
         assert_eq!(preview_request(r#"{"type":"other","fps":5}"#), None);
         assert_eq!(preview_request("not json"), None);
     }

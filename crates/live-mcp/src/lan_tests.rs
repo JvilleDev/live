@@ -72,10 +72,14 @@ impl ws::Source for Still {
 }
 
 impl ws::Session for Still {
-    fn preview(&mut self, _: u32, _: u32) {}
+    fn preview(&mut self, _: u32, _: u32, _: bool) {}
 
     fn frame(&mut self) -> Option<Arc<PreviewFrame>> {
         Some(Arc::new(PreviewFrame { width: 4, height: 4, bgra: vec![0; 64], seq: 1, items: Vec::new() }))
+    }
+
+    fn edit_frame(&mut self) -> Option<Arc<PreviewFrame>> {
+        self.frame()
     }
 
     fn stats(&mut self) -> Value {
@@ -169,6 +173,23 @@ fn pair_call_revoke_and_turn_off() {
             _ => {}
         }
     }
+
+    // With `edit`, each picture says which one it is.
+    socket.send(Message::text(r#"{"type":"preview","fps":15,"edit":true}"#)).unwrap();
+    let mut seen = [false; 2];
+    for _ in 0..200 {
+        if let Message::Binary(data) = socket.read().unwrap() {
+            // A bare JPEG may still be on its way from before.
+            if data[0] < 2 {
+                assert!(data[1..].starts_with(&[0xff, 0xd8]));
+                seen[data[0] as usize] = true;
+            }
+        }
+        if seen == [true; 2] {
+            break;
+        }
+    }
+    assert_eq!(seen, [true; 2]);
 
     lan.revoke(&lan.status().devices[0].0).unwrap();
     assert_eq!(call().unwrap().0, 401);

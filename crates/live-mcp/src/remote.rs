@@ -9,7 +9,7 @@ pub struct EngineSource(pub Arc<Engine>);
 
 impl Source for EngineSource {
     fn session(&self) -> Box<dyn Session> {
-        Box::new(EngineSession { engine: self.0.clone(), watch: self.0.watch_program(), seen: 0, pc: PcSampler::default() })
+        Box::new(EngineSession { engine: self.0.clone(), watch: self.0.watch_program(), seen: 0, seen_edit: 0, pc: PcSampler::default() })
     }
 }
 
@@ -17,17 +17,24 @@ struct EngineSession {
     engine: Arc<Engine>,
     watch: ProgramWatch,
     seen: u64,
+    seen_edit: u64,
     pc: PcSampler,
 }
 
 impl Session for EngineSession {
-    fn preview(&mut self, max_width: u32, fps: u32) {
-        self.watch.set(max_width, fps);
+    fn preview(&mut self, max_width: u32, fps: u32, edit: bool) {
+        self.watch.set(max_width, fps, edit);
     }
 
     fn frame(&mut self) -> Option<Arc<PreviewFrame>> {
         let frame = self.watch.newer(self.seen)?;
         self.seen = frame.seq;
+        Some(frame)
+    }
+
+    fn edit_frame(&mut self) -> Option<Arc<PreviewFrame>> {
+        let frame = self.watch.newer_edit(self.seen_edit)?;
+        self.seen_edit = frame.seq;
         Some(frame)
     }
 

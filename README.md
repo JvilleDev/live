@@ -76,6 +76,12 @@ to port 47800) keeps working and does not need it.
 A paired device can do everything an agent can (see the picture, change scenes, sound and output)
 and also watch the live view below.
 
+### Studio mode
+
+`/mcp` has `set_studio_mode {enabled}`, `select_preview_scene {scene_id}` and `studio_transition {}`
+(the last two fail while studio mode is off). `set_active_scene` still cuts straight to air. In
+`get_state`, `scenes[].active` marks the scene on air and `edit_scene_id` the one being edited.
+
 ### Live view: `/ws`
 
 A WebSocket at `wss://<ip>:47802/ws` (and `ws://127.0.0.1:47800/ws` over the cable, with the token in
@@ -84,12 +90,14 @@ of the MCP tools. Up to four network views at once (`409` beyond that); a remove
 turned off, closes its view.
 
 The client sends text: `{"type":"preview","max_width":640,"fps":8}`. Width is limited to 160..960 and
-`fps` to 15; `fps` 0 stops. Live renders these pictures only while somebody asks, also while its
+`fps` to 15; `fps` 0 stops. With `"edit":true` every binary message starts with one byte, `0` for
+what is on air and `1` for the scene being edited (sent only in studio mode), followed by the JPEG;
+without it they are bare JPEGs. Live renders these pictures only while somebody asks, also while its
 window is minimized. A slow client gets fewer pictures.
 
 Live sends:
 
-- binary: one JPEG of what is on air.
+- binary: one JPEG of what is on air (or of the edited scene, see `edit`).
 - every second: `{"type":"stats","pc":{"cpu_pct","ram_used_mb","ram_total_mb","gpu_pct"},`
   `"live":{"cpu_pct","ram_mb","render_fps","dropped_encoder"},`
   `"stream":{"kbps","fps","dropped_network","viewers"}}`. `pc` is the whole computer (`gpu_pct` is its
