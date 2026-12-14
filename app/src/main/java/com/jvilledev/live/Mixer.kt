@@ -46,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
@@ -75,37 +76,42 @@ fun meterMillis(shown: Float, target: Float): Int =
     if (target >= shown) 60 else ((shown - target) / FALL_DB_PER_S * 1000).roundToInt()
 
 @Composable
-fun AudioTab(state: StudioState, model: RemoteViewModel) {
+fun AudioTab(state: StudioState, model: RemoteViewModel, inset: Dp = 12.dp) {
     if (state.channels.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No audio channels.", color = Muted) }
         return
     }
-    Row(
-        Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        state.channels.forEach { channel -> Strip(channel, model) }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // Narrower in a small column, so four channels fit without scrolling.
+        val count = state.channels.size
+        val width = ((maxWidth - inset * 2 - 8.dp * (count - 1)) / count).coerceIn(66.dp, 82.dp)
+        Row(
+            Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(horizontal = inset, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            state.channels.forEach { channel -> Strip(channel, model, width) }
+        }
     }
 }
 
 @Composable
-private fun Strip(channel: Channel, model: RemoteViewModel) {
+private fun Strip(channel: Channel, model: RemoteViewModel, width: Dp) {
     // Shows the finger's value until the desktop reports a new one, or refuses it.
     var dragged by remember(channel.name, channel.gain, model.actionError) { mutableStateOf<Float?>(null) }
     val db = dragged ?: gainToDb(channel.gain)
 
     Column(
-        Modifier.width(82.dp).fillMaxHeight().background(Raised, RoundedCornerShape(16.dp)).padding(vertical = 10.dp),
+        Modifier.width(width).fillMaxHeight().background(Raised, RoundedCornerShape(16.dp)).padding(vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
             channel.name,
             color = if (channel.error != null) Warning else Bright,
-            fontSize = 13.sp,
+            fontSize = if (width < 76.dp) 11.sp else 13.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
-            modifier = Modifier.padding(horizontal = 6.dp),
+            modifier = Modifier.padding(horizontal = 3.dp),
         )
         Text(
             if (db <= FLOOR_DB) "-∞" else String.format(Locale.US, "%+d dB", db.roundToInt()),
@@ -131,7 +137,7 @@ private fun Strip(channel: Channel, model: RemoteViewModel) {
         }
         Box(
             Modifier
-                .size(56.dp, 44.dp)
+                .size(56.dp, 48.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(if (channel.muted) AccentStrong else Track)
                 .clickable(role = Role.Switch) { model.setMuted(channel.name, !channel.muted) }

@@ -24,12 +24,13 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** What is in the scene on air, or in the previewed one in studio mode, front to back. */
 @Composable
-fun SourcesTab(state: StudioState, model: RemoteViewModel) {
+fun SourcesTab(state: StudioState, model: RemoteViewModel, inset: Dp = 16.dp) {
     val scene = state.workingScene
     if (scene == null || scene.sources.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("This scene has no sources.", color = Muted) }
@@ -37,7 +38,7 @@ fun SourcesTab(state: StudioState, model: RemoteViewModel) {
     }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = inset, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item { Text(scene.name, color = Muted, fontSize = 12.sp) }

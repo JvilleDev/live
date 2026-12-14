@@ -8,11 +8,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -77,11 +72,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
 
-private enum class Tab(val title: String, val icon: ImageVector) {
+enum class Tab(val title: String, val icon: ImageVector) {
     Scenes("Scenes", Icons.grid),
     Sources("Sources", Icons.layers),
     Audio("Audio", Icons.faders),
@@ -125,26 +121,16 @@ private fun Deck(state: StudioState, model: RemoteViewModel) {
     // The question is void once the stream has changed by other means.
     var askedWhileStreaming by rememberSaveable { mutableStateOf(state.streaming) }
     val feed = model.feed
+
     val askToStream = {
         askedWhileStreaming = state.streaming
         confirming = true
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        if (maxWidth > maxHeight) {
-            // On its side: what is watched on the left, what is touched on the right.
-            Row(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
-                Column(Modifier.weight(1.1f).navigationBarsPadding()) {
-                    Preview(state, feed, Modifier.weight(1f), wide = true)
-                    HealthStrip(state, feed.stats)
-                    Problem(state)
-                    StreamActions(state, model, askToStream)
-                }
-                Column(Modifier.weight(1f)) {
-                    Box(Modifier.weight(1f).statusBarsPadding()) { TabContent(tab, state, model) }
-                    NavigationBar(tab) { tab = it }
-                }
-            }
+        val wide = maxWidth > maxHeight
+        if (wide) {
+            LandscapeDeck(state, model, tab, { tab = it }, askToStream)
         } else {
             Column(Modifier.fillMaxSize()) {
                 Preview(state, feed)
@@ -157,27 +143,30 @@ private fun Deck(state: StudioState, model: RemoteViewModel) {
                 NavigationBar(tab) { tab = it }
             }
         }
-    }
 
-    if (confirming && askedWhileStreaming == state.streaming) {
-        ConfirmSheet(state, onConfirm = { model.setStreaming(!state.streaming) }) { confirming = false }
+        if (confirming && askedWhileStreaming == state.streaming) {
+            val confirm = { model.setStreaming(!state.streaming) }
+            val close = { confirming = false }
+            if (wide) ConfirmDialog(state, confirm, close) else ConfirmSheet(state, confirm, close)
+        }
     }
 }
 
+/** The tab's content; [inset] is its margin at the sides, where the default is not wanted. */
 @Composable
-private fun TabContent(tab: Tab, state: StudioState, model: RemoteViewModel) {
+internal fun TabContent(tab: Tab, state: StudioState, model: RemoteViewModel, inset: Dp? = null) {
     when (tab) {
         Tab.Scenes -> ScenesTab(state, model)
-        Tab.Sources -> SourcesTab(state, model)
-        Tab.Audio -> AudioTab(state, model)
-        Tab.Chat -> Chat(model.feed)
-        Tab.Stats -> StatsTab(state, model.feed)
+        Tab.Sources -> SourcesTab(state, model, inset ?: 16.dp)
+        Tab.Audio -> AudioTab(state, model, inset ?: 12.dp)
+        Tab.Chat -> Chat(model.feed, inset ?: 20.dp)
+        Tab.Stats -> StatsTab(state, model.feed, inset ?: 20.dp)
     }
 }
 
 /** What is wrong right now, if anything. */
 @Composable
-private fun Problem(state: StudioState) {
+internal fun Problem(state: StudioState, inset: Dp = 20.dp) {
     val problem = state.streamState.takeIf { it.startsWith("error") }
         ?: state.error
         ?: state.destinations.filter { state.streaming && it.state != "live" }
@@ -190,27 +179,35 @@ private fun Problem(state: StudioState) {
             fontSize = 13.sp,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = inset, vertical = 6.dp),
         )
     }
 }
 
-/** As tall as its pictures ask for, or with [wide] whatever room [modifier] leaves it. */
+internal fun confirmTitle(state: StudioState) = if (state.streaming) "Stop the stream?" else "Go live?"
+
+internal fun confirmText(state: StudioState): String {
+    val names = state.destinations.map { it.name }
+    return when {
+        !state.streaming -> "Every destination turned on in Live will start."
+        names.isEmpty() -> "The stream will end."
+        else -> "${names.joinToString()} will go offline."
+    }
+}
+
 @Composable
-private fun Preview(state: StudioState, feed: Feed, modifier: Modifier = Modifier, wide: Boolean = false) {
-    val area = modifier.fillMaxWidth().background(Color.Black).statusBarsPadding()
+private fun Preview(state: StudioState, feed: Feed) {
     if (state.studioMode && state.studioReady) {
         Row(
-            area,
+            Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding(),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically,
         ) {
             StudioPicture(feed.nextFrame, "Preview", Warning, Modifier.weight(1f))
             StudioPicture(feed.frame, if (state.streaming) "Live" else "Program", Accent, Modifier.weight(1f))
         }
         return
     }
-    Box(if (wide) area else area.aspectRatio(16f / 9f)) {
+    Box(Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding().aspectRatio(16f / 9f)) {
         val frame = feed.frame
         if (frame != null) {
             Image(frame, "Stream preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
@@ -250,7 +247,7 @@ private fun StudioPicture(frame: ImageBitmap?, label: String, color: Color, modi
 }
 
 @Composable
-private fun Badge(text: String, color: Color = Color(0xB3000000), mono: Boolean = false) {
+internal fun Badge(text: String, color: Color = Color(0xB3000000), mono: Boolean = false) {
     Text(
         text,
         color = Color.White,
@@ -268,11 +265,11 @@ private fun whole(value: Double?) = value?.let { String.format(Locale.US, "%.0f"
 private fun percent(value: Double?) = whole(value)?.let { "$it%" }
 
 @Composable
-private fun HealthStrip(state: StudioState, stats: Stats?) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)) {
+internal fun HealthStrip(state: StudioState, stats: Stats?, inset: Dp = 20.dp, gap: Dp = 10.dp) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = gap)) {
         // Off air there is no output to report, so the room goes to the PC.
         if (state.streaming) {
-            Figure("Bitrate", bitrate(stats?.kbps))
+            Figure("Bitrate", bitrate(stats?.kbps), 1.35f)
             Figure("FPS", whole(stats?.fps))
             Figure("Dropped", stats?.droppedNetwork?.toString())
             Figure("PC CPU", percent(stats?.pcCpu))
@@ -287,8 +284,8 @@ private fun HealthStrip(state: StudioState, stats: Stats?) {
 }
 
 @Composable
-private fun androidx.compose.foundation.layout.RowScope.Figure(name: String, value: String?) {
-    Column(Modifier.weight(1f)) {
+private fun androidx.compose.foundation.layout.RowScope.Figure(name: String, value: String?, share: Float = 1f) {
+    Column(Modifier.weight(share)) {
         Text(name, color = Muted, fontSize = 11.sp)
         Text(value ?: "—", color = Bright, fontSize = 14.sp, fontFamily = Mono, maxLines = 1)
     }
@@ -366,7 +363,7 @@ private fun StreamActions(state: StudioState, model: RemoteViewModel, onStream: 
 }
 
 @Composable
-private fun Chat(feed: Feed) {
+private fun Chat(feed: Feed, inset: Dp = 20.dp) {
     val lines = feed.chat
     if (lines.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
@@ -391,7 +388,7 @@ private fun Chat(feed: Feed) {
         state = list,
         modifier = Modifier.fillMaxSize(),
         reverseLayout = true,
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+        contentPadding = PaddingValues(horizontal = inset, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(lines.asReversed(), key = { it.id }) { line ->
@@ -420,9 +417,9 @@ private fun authorColor(hex: String?): Color {
 }
 
 @Composable
-private fun StatsTab(state: StudioState, feed: Feed) {
+private fun StatsTab(state: StudioState, feed: Feed, inset: Dp = 20.dp) {
     val stats = feed.stats
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = inset, vertical = 8.dp)) {
         feed.problem?.let { Text(it, color = Warning, fontSize = 13.sp) }
         SectionLabel("PC")
         Meter("CPU", percent(stats?.pcCpu), stats?.pcCpu?.div(100))
@@ -507,11 +504,11 @@ private fun SectionLabel(text: String) {
 }
 
 @Composable
-private fun SceneTile(scene: Scene, next: Boolean, onClick: () -> Unit) {
+internal fun SceneTile(scene: Scene, next: Boolean, height: Dp = 64.dp, onClick: () -> Unit) {
     val shape = RoundedCornerShape(16.dp)
     Box(
         Modifier
-            .height(64.dp)
+            .height(height)
             .clip(shape)
             .background(if (scene.active) Selected else Raised)
             .border(2.dp, if (next) Warning else if (scene.active) Accent else Raised, shape)
@@ -534,12 +531,12 @@ private fun SceneTile(scene: Scene, next: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun RecordButton(recording: Boolean, onClick: () -> Unit) {
+internal fun RecordButton(recording: Boolean, color: Color = Raised, onClick: () -> Unit) {
     Box(
         Modifier
             .size(56.dp)
             .clip(CircleShape)
-            .background(Raised)
+            .background(color)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = if (recording) "Stop recording" else "Record" },
         contentAlignment = Alignment.Center,
@@ -565,31 +562,15 @@ private fun Sheet(onClose: () -> Unit, content: @Composable ColumnScope.() -> Un
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = Raised,
     ) {
-        Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 28.dp, end = 28.dp, bottom = 24.dp),
-            content = content,
-        )
+        Column(Modifier.fillMaxWidth().padding(start = 28.dp, end = 28.dp, bottom = 24.dp), content = content)
     }
 }
 
 @Composable
 private fun ConfirmSheet(state: StudioState, onConfirm: () -> Unit, onClose: () -> Unit) {
-    val names = state.destinations.map { it.name }
     Sheet(onClose) {
-        Text(
-            if (state.streaming) "Stop the stream?" else "Go live?",
-            color = Bright,
-            fontSize = 28.sp,
-            fontWeight = FontWeight.Medium,
-        )
-        Text(
-            when {
-                !state.streaming -> "Every destination turned on in Live will start."
-                names.isEmpty() -> "The stream will end."
-                else -> "${names.joinToString()} will go offline."
-            },
-            modifier = Modifier.padding(top = 12.dp),
-        )
+        Text(confirmTitle(state), color = Bright, fontSize = 28.sp, fontWeight = FontWeight.Medium)
+        Text(confirmText(state), modifier = Modifier.padding(top = 12.dp))
         BigButton(if (state.streaming) "Stop stream" else "Go live", Modifier.fillMaxWidth().padding(top = 32.dp)) {
             onConfirm()
             onClose()
