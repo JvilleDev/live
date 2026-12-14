@@ -89,8 +89,8 @@ A WebSocket at `wss://<ip>:47802/ws` (and `ws://127.0.0.1:47800/ws` over the cab
 of the MCP tools. Up to four network views at once (`409` beyond that); a removed device, or access
 turned off, closes its view.
 
-The client sends text: `{"type":"preview","max_width":640,"fps":8}`. Width is limited to 160..960 and
-`fps` to 30; `fps` 0 stops. With `"edit":true` every binary message starts with one byte, `0` for
+The client sends text: `{"type":"preview","fps":8}`. `fps` is limited to 30; `fps` 0 stops. Pictures are
+as tall as the PC's preview (360p, 720p or 1080p, in the canvas's shape), also after it is changed. With `"edit":true` every binary message starts with one byte, `0` for
 what is on air and `1` for the scene being edited (sent only in studio mode, and after choosing a
 scene only once its sources have a picture, at most 2 s later), followed by the JPEG;
 without it they are bare JPEGs. Live renders these pictures only while somebody asks, also while its

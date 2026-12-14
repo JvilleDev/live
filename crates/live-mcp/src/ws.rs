@@ -3,7 +3,7 @@
 //! Kept apart from the MCP tools on purpose: agents do not get any of this.
 
 use crate::http;
-use live_engine::{ChatMessage, Metric, Metrics, PcStats, PreviewFrame, REMOTE_MAX_FPS, REMOTE_MAX_WIDTH};
+use live_engine::{ChatMessage, Metric, Metrics, PcStats, PreviewFrame, REMOTE_MAX_FPS};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
@@ -38,7 +38,7 @@ pub trait Source: Send + Sync {
 /// One connection's view; dropping it stops whatever it asked for.
 pub trait Session {
     /// Ask for pictures; `fps` 0 stops them, `edit` adds the edited scene in studio mode.
-    fn preview(&mut self, max_width: u32, fps: u32, edit: bool);
+    fn preview(&mut self, fps: u32, edit: bool);
     /// A picture of the program not handed out yet.
     fn frame(&mut self) -> Option<Arc<PreviewFrame>>;
     /// The same of the edited scene.
@@ -61,15 +61,15 @@ pub fn upgrade_key(request: &http::Request) -> Option<&str> {
 const PROGRAM: u8 = 0;
 const EDITED: u8 = 1;
 
-/// `{"type":"preview","max_width":640,"fps":8,"edit":true}`, within the limits.
-fn preview_request(text: &str) -> Option<(u32, u32, bool)> {
+/// `{"type":"preview","fps":8,"edit":true}`, within the limits. The size is not the client's to ask
+/// (older apps send `max_width`): pictures are as large as the PC's preview.
+fn preview_request(text: &str) -> Option<(u32, bool)> {
     let message: Value = serde_json::from_str(text).ok()?;
     if message["type"] != "preview" {
         return None;
     }
     let fps = message["fps"].as_f64()?.clamp(0.0, REMOTE_MAX_FPS as f64) as u32;
-    let width = message["max_width"].as_f64().unwrap_or(640.0).clamp(160.0, REMOTE_MAX_WIDTH as f64) as u32;
-    Some((width, fps, message["edit"].as_bool().unwrap_or(false)))
+    Some((fps, message["edit"].as_bool().unwrap_or(false)))
 }
 
 /// How fast one connection takes pictures. Each is followed by a ping; the answer says the client
@@ -133,14 +133,9 @@ impl Flow {
     }
 }
 
-fn jpeg(frame: &PreviewFrame, max_width: u32, quality: u8) -> Option<Vec<u8>> {
+fn jpeg(frame: &PreviewFrame, quality: u8) -> Option<Vec<u8>> {
     let rgb = frame.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
-    let mut picture = image::RgbImage::from_raw(frame.width, frame.height, rgb)?;
-    // Another viewer asked for wider pictures than this one.
-    if frame.width > max_width {
-        let height = (frame.height as u64 * max_width as u64 / frame.width as u64).max(1) as u32;
-        picture = image::imageops::resize(&picture, max_width, height, image::imageops::FilterType::Triangle);
-    }
+    let picture = image::RgbImage::from_raw(frame.width, frame.height, rgb)?;
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode_image(&picture).ok()?;
     Some(out)
@@ -190,7 +185,7 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
     let mut socket = WebSocket::from_raw_socket(stream, Role::Server, Some(config));
     let send = |socket: &mut WebSocket<S>, message: Message| socket.send(message).map_err(io::Error::other);
 
-    let (mut max_width, mut fps, mut edit) = (0, 0, false);
+    let (mut fps, mut edit) = (0, false);
     let now = Instant::now();
     let (mut check_due, mut stats_due, mut chat_due) = (now, now, now);
     // The program's picture and the edited scene's.
@@ -201,8 +196,8 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
         match socket.read() {
             Ok(Message::Text(text)) => {
                 if let Some(asked) = preview_request(text.as_str()) {
-                    (max_width, fps, edit) = asked;
-                    session.preview(max_width, fps, edit);
+                    (fps, edit) = asked;
+                    session.preview(fps, edit);
                 }
             }
             Ok(Message::Pong(data)) => {
@@ -231,7 +226,7 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
             }
             // Only ever the newest picture: a slow client gets fewer, not later ones.
             let frame = if which == EDITED { session.edit_frame() } else { session.frame() };
-            if let Some(mut picture) = frame.and_then(|frame| jpeg(&frame, max_width, flow.quality)) {
+            if let Some(mut picture) = frame.and_then(|frame| jpeg(&frame, flow.quality)) {
                 if edit {
                     picture.insert(0, which);
                 }
@@ -268,20 +263,19 @@ mod tests {
 
     #[test]
     fn preview_is_limited() {
-        assert_eq!(preview_request(r#"{"type":"preview","max_width":640,"fps":8}"#), Some((640, 8, false)));
-        assert_eq!(preview_request(r#"{"type":"preview","max_width":99999,"fps":240}"#), Some((960, 30, false)));
-        assert_eq!(preview_request(r#"{"type":"preview","fps":0}"#), Some((640, 0, false)));
-        assert_eq!(preview_request(r#"{"type":"preview","fps":5,"edit":true}"#), Some((640, 5, true)));
+        assert_eq!(preview_request(r#"{"type":"preview","max_width":640,"fps":8}"#), Some((8, false)));
+        assert_eq!(preview_request(r#"{"type":"preview","fps":240}"#), Some((30, false)));
+        assert_eq!(preview_request(r#"{"type":"preview","fps":0}"#), Some((0, false)));
+        assert_eq!(preview_request(r#"{"type":"preview","fps":5,"edit":true}"#), Some((5, true)));
         assert_eq!(preview_request(r#"{"type":"other","fps":5}"#), None);
         assert_eq!(preview_request("not json"), None);
     }
 
     #[test]
-    fn pictures_are_jpeg_no_wider_than_asked() {
-        let frame = PreviewFrame { width: 320, height: 180, bgra: vec![128; 320 * 180 * 4], seq: 1, items: Vec::new() };
-        let decoded = |max| image::load_from_memory(&jpeg(&frame, max, 70).unwrap()).unwrap();
-        assert_eq!((decoded(960).width(), decoded(960).height()), (320, 180));
-        assert_eq!((decoded(160).width(), decoded(160).height()), (160, 90));
+    fn pictures_are_jpeg_of_the_frame_size() {
+        let frame = PreviewFrame { width: 1280, height: 720, bgra: vec![128; 1280 * 720 * 4], seq: 1, items: Vec::new() };
+        let decoded = image::load_from_memory(&jpeg(&frame, 70).unwrap()).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1280, 720));
     }
 
     #[test]

@@ -22,8 +22,8 @@ struct EngineSession {
 }
 
 impl Session for EngineSession {
-    fn preview(&mut self, max_width: u32, fps: u32, edit: bool) {
-        self.watch.set(max_width, fps, edit);
+    fn preview(&mut self, fps: u32, edit: bool) {
+        self.watch.set(fps, edit);
     }
 
     fn frame(&mut self) -> Option<Arc<PreviewFrame>> {

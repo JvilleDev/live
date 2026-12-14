@@ -16,7 +16,7 @@ pub mod platforms;
 pub use destinations::{Destination, Service};
 mod engine;
 mod feed;
-pub use feed::{MAX_FPS as REMOTE_MAX_FPS, MAX_WIDTH as REMOTE_MAX_WIDTH, ProgramWatch};
+pub use feed::{MAX_FPS as REMOTE_MAX_FPS, ProgramWatch};
 mod pcmetrics;
 pub use pcmetrics::{PcSampler, PcStats};
 pub mod fonts;
