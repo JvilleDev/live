@@ -72,7 +72,7 @@ impl ws::Source for Still {
 }
 
 impl ws::Session for Still {
-    fn preview(&mut self, _: u32, _: u32, _: bool) {}
+    fn preview(&mut self, _: u32, _: bool) {}
 
     fn frame(&mut self) -> Option<Arc<PreviewFrame>> {
         Some(Arc::new(PreviewFrame { width: 4, height: 4, bgra: vec![0; 64], seq: 1, items: Vec::new() }))
@@ -84,6 +84,10 @@ impl ws::Session for Still {
 
     fn stats(&mut self) -> Value {
         json!({ "type": "stats" })
+    }
+
+    fn audio(&mut self) -> Value {
+        json!({ "type": "audio", "channels": [] })
     }
 
     fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>) {

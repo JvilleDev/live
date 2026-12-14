@@ -22,8 +22,8 @@ struct EngineSession {
 }
 
 impl Session for EngineSession {
-    fn preview(&mut self, max_width: u32, fps: u32, edit: bool) {
-        self.watch.set(max_width, fps, edit);
+    fn preview(&mut self, fps: u32, edit: bool) {
+        self.watch.set(fps, edit);
     }
 
     fn frame(&mut self) -> Option<Arc<PreviewFrame>> {
@@ -42,6 +42,10 @@ impl Session for EngineSession {
         let snapshot = self.engine.snapshot();
         let viewers = self.engine.twitch().state().channel.as_ref().and_then(|c| c.viewers);
         ws::stats_message(&self.pc.sample(), &snapshot.metrics, viewers)
+    }
+
+    fn audio(&mut self) -> Value {
+        ws::audio_message(&self.engine.snapshot().audio)
     }
 
     fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>) {

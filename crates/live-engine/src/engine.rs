@@ -28,6 +28,13 @@ fn preview_size(height: u32) -> (u32, u32) {
     let height = height.clamp(360, 1080);
     ((height * 16 / 9) & !1, height & !1)
 }
+
+/// Size of the pictures for remote viewers: as tall as the preview, in the canvas's shape.
+fn remote_size(preview_height: u32, canvas: (u32, u32)) -> (u32, u32) {
+    let height = preview_size(preview_height).1;
+    (((height as u64 * canvas.0 as u64 / canvas.1 as u64) as u32).max(2) & !1, height)
+}
+
 /// Apply a change the engine itself makes to the document.
 fn edit_document(studio: &Mutex<Studio>, change: impl FnOnce(&mut Studio) -> Result<(), String>) {
     let mut current = studio.lock().unwrap();
@@ -701,10 +708,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
 
         // ---- pictures for remote viewers, only while somebody asks
         let wanted = feed.wanted();
-        let remote_size = wanted.map(|w| {
-            let width = w.width.min(canvas.0) & !1;
-            (width, ((width as u64 * canvas.1 as u64 / canvas.0 as u64) as u32).max(2) & !1)
-        });
+        // Read from the document every tick, so a viewer follows a change of the preview's quality.
+        let remote_size = wanted.map(|_| remote_size(doc.preview_height, canvas));
         // The edited scene has a picture of its own only in studio mode.
         let edit_size = remote_size.filter(|_| editing.is_some() && wanted.is_some_and(|w| w.edit));
         if editing.is_none() {
@@ -859,4 +864,19 @@ fn ensure_encoder(enc: &mut Option<VideoEncoder>, d3d: &D3dContext, cfg: &VideoO
 
 fn list_windows() -> Vec<WindowEntry> {
     enumerate_windows().into_iter().filter(|w| !live_capture::is_noise(w)).map(|w| WindowEntry { hwnd: w.hwnd, title: w.title, exe: w.exe }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_pictures_are_as_tall_as_the_preview() {
+        for height in [360, 720, 1080] {
+            assert_eq!(remote_size(height, (1920, 1080)), preview_size(height));
+        }
+        // Not limited by the canvas, as the preview is not.
+        assert_eq!(remote_size(1080, (1280, 720)), (1920, 1080));
+        assert_eq!(remote_size(720, (1080, 1920)), (404, 720));
+    }
 }
