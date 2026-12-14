@@ -26,7 +26,7 @@ Chat moderation bot for one Twitch channel. It only makes outgoing connections.
 ## Going live
 
 The bot announces it in the chat (channel, a random greeting for the morning, afternoon or night,
-title, category and link, one message each) and, with `DISCORD_LIVE_WEBHOOK`, in Discord too.
+title, category and link, in a single message) and, with `DISCORD_LIVE_WEBHOOK`, in Discord too.
 Coming back within 15 minutes of a cut
 is not announced, and `!bot off` silences it. Texts, mention and time zone are under `[stream]`
 in `config.toml`.

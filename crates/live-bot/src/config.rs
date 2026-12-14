@@ -52,7 +52,7 @@ pub struct Stream {
 impl Default for Stream {
     fn default() -> Self {
         Self {
-            chat: "🔴 {CHANNEL} ESTÁ EN DIRECTO\n{greeting} 🫡\n🎮 {title}\n📂 {category}\n🔗 {url}".into(),
+            chat: "🔴 {CHANNEL} ESTÁ EN DIRECTO · {greeting} 🫡 · 🎮 {title} · 📂 {category} · 🔗 {url}".into(),
             morning: [
                 "Gud mornin, genteee. Ya prendimos stream. ¿Quién anda despierto a estas horas?",
                 "Jelou, madrugadores. Se prendió esta vuelta.",
@@ -155,12 +155,12 @@ shield_mode = false
 slow_mode_seconds = 30
 followers_only_minutes = 10
 
-# Announcement when you go live. Each line of `chat` is sent as its own message.
+# Announcement when you go live. Each line of `chat` is sent as its own message, so keep it to one.
 # {greeting} is one of the phrases below, at random: morning (5-12), afternoon (12-19) or night.
 # {title}, {category}, {channel}, {CHANNEL} and {url} are filled in too.
 # An empty text turns that announcement off. Discord needs the DISCORD_LIVE_WEBHOOK variable.
 [stream]
-chat = "🔴 {CHANNEL} ESTÁ EN DIRECTO\n{greeting} 🫡\n🎮 {title}\n📂 {category}\n🔗 {url}"
+chat = "🔴 {CHANNEL} ESTÁ EN DIRECTO · {greeting} 🫡 · 🎮 {title} · 📂 {category} · 🔗 {url}"
 morning = [
     "Gud mornin, genteee. Ya prendimos stream. ¿Quién anda despierto a estas horas?",
     "Jelou, madrugadores. Se prendió esta vuelta.",

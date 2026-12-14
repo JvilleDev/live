@@ -109,19 +109,16 @@ mod tests {
         let s = config::Stream::default();
         // 09:05 for the streamer.
         let lines = chat(&s, &info("Rankeds {greeting}"), 1);
-        assert_eq!(lines, [
-            "🔴 ANN ESTÁ EN DIRECTO",
-            "Jelou, madrugadores. Se prendió esta vuelta. 🫡",
-            "🎮 Rankeds {greeting}",
-            "📂 Valorant",
-            "🔗 https://twitch.tv/ann",
-        ]);
+        assert_eq!(
+            lines,
+            ["🔴 ANN ESTÁ EN DIRECTO · Jelou, madrugadores. Se prendió esta vuelta. 🫡 · 🎮 Rankeds {greeting} · 📂 Valorant · 🔗 https://twitch.tv/ann"]
+        );
         for (hours, greeting) in [(6, "Wenas, wenas"), (12, "Wenas, gente"), (18, "Wenas, gente")] {
             let later = Info { started: info("").started + hours * 3600, ..info("x") };
             let pick = if hours == 6 { 1 } else { 2 };
-            assert!(chat(&s, &later, pick)[1].starts_with(greeting), "{hours}");
+            assert!(chat(&s, &later, pick)[0].contains(greeting), "{hours}");
         }
-        assert!(chat(&s, &info(""), u64::MAX)[2].contains("sin título"));
+        assert!(chat(&s, &info(""), u64::MAX)[0].contains("sin título"));
         let body = discord(&s, &info("hola")).unwrap();
         assert!(body["content"].as_str().unwrap().contains("<t:1797257100:t>"));
         assert!(body["content"].as_str().unwrap().contains("https://twitch.tv/ann"));
