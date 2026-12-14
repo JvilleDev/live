@@ -271,7 +271,7 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
         }
         "set_profile" => {
             if !engine.studio().allow_agent_stream_control {
-                return Err("the user has not allowed agents to control the stream (Stream panel > Allow agent to go live)".into());
+                return Err("the user has not allowed agents to control the stream (on the PC: Settings > General > Agent (MCP) > May start and stop the stream)".into());
             }
             let s = engine.snapshot();
             if s.recording.is_some() || !matches!(s.stream, StreamState::Idle | StreamState::Error(_)) {
@@ -292,7 +292,7 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
         }
         "set_channel_info" => {
             if !engine.studio().allow_agent_stream_control {
-                return Err("the user has not allowed agents to control the stream (Stream panel > Allow agent to go live)".into());
+                return Err("the user has not allowed agents to control the stream (on the PC: Settings > General > Agent (MCP) > May start and stop the stream)".into());
             }
             if !matches!(engine.twitch().state().login, Login::SignedIn(_)) {
                 return Err("the user has not connected Twitch".into());
@@ -509,7 +509,7 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
         }
         "start_stream" => {
             if !engine.studio().allow_agent_stream_control {
-                return Err("the user has not allowed agents to start streams (Stream panel > Allow agent to go live)".into());
+                return Err("the user has not allowed agents to start streams (on the PC: Settings > General > Agent (MCP) > May start and stop the stream)".into());
             }
             let targets = engine.stream_targets()?;
             engine.send(Command::StartStream { targets });

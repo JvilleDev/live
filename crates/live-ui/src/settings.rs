@@ -781,7 +781,7 @@ impl SettingsDialog {
             card("Scenes", transition),
             card("Agent (MCP)", vec![
                 setting("Address", MCP_URL.get().cloned().unwrap_or_else(|| "Not running".into()), copy),
-                setting("May start and stop the stream", "", allow),
+                setting("May start and stop the stream", "For agents and paired phones.", allow),
             ]),
             card("Library", vec![setting("Scene collections, profiles and OBS import", "", library)]),
         ];

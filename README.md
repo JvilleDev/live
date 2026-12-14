@@ -57,7 +57,7 @@ The running app serves MCP over HTTP on `http://127.0.0.1:47800/mcp` (`LIVE_MCP_
 
 Tools: `get_state`, `list_windows`, `screenshot`, `create_scene`, `set_active_scene`, `remove_scene`, `add_source` (window, image, color), `update_item`, `reorder_item`, `remove_item`, `set_audio`, `set_video_config`, `start_stream`, `stop_stream`.
 
-Security: this endpoint is loopback only (the network access below is a separate one), bearer token in `%APPDATA%\Live\mcp.json`, browser origins rejected, the stream key is never returned. `start_stream` is refused unless you switch on "Agent (MCP) may go live" in the Stream panel.
+Security: this endpoint is loopback only (the network access below is a separate one), bearer token in `%APPDATA%\Live\mcp.json`, browser origins rejected, the stream key is never returned. `start_stream` is refused unless you switch on **Settings > General > Agent (MCP) > May start and stop the stream**.
 
 ## Remote control from the local network
 
