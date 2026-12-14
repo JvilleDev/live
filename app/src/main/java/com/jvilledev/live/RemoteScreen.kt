@@ -195,21 +195,17 @@ internal fun confirmText(state: StudioState): String {
     }
 }
 
+/** The same size with or without studio mode, so that turning it on moves nothing underneath. */
 @Composable
 private fun Preview(state: StudioState, feed: Feed) {
-    if (state.studioMode && state.studioReady) {
-        Row(
-            Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding(),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            StudioPicture(feed.nextFrame, "Preview", Warning, Modifier.weight(1f))
-            StudioPicture(feed.frame, if (state.streaming) "Live" else "Program", Accent, Modifier.weight(1f))
-        }
-        return
-    }
     Box(Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding().aspectRatio(16f / 9f)) {
         val frame = feed.frame
-        if (frame != null) {
+        if (state.studioMode && state.studioReady) {
+            Row(Modifier.align(Alignment.Center), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                StudioPicture(feed.nextFrame, "Preview", Warning, Modifier.weight(1f))
+                StudioPicture(frame, "Program", Accent, Modifier.weight(1f))
+            }
+        } else if (frame != null) {
             Image(frame, "Stream preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
         } else {
             Text(

@@ -177,38 +177,7 @@ private fun Stage(state: StudioState, model: RemoteViewModel, modifier: Modifier
         // Short screens give up some of the picture rather than the scenes.
         val tallest = (maxHeight - SceneRows).coerceAtLeast(96.dp)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (studio) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StudioShot(feed.nextFrame, "Preview", Warning, Modifier.weight(1f))
-                    StudioShot(feed.frame, if (state.streaming) "Live" else "Program", Accent, Modifier.weight(1f)) {
-                        Box(Modifier.align(Alignment.BottomStart).padding(6.dp)) { AirBadges(state, withState = false) }
-                        Viewers(feed, Modifier.align(Alignment.BottomEnd).padding(6.dp))
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        Modifier.height(48.dp).background(Raised, RoundedCornerShape(14.dp)).padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text("Studio", color = Bright, fontSize = 14.sp)
-                        Switch(
-                            checked = true,
-                            onCheckedChange = model::setStudioMode,
-                            colors = SwitchDefaults.colors(checkedTrackColor = AccentStrong, checkedThumbColor = Color.White),
-                            modifier = Modifier.semantics { contentDescription = "Studio mode" },
-                        )
-                    }
-                    Button(
-                        onClick = model::transition,
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentStrong, contentColor = Color.White),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f).height(48.dp),
-                    ) { Text("Transition", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
-                }
-            } else {
-                Program(state, feed, model::setStudioMode, Modifier.fillMaxWidth().heightIn(max = tallest))
-            }
+            Screen(state, model, Modifier.fillMaxWidth().heightIn(max = tallest))
             LazyVerticalGrid(
                 columns = GridCells.Fixed(4),
                 modifier = Modifier.weight(1f),
@@ -225,11 +194,24 @@ private fun Stage(state: StudioState, model: RemoteViewModel, modifier: Modifier
     }
 }
 
+/**
+ * The picture, or in studio mode the two of them and the button between them. One size for both, and
+ * the badges and the switch stay where they are, so that turning it on moves nothing else.
+ */
 @Composable
-private fun Program(state: StudioState, feed: Feed, onStudio: (Boolean) -> Unit, modifier: Modifier) {
+private fun Screen(state: StudioState, model: RemoteViewModel, modifier: Modifier) {
+    val studio = state.studioMode && state.studioReady
+    val feed = model.feed
     Box(modifier.aspectRatio(16f / 9f).clip(RoundedCornerShape(14.dp)).background(Color.Black)) {
         val frame = feed.frame
-        if (frame != null) {
+        if (studio) {
+            Box(Modifier.fillMaxSize().padding(start = 8.dp, end = 8.dp, top = 36.dp, bottom = 60.dp), Alignment.Center) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StudioShot(feed.nextFrame, "Preview", Warning, Modifier.weight(1f))
+                    StudioShot(frame, "Program", Accent, Modifier.weight(1f))
+                }
+            }
+        } else if (frame != null) {
             Image(frame, "Stream preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
         } else {
             Text(
@@ -240,33 +222,47 @@ private fun Program(state: StudioState, feed: Feed, onStudio: (Boolean) -> Unit,
                 modifier = Modifier.align(Alignment.Center).padding(horizontal = 32.dp),
             )
         }
-        Box(Modifier.align(Alignment.TopStart).padding(10.dp)) { AirBadges(state, withState = true) }
+        Box(Modifier.align(Alignment.TopStart).padding(10.dp)) { AirBadges(state) }
+        Viewers(feed, Modifier.align(Alignment.TopEnd).padding(10.dp))
         if (state.studioReady) {
             Row(
-                Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp)
-                    .height(48.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(role = Role.Switch) { onStudio(true) }
-                    .semantics { contentDescription = "Studio mode" },
-                verticalAlignment = Alignment.CenterVertically,
-            ) { Badge("Studio mode") }
+                Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    Modifier.size(136.dp, 48.dp).background(Color(0xCC1E1F22), RoundedCornerShape(14.dp)),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                ) {
+                    Text("Studio", color = Bright, fontSize = 14.sp)
+                    Switch(
+                        checked = studio,
+                        onCheckedChange = model::setStudioMode,
+                        colors = SwitchDefaults.colors(checkedTrackColor = AccentStrong, checkedThumbColor = Color.White),
+                        modifier = Modifier.semantics { contentDescription = "Studio mode" },
+                    )
+                }
+                if (studio) {
+                    Button(
+                        onClick = model::transition,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentStrong, contentColor = Color.White),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f).height(48.dp),
+                    ) { Text("Transition", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
+                }
+            }
         }
-        Viewers(feed, Modifier.align(Alignment.BottomEnd).padding(10.dp))
     }
 }
 
 /** Whether it is on air and for how long, and the recording's clock. */
 @Composable
-private fun AirBadges(state: StudioState, withState: Boolean) {
+private fun AirBadges(state: StudioState) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (withState) {
-            when {
-                !state.streaming -> Badge("Off air")
-                state.streamState == "live" -> Badge("LIVE", AccentStrong)
-                else -> Badge(state.streamState.substringBefore(' ').uppercase(), AccentStrong)
-            }
+        when {
+            !state.streaming -> Badge("Off air")
+            state.streamState == "live" -> Badge("LIVE", AccentStrong)
+            else -> Badge(state.streamState.substringBefore(' ').uppercase(), AccentStrong)
         }
         if (state.streaming) Badge(DateUtils.formatElapsedTime(state.uptimeSecs ?: 0), mono = true)
         state.recordingSecs?.let { Badge("REC " + DateUtils.formatElapsedTime(it), mono = true) }
@@ -279,18 +275,11 @@ private fun Viewers(feed: Feed, modifier: Modifier) {
 }
 
 @Composable
-private fun StudioShot(
-    frame: ImageBitmap?,
-    label: String,
-    color: Color,
-    modifier: Modifier,
-    extra: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {},
-) {
+private fun StudioShot(frame: ImageBitmap?, label: String, color: Color, modifier: Modifier) {
     val shape = RoundedCornerShape(10.dp)
     Box(modifier.aspectRatio(16f / 9f).clip(shape).background(Color.Black).border(2.dp, color, shape)) {
         if (frame != null) Image(frame, label, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
         Box(Modifier.align(Alignment.TopStart).padding(6.dp)) { Badge(label) }
-        extra()
     }
 }
 
