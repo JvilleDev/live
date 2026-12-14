@@ -1,9 +1,11 @@
 //! Chat moderation bot for one Twitch channel. Settings: `CHANNEL`, `DATA_DIR` (default
-//! `data`) and optionally `DISCORD_WEBHOOK`. Rules live in `DATA_DIR/config.toml`.
+//! `data`) and optionally `DISCORD_WEBHOOK` (moderation) and `DISCORD_LIVE_WEBHOOK` (stream
+//! announcements). Rules live in `DATA_DIR/config.toml`.
 
 mod config;
 mod engine;
 mod filter;
+mod stream;
 mod twitch;
 
 use config::Config;
@@ -82,8 +84,11 @@ struct Bot {
     engine: Engine,
     rules: Rules,
     data: PathBuf,
+    /// Login of the moderated channel.
+    login: String,
     /// Never logged.
     webhook: Option<String>,
+    live_webhook: Option<String>,
 }
 
 impl Bot {
@@ -188,9 +193,38 @@ impl Bot {
             };
             if let Some(text) = text {
                 let text = if dry { format!("[observando] {text}") } else { text };
-                std::thread::spawn(move || notify(&url, &text));
+                // Chat text must not be able to ping anyone.
+                let body = json!({ "content": text.chars().take(1900).collect::<String>(), "allowed_mentions": { "parse": [] } });
+                std::thread::spawn(move || notify(&url, &body));
             }
         }
+    }
+
+    fn went_live(&mut self, id: &str) {
+        let started = now();
+        let announce = stream::started(&mut self.engine.memory, &self.rules.current.stream, id, started);
+        self.engine.dirty = true;
+        // `!bot off` silences the announcement too.
+        if !announce || self.engine.memory.mode == Mode::Off {
+            return;
+        }
+        let (title, category) = self.channel.info().unwrap_or_else(|e| {
+            tracing::warn!("could not read the title and category: {e}");
+            Default::default()
+        });
+        let info = stream::Info { channel: &self.login, title: &title, category: &category, started };
+        let settings = &self.rules.current.stream;
+        let pick = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as u64 / 1000);
+        for line in stream::chat(settings, &info, pick) {
+            if let Err(e) = self.channel.say(&line) {
+                tracing::warn!("could not announce in the chat: {e}");
+                break;
+            }
+        }
+        if let (Some(url), Some(body)) = (self.live_webhook.clone(), stream::discord(settings, &info)) {
+            std::thread::spawn(move || notify(&url, &body));
+        }
+        tracing::info!("announced the stream");
     }
 
     fn save(&mut self) {
@@ -215,6 +249,12 @@ impl Bot {
                 self.apply(effects, Some(&m));
             }
             "channel.raid" => self.engine.incoming_raid(now()),
+            // Reruns and premieres have another type.
+            "stream.online" if event["type"] == "live" => self.went_live(event["id"].as_str().unwrap_or("")),
+            "stream.offline" => {
+                self.engine.memory.stream_ended = now();
+                self.engine.dirty = true;
+            }
             _ => {}
         }
     }
@@ -310,12 +350,11 @@ impl Bot {
     }
 }
 
-fn notify(url: &str, text: &str) {
+fn notify(url: &str, body: &Value) {
     let Ok(tls) = native_tls::TlsConnector::new() else { return };
     let agent = ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).timeout(Duration::from_secs(10)).build();
-    // Chat text must not be able to ping anyone. The error would contain the address.
-    let body = json!({ "content": text.chars().take(1900).collect::<String>(), "allowed_mentions": { "parse": [] } });
-    if agent.post(url).send_json(body).is_err() {
+    // The error would contain the address.
+    if agent.post(url).send_json(body.clone()).is_err() {
         tracing::warn!("could not notify Discord");
     }
 }
@@ -342,7 +381,8 @@ fn main() {
         Err(_) => Memory::default(),
     };
     let store: Arc<dyn live_twitch::TokenStore> = Arc::new(twitch::FileStore(data.join("session.json")));
-    let webhook = std::env::var("DISCORD_WEBHOOK").ok().filter(|u| u.starts_with("https://discord.com/api/webhooks/"));
+    let webhook_in = |name: &str| std::env::var(name).ok().filter(|u| u.starts_with("https://discord.com/api/webhooks/"));
+    let (webhook, live_webhook) = (webhook_in("DISCORD_WEBHOOK"), webhook_in("DISCORD_LIVE_WEBHOOK"));
 
     let mut engine = Engine::new(memory);
     let mut rules = Some(rules);
@@ -362,7 +402,7 @@ fn main() {
         };
         tracing::info!("signed in as {} to moderate {login}", bot.login);
         let Some(current) = rules.take() else { break };
-        let mut running = Bot { channel: Channel { session, bot, id }, engine, rules: current, data: data.clone(), webhook: webhook.clone() };
+        let mut running = Bot { channel: Channel { session, bot, id }, engine, rules: current, data: data.clone(), login: login.clone(), webhook: webhook.clone(), live_webhook: live_webhook.clone() };
         loop {
             running.listen();
             running.save();

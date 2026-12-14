@@ -142,11 +142,23 @@ impl Channel {
         self.call("PUT", "/moderation/shield_mode", &self.own(), Some(&json!({ "is_active": on }))).map(drop)
     }
 
+    /// Title and category of the channel.
+    pub fn info(&self) -> Result<(String, String), ApiError> {
+        let v = self.call("GET", "/channels", &[("broadcaster_id", &self.id)], None)?;
+        let text = |k: &str| v["data"][0][k].as_str().unwrap_or("").to_string();
+        Ok((text("title"), text("game_name")))
+    }
+
     /// Ask for the channel's chat (required) and incoming raids on a WebSocket session.
     pub fn subscribe(&self, session_id: &str) -> Result<(), ApiError> {
         self.session.subscribe(session_id, "channel.chat.message", "1", json!({ "broadcaster_user_id": self.id, "user_id": self.bot.id }))?;
         if let Err(e) = self.session.subscribe(session_id, "channel.raid", "1", json!({ "to_broadcaster_user_id": self.id })) {
             tracing::warn!("raids will not be recognised: {e}");
+        }
+        for kind in ["stream.online", "stream.offline"] {
+            if let Err(e) = self.session.subscribe(session_id, kind, "1", json!({ "broadcaster_user_id": self.id })) {
+                tracing::warn!("streams will not be announced: {e}");
+            }
         }
         Ok(())
     }

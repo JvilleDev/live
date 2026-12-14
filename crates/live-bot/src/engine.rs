@@ -49,6 +49,9 @@ pub struct Memory {
     pub protected_since: Option<u64>,
     /// Chat modes the bot turned on itself, and so must turn off.
     pub enabled: Vec<String>,
+    /// The last stream seen, and when the channel last went offline.
+    pub stream_id: String,
+    pub stream_ended: u64,
 }
 
 #[derive(Debug, Default, Clone)]

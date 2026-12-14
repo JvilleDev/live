@@ -25,6 +25,61 @@ pub struct Config {
     pub timeout_first: u32,
     pub timeout_second: u32,
     pub raid: Raid,
+    pub stream: Stream,
+}
+
+/// The announcement made when the channel goes live. An empty text turns it off.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Stream {
+    /// The chat announcement, one message per line. `{greeting}`, `{title}`, `{category}`,
+    /// `{channel}`, `{CHANNEL}` and `{url}` are filled in, here and in `discord`.
+    pub chat: String,
+    /// One of these, picked at random, is the `{greeting}`.
+    pub morning: Vec<String>,
+    pub afternoon: Vec<String>,
+    pub night: Vec<String>,
+    /// Also knows `{time}`.
+    pub discord: String,
+    /// `@everyone`, `@here` or `<@&role id>` in front of the Discord message.
+    pub mention: String,
+    /// To tell morning, afternoon and night.
+    pub utc_offset_hours: f32,
+    /// Going live again this soon after stopping is not announced.
+    pub restart_minutes: u64,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Self {
+            chat: "🔴 {CHANNEL} ESTÁ EN DIRECTO\n{greeting} 🫡\n🎮 {title}\n📂 {category}\n🔗 {url}".into(),
+            morning: [
+                "Gud mornin, genteee. Ya prendimos stream. ¿Quién anda despierto a estas horas?",
+                "Jelou, madrugadores. Se prendió esta vuelta.",
+                "Gud mornin, gud mornin. Vengan que ya estamos on.",
+            ]
+            .map(String::from)
+            .into(),
+            afternoon: [
+                "Jelou, peopleee. Ya prendimos stream, caigan.",
+                "Wenas, wenas. Se prendió esta mkada.",
+                "Gud afternoon, gente. Hora de hacer el ridículo en directo.",
+            ]
+            .map(String::from)
+            .into(),
+            night: [
+                "Gud nait, genteee. ¿Quién se apunta al desvelo?",
+                "Jelou, criaturas nocturnas. Ya estamos on.",
+                "Wenas, gente. Dormir está sobrevalorado, caigan al stream.",
+            ]
+            .map(String::from)
+            .into(),
+            discord: "🔴 **{channel} está en directo** desde las {time}\n**{title}**\nJugando: {category}\n{url}".into(),
+            mention: String::new(),
+            utc_offset_hours: -5.0,
+            restart_minutes: 15,
+        }
+    }
 }
 
 /// What to do when many newcomers post nearly the same thing.
@@ -60,6 +115,7 @@ impl Default for Config {
             timeout_first: 60,
             timeout_second: 600,
             raid: Raid::default(),
+            stream: Stream::default(),
         }
     }
 }
@@ -98,6 +154,32 @@ lift_after_minutes = 5
 shield_mode = false
 slow_mode_seconds = 30
 followers_only_minutes = 10
+
+# Announcement when you go live. Each line of `chat` is sent as its own message.
+# {greeting} is one of the phrases below, at random: morning (5-12), afternoon (12-19) or night.
+# {title}, {category}, {channel}, {CHANNEL} and {url} are filled in too.
+# An empty text turns that announcement off. Discord needs the DISCORD_LIVE_WEBHOOK variable.
+[stream]
+chat = "🔴 {CHANNEL} ESTÁ EN DIRECTO\n{greeting} 🫡\n🎮 {title}\n📂 {category}\n🔗 {url}"
+morning = [
+    "Gud mornin, genteee. Ya prendimos stream. ¿Quién anda despierto a estas horas?",
+    "Jelou, madrugadores. Se prendió esta vuelta.",
+    "Gud mornin, gud mornin. Vengan que ya estamos on.",
+]
+afternoon = [
+    "Jelou, peopleee. Ya prendimos stream, caigan.",
+    "Wenas, wenas. Se prendió esta mkada.",
+    "Gud afternoon, gente. Hora de hacer el ridículo en directo.",
+]
+night = [
+    "Gud nait, genteee. ¿Quién se apunta al desvelo?",
+    "Jelou, criaturas nocturnas. Ya estamos on.",
+    "Wenas, gente. Dormir está sobrevalorado, caigan al stream.",
+]
+discord = "🔴 **{channel} está en directo** desde las {time}\n**{title}**\nJugando: {category}\n{url}"
+mention = ""   # "@everyone", "@here" or "<@&role id>"
+utc_offset_hours = -5
+restart_minutes = 15
 "#;
 
 pub fn parse(text: &str) -> Result<Config, String> {
@@ -112,6 +194,11 @@ mod tests {
     fn the_example_is_valid() {
         let c = parse(EXAMPLE).unwrap();
         assert_eq!((c.flood_messages, c.raid.accounts), (6, 5));
+        let d = Stream::default();
+        assert_eq!((c.stream.chat, c.stream.discord), (d.chat, d.discord));
+        assert_eq!((c.stream.morning, c.stream.afternoon, c.stream.night), (d.morning, d.afternoon, d.night));
+        // Rules written before the announcement existed still load, with it on.
+        assert!(!parse("links = false").unwrap().stream.night.is_empty());
         assert!(parse("flod_messages = 3").is_err());
     }
 }
