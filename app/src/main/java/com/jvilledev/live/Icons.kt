@@ -45,6 +45,8 @@ object Icons {
     val eye = lines("M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 1 1 0 6a3 3 0 1 1 0-6")
     val eyeOff = lines("M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM4 4l16 16")
     val stats = lines("M5 20V11M12 20V4M19 20v-6")
+    val chevronRight = lines("M9 6l6 6-6 6")
+    val chevronDown = lines("M6 9l6 6 6-6")
 }
 
 /** A platform's mark and color, or `null` for a destination that has neither. */

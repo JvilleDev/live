@@ -130,6 +130,15 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /** Groups folded or unfolded here; the rest are as the PC has them. */
+    private var folds by mutableStateOf(mapOf<String, Boolean>())
+
+    fun isFolded(group: SceneGroup) = folds[group.id] ?: group.collapsed
+
+    fun toggleGroup(group: SceneGroup) {
+        folds = folds + (group.id to !isFolded(group))
+    }
+
     fun selectScene(id: String) = run("set_active_scene", JSONObject().put("scene_id", id))
 
     fun setMuted(channel: String, muted: Boolean) =

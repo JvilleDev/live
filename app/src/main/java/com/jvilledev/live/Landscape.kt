@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -180,8 +179,6 @@ private fun Rail(state: StudioState, model: RemoteViewModel, current: Tab, onTab
 /** What is on air, with the scenes within reach under it. */
 @Composable
 private fun Stage(state: StudioState, model: RemoteViewModel, modifier: Modifier) {
-    val studio = state.studioMode && state.studioReady
-    val feed = model.feed
     BoxWithConstraints(modifier.fillMaxHeight()) {
         // Short screens give up some of the picture rather than the scenes.
         val tallest = (maxHeight - SceneRows).coerceAtLeast(96.dp)
@@ -193,11 +190,7 @@ private fun Stage(state: StudioState, model: RemoteViewModel, modifier: Modifier
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(state.scenes, key = { it.id }) { scene ->
-                    SceneTile(scene, next = studio && scene.id == state.editSceneId, height = 56.dp) {
-                        if (studio) model.previewScene(scene.id) else model.selectScene(scene.id)
-                    }
-                }
+                sceneList(state, model, columns = 4, tileHeight = 56.dp)
             }
         }
     }

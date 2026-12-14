@@ -31,7 +31,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -325,11 +324,7 @@ private fun ScenesTab(state: StudioState, model: RemoteViewModel) {
                 )
             }
         }
-        items(state.scenes, key = { it.id }) { scene ->
-            SceneTile(scene, next = studio && scene.id == state.editSceneId) {
-                if (studio) model.previewScene(scene.id) else model.selectScene(scene.id)
-            }
-        }
+        sceneList(state, model, columns = 3)
     }
 }
 
@@ -486,10 +481,10 @@ private fun SectionLabel(text: String) {
 }
 
 @Composable
-internal fun SceneTile(scene: Scene, next: Boolean, height: Dp = 64.dp, onClick: () -> Unit) {
+internal fun SceneTile(scene: Scene, next: Boolean, height: Dp = 64.dp, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val shape = RoundedCornerShape(16.dp)
     Box(
-        Modifier
+        modifier
             .height(height)
             .clip(shape)
             .background(if (scene.active) Selected else Raised)

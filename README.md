@@ -4,7 +4,7 @@ App nativa de Android (Kotlin + Jetpack Compose) para controlar desde el móvil 
 
 ## Qué hace
 
-- Cambiar de escena.
+- Cambiar de escena, con los grupos de escenas del PC (tocar el nombre de un grupo lo pliega solo en el móvil).
 - Silenciar canales de audio (tocar) y ajustar su volumen (mantener pulsado).
 - Iniciar y parar el directo (con confirmación) y la grabación.
 - Ver el estado del directo y de cada destino.
