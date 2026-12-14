@@ -7,13 +7,13 @@ use serde_json::{Value, json};
 const CHAT_LIMIT: usize = 500;
 const DISCORD_LIMIT: usize = 2000;
 
-/// Should this stream be announced? A repeated event, or coming back shortly after a cut, is not.
-pub fn started(memory: &mut Memory, settings: &config::Stream, id: &str, now: u64) -> bool {
+/// Should this stream be announced? Only the first time it is seen.
+pub fn started(memory: &mut Memory, id: &str) -> bool {
     if memory.stream_id == id {
         return false;
     }
     memory.stream_id = id.to_string();
-    memory.stream_ended == 0 || now.saturating_sub(memory.stream_ended) >= settings.restart_minutes * 60
+    true
 }
 
 pub struct Info<'a> {
@@ -94,14 +94,13 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_is_not_announced_twice() {
-        let (mut m, s) = (Memory::default(), config::Stream::default());
-        assert!(started(&mut m, &s, "1", 1000));
-        assert!(!started(&mut m, &s, "1", 1001));
-        m.stream_ended = 2000;
-        assert!(!started(&mut m, &s, "2", 2000 + 60));
-        m.stream_ended = 3000;
-        assert!(started(&mut m, &s, "3", 3000 + 3600));
+    fn each_stream_is_announced_once_even_after_a_restart() {
+        let mut before = Memory::default();
+        assert!(started(&mut before, "1"));
+        assert!(!started(&mut before, "1"));
+        let mut after: Memory = serde_json::from_str(&serde_json::to_string(&before).unwrap()).unwrap();
+        assert!(!started(&mut after, "1"));
+        assert!(started(&mut after, "2"));
     }
 
     #[test]
@@ -111,7 +110,7 @@ mod tests {
         let lines = chat(&s, &info("Rankeds {greeting}"), 1);
         assert_eq!(
             lines,
-            ["🔴 ANN ESTÁ EN DIRECTO · Jelou, madrugadores. Se prendió esta vuelta. 🫡 · 🎮 Rankeds {greeting} · 📂 Valorant · 🔗 https://twitch.tv/ann"]
+            ["🔴 ANN ESTÁ EN DIRECTO · Jelou, madrugadores. Se prendió esta vuelta. 🫡 · 🎮 Rankeds {greeting} · 📂 Valorant"]
         );
         for (hours, greeting) in [(6, "Wenas, wenas"), (12, "Wenas, gente"), (18, "Wenas, gente")] {
             let later = Info { started: info("").started + hours * 3600, ..info("x") };

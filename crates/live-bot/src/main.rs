@@ -202,10 +202,13 @@ impl Bot {
 
     fn went_live(&mut self, id: &str) {
         let started = now();
-        let announce = stream::started(&mut self.engine.memory, &self.rules.current.stream, id, started);
+        let announce = stream::started(&mut self.engine.memory, id);
+        // Saved before saying anything: a deployment in the middle of a stream must not repeat it.
         self.engine.dirty = true;
+        self.save();
         // `!bot off` silences the announcement too.
         if !announce || self.engine.memory.mode == Mode::Off {
+            tracing::info!("stream started, not announced: {}", if announce { "the bot is off" } else { "already announced" });
             return;
         }
         let (title, category) = self.channel.info().unwrap_or_else(|e| {
@@ -251,10 +254,6 @@ impl Bot {
             "channel.raid" => self.engine.incoming_raid(now()),
             // Reruns and premieres have another type.
             "stream.online" if event["type"] == "live" => self.went_live(event["id"].as_str().unwrap_or("")),
-            "stream.offline" => {
-                self.engine.memory.stream_ended = now();
-                self.engine.dirty = true;
-            }
             _ => {}
         }
     }

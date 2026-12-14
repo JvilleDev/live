@@ -45,14 +45,12 @@ pub struct Stream {
     pub mention: String,
     /// To tell morning, afternoon and night.
     pub utc_offset_hours: f32,
-    /// Going live again this soon after stopping is not announced.
-    pub restart_minutes: u64,
 }
 
 impl Default for Stream {
     fn default() -> Self {
         Self {
-            chat: "🔴 {CHANNEL} ESTÁ EN DIRECTO · {greeting} 🫡 · 🎮 {title} · 📂 {category} · 🔗 {url}".into(),
+            chat: "🔴 {CHANNEL} ESTÁ EN DIRECTO · {greeting} 🫡 · 🎮 {title} · 📂 {category}".into(),
             morning: [
                 "Gud mornin, genteee. Ya prendimos stream. ¿Quién anda despierto a estas horas?",
                 "Jelou, madrugadores. Se prendió esta vuelta.",
@@ -77,7 +75,6 @@ impl Default for Stream {
             discord: "🔴 **{channel} está en directo** desde las {time}\n**{title}**\nJugando: {category}\n{url}".into(),
             mention: String::new(),
             utc_offset_hours: -5.0,
-            restart_minutes: 15,
         }
     }
 }
@@ -160,7 +157,7 @@ followers_only_minutes = 10
 # {title}, {category}, {channel}, {CHANNEL} and {url} are filled in too.
 # An empty text turns that announcement off. Discord needs the DISCORD_LIVE_WEBHOOK variable.
 [stream]
-chat = "🔴 {CHANNEL} ESTÁ EN DIRECTO · {greeting} 🫡 · 🎮 {title} · 📂 {category} · 🔗 {url}"
+chat = "🔴 {CHANNEL} ESTÁ EN DIRECTO · {greeting} 🫡 · 🎮 {title} · 📂 {category}"
 morning = [
     "Gud mornin, genteee. Ya prendimos stream. ¿Quién anda despierto a estas horas?",
     "Jelou, madrugadores. Se prendió esta vuelta.",
@@ -179,7 +176,6 @@ night = [
 discord = "🔴 **{channel} está en directo** desde las {time}\n**{title}**\nJugando: {category}\n{url}"
 mention = ""   # "@everyone", "@here" or "<@&role id>"
 utc_offset_hours = -5
-restart_minutes = 15
 "#;
 
 pub fn parse(text: &str) -> Result<Config, String> {

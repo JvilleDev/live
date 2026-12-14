@@ -155,10 +155,8 @@ impl Channel {
         if let Err(e) = self.session.subscribe(session_id, "channel.raid", "1", json!({ "to_broadcaster_user_id": self.id })) {
             tracing::warn!("raids will not be recognised: {e}");
         }
-        for kind in ["stream.online", "stream.offline"] {
-            if let Err(e) = self.session.subscribe(session_id, kind, "1", json!({ "broadcaster_user_id": self.id })) {
-                tracing::warn!("streams will not be announced: {e}");
-            }
+        if let Err(e) = self.session.subscribe(session_id, "stream.online", "1", json!({ "broadcaster_user_id": self.id })) {
+            tracing::warn!("streams will not be announced: {e}");
         }
         Ok(())
     }
