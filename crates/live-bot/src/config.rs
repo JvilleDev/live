@@ -50,7 +50,7 @@ pub struct Stream {
 impl Default for Stream {
     fn default() -> Self {
         Self {
-            chat: "🔴 {CHANNEL} ESTÁ EN DIRECTO · {greeting} 🫡 · 🎮 {title} · 📂 {category}".into(),
+            chat: "🔴 {greeting} · {category}: {title}".into(),
             morning: [
                 "Gud mornin, genteee. Ya prendimos stream. ¿Quién anda despierto a estas horas?",
                 "Jelou, madrugadores. Se prendió esta vuelta.",
@@ -157,7 +157,7 @@ followers_only_minutes = 10
 # {title}, {category}, {channel}, {CHANNEL} and {url} are filled in too.
 # An empty text turns that announcement off. Discord needs the DISCORD_LIVE_WEBHOOK variable.
 [stream]
-chat = "🔴 {CHANNEL} ESTÁ EN DIRECTO · {greeting} 🫡 · 🎮 {title} · 📂 {category}"
+chat = "🔴 {greeting} · {category}: {title}"
 morning = [
     "Gud mornin, genteee. Ya prendimos stream. ¿Quién anda despierto a estas horas?",
     "Jelou, madrugadores. Se prendió esta vuelta.",

@@ -110,7 +110,7 @@ mod tests {
         let lines = chat(&s, &info("Rankeds {greeting}"), 1);
         assert_eq!(
             lines,
-            ["🔴 ANN ESTÁ EN DIRECTO · Jelou, madrugadores. Se prendió esta vuelta. 🫡 · 🎮 Rankeds {greeting} · 📂 Valorant"]
+            ["🔴 Jelou, madrugadores. Se prendió esta vuelta. · Valorant: Rankeds {greeting}"]
         );
         for (hours, greeting) in [(6, "Wenas, wenas"), (12, "Wenas, gente"), (18, "Wenas, gente")] {
             let later = Info { started: info("").started + hours * 3600, ..info("x") };
