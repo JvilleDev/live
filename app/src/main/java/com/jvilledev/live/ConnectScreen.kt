@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -29,7 +31,7 @@ fun ConnectScreen(onConnect: (Int, String) -> Unit) {
     var token by remember { mutableStateOf("") }
     val number = port.toIntOrNull()?.takeIf { it in 1..65535 }
 
-    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp), Arrangement.spacedBy(16.dp)) {
+    Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp), Arrangement.spacedBy(16.dp)) {
         Text("Connect to Live", style = MaterialTheme.typography.headlineMedium)
         Text("Plug the phone into the PC with USB, run `adb reverse tcp:47800 tcp:47800` and enter the token from Live's mcp.json.")
         OutlinedTextField(

@@ -7,6 +7,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -119,41 +125,38 @@ private fun Deck(state: StudioState, model: RemoteViewModel) {
     // The question is void once the stream has changed by other means.
     var askedWhileStreaming by rememberSaveable { mutableStateOf(state.streaming) }
     val feed = model.feed
+    val askToStream = {
+        askedWhileStreaming = state.streaming
+        confirming = true
+    }
 
-    Column(Modifier.fillMaxSize()) {
-        Preview(state, feed)
-        HealthStrip(state, feed.stats)
-        val problem = state.streamState.takeIf { it.startsWith("error") }
-            ?: state.error
-            ?: state.destinations.filter { state.streaming && it.state != "live" }
-                .joinToString { "${it.name}: ${it.state.substringBefore(' ')}" }
-                .ifEmpty { null }
-        problem?.let {
-            Text(
-                it,
-                color = Warning,
-                fontSize = 13.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-            )
-        }
-        Box(Modifier.weight(1f)) {
-            when (tab) {
-                Tab.Scenes -> ScenesTab(state, model)
-                Tab.Sources -> SourcesTab(state, model)
-                Tab.Audio -> AudioTab(state, model)
-                Tab.Chat -> Chat(feed)
-                Tab.Stats -> StatsTab(state, feed)
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        if (maxWidth > maxHeight) {
+            // On its side: what is watched on the left, what is touched on the right.
+            Row(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
+                Column(Modifier.weight(1.1f).navigationBarsPadding()) {
+                    Preview(state, feed, Modifier.weight(1f), wide = true)
+                    HealthStrip(state, feed.stats)
+                    Problem(state)
+                    StreamActions(state, model, askToStream)
+                }
+                Column(Modifier.weight(1f)) {
+                    Box(Modifier.weight(1f).statusBarsPadding()) { TabContent(tab, state, model) }
+                    NavigationBar(tab) { tab = it }
+                }
+            }
+        } else {
+            Column(Modifier.fillMaxSize()) {
+                Preview(state, feed)
+                HealthStrip(state, feed.stats)
+                Problem(state)
+                Box(Modifier.weight(1f)) { TabContent(tab, state, model) }
+                if (tab == Tab.Scenes || tab == Tab.Sources || tab == Tab.Audio) {
+                    StreamActions(state, model, askToStream)
+                }
+                NavigationBar(tab) { tab = it }
             }
         }
-        if (tab == Tab.Scenes || tab == Tab.Sources || tab == Tab.Audio) {
-            StreamActions(state, model) {
-                askedWhileStreaming = state.streaming
-                confirming = true
-            }
-        }
-        NavigationBar(tab) { tab = it }
     }
 
     if (confirming && askedWhileStreaming == state.streaming) {
@@ -162,18 +165,52 @@ private fun Deck(state: StudioState, model: RemoteViewModel) {
 }
 
 @Composable
-private fun Preview(state: StudioState, feed: Feed) {
+private fun TabContent(tab: Tab, state: StudioState, model: RemoteViewModel) {
+    when (tab) {
+        Tab.Scenes -> ScenesTab(state, model)
+        Tab.Sources -> SourcesTab(state, model)
+        Tab.Audio -> AudioTab(state, model)
+        Tab.Chat -> Chat(model.feed)
+        Tab.Stats -> StatsTab(state, model.feed)
+    }
+}
+
+/** What is wrong right now, if anything. */
+@Composable
+private fun Problem(state: StudioState) {
+    val problem = state.streamState.takeIf { it.startsWith("error") }
+        ?: state.error
+        ?: state.destinations.filter { state.streaming && it.state != "live" }
+            .joinToString { "${it.name}: ${it.state.substringBefore(' ')}" }
+            .ifEmpty { null }
+    problem?.let {
+        Text(
+            it,
+            color = Warning,
+            fontSize = 13.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+        )
+    }
+}
+
+/** As tall as its pictures ask for, or with [wide] whatever room [modifier] leaves it. */
+@Composable
+private fun Preview(state: StudioState, feed: Feed, modifier: Modifier = Modifier, wide: Boolean = false) {
+    val area = modifier.fillMaxWidth().background(Color.Black).statusBarsPadding()
     if (state.studioMode && state.studioReady) {
         Row(
-            Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding(),
+            area,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             StudioPicture(feed.nextFrame, "Preview", Warning, Modifier.weight(1f))
             StudioPicture(feed.frame, if (state.streaming) "Live" else "Program", Accent, Modifier.weight(1f))
         }
         return
     }
-    Box(Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding().aspectRatio(16f / 9f)) {
+    Box(if (wide) area else area.aspectRatio(16f / 9f)) {
         val frame = feed.frame
         if (frame != null) {
             Image(frame, "Stream preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
@@ -528,7 +565,10 @@ private fun Sheet(onClose: () -> Unit, content: @Composable ColumnScope.() -> Un
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = Raised,
     ) {
-        Column(Modifier.fillMaxWidth().padding(start = 28.dp, end = 28.dp, bottom = 24.dp), content = content)
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 28.dp, end = 28.dp, bottom = 24.dp),
+            content = content,
+        )
     }
 }
 

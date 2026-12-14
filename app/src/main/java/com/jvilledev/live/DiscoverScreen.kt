@@ -12,6 +12,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -72,68 +74,93 @@ fun DiscoverScreen(model: RemoteViewModel, onUsb: () -> Unit) {
         }
     }
 
-    val found = model.found
-    Column(Modifier.fillMaxSize()) {
-        Column(
-            Modifier.weight(1f).fillMaxWidth().statusBarsPadding().padding(horizontal = 32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Link(active = pairing != null || found.isEmpty(), reached = pairing != null || found.isNotEmpty())
-            Text(
-                when {
-                    pairing?.code != null -> "Accept on your PC"
-                    pairing != null -> "Asking your PC…"
-                    found.isEmpty() -> "Looking for your PC"
-                    else -> "Ready to connect"
-                },
-                color = Bright,
-                fontSize = 30.sp,
-                lineHeight = 36.sp,
-                fontWeight = FontWeight.SemiBold,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(top = 40.dp),
-            )
-            Text(
-                when {
-                    pairing != null -> "Only accept if both screens show the same code."
-                    found.isEmpty() -> "It appears here as soon as Live answers."
-                    else -> "Tap your PC. You only do this once."
-                },
-                color = Muted,
-                fontSize = 15.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(top = 12.dp),
-            )
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        if (maxWidth > maxHeight) {
+            // On its side there is no height to stack them.
+            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.Bottom) {
+                Status(model, Modifier.weight(1f).fillMaxHeight())
+                Actions(model, onUsb, Modifier.weight(1f))
+            }
+        } else {
+            Column(Modifier.fillMaxSize()) {
+                Status(model, Modifier.weight(1f))
+                Actions(model, onUsb)
+            }
         }
-        Panel {
-            if (pairing != null) {
-                Approval(pairing, model::cancelPairing)
+    }
+}
+
+/** The two devices and, in words, where the link between them stands. */
+@Composable
+private fun Status(model: RemoteViewModel, modifier: Modifier) {
+    val pairing = model.pairing
+    val found = model.found
+    Column(
+        modifier.fillMaxWidth().statusBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Link(active = pairing != null || found.isEmpty(), reached = pairing != null || found.isNotEmpty())
+        Text(
+            when {
+                pairing?.code != null -> "Accept on your PC"
+                pairing != null -> "Asking your PC…"
+                found.isEmpty() -> "Looking for your PC"
+                else -> "Ready to connect"
+            },
+            color = Bright,
+            fontSize = 30.sp,
+            lineHeight = 36.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = 40.dp),
+        )
+        Text(
+            when {
+                pairing != null -> "Only accept if both screens show the same code."
+                found.isEmpty() -> "It appears here as soon as Live answers."
+                else -> "Tap your PC. You only do this once."
+            },
+            color = Muted,
+            fontSize = 15.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = 12.dp),
+        )
+    }
+}
+
+/** What there is to do about it. */
+@Composable
+private fun Actions(model: RemoteViewModel, onUsb: () -> Unit, modifier: Modifier = Modifier) {
+    val pairing = model.pairing
+    val found = model.found
+    Panel(modifier) {
+        if (pairing != null) {
+            Approval(pairing, model::cancelPairing)
+        } else {
+            model.pairingError?.let {
+                Text(it, color = Warning, fontSize = 14.sp, modifier = Modifier.padding(bottom = 16.dp))
+            }
+            if (found.isEmpty()) {
+                Step(1, "Same Wi-Fi on phone and PC")
+                Step(2, "Live open on the PC")
+                Step(3, "Settings > General > Remote control")
             } else {
-                model.pairingError?.let {
-                    Text(it, color = Warning, fontSize = 14.sp, modifier = Modifier.padding(bottom = 16.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    found.forEach { PcRow(it) { model.pair(it) } }
                 }
-                if (found.isEmpty()) {
-                    Step(1, "Same Wi-Fi on phone and PC")
-                    Step(2, "Live open on the PC")
-                    Step(3, "Settings > General > Remote control")
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        found.forEach { PcRow(it) { model.pair(it) } }
-                    }
-                }
-                TextButton(onClick = onUsb, modifier = Modifier.fillMaxWidth().padding(top = 12.dp).height(48.dp)) {
-                    Text("Use a USB cable instead", color = Muted, fontSize = 14.sp)
-                }
+            }
+            TextButton(onClick = onUsb, modifier = Modifier.fillMaxWidth().padding(top = 12.dp).height(48.dp)) {
+                Text("Use a USB cable instead", color = Muted, fontSize = 14.sp)
             }
         }
     }
 }
 
 @Composable
-private fun Panel(content: @Composable ColumnScope.() -> Unit) {
+private fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     Column(
-        Modifier
+        modifier
             .fillMaxWidth()
             .background(Raised, RoundedCornerShape(topStart = 36.dp, topEnd = 36.dp))
             .navigationBarsPadding()
