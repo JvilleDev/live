@@ -11,7 +11,7 @@ impl Source for EngineSource {
     fn session(&self) -> Box<dyn Session> {
         let seen_moderation = self.0.twitch().state().moderated.map_or(0, |m| m.0);
         let seen_sent = self.0.twitch().state().chat_sent.map_or(0, |m| m.0);
-        Box::new(EngineSession { engine: self.0.clone(), watch: self.0.watch_program(), seen: 0, seen_edit: 0, pc: PcSampler::default(), seen_moderation, seen_sent })
+        Box::new(EngineSession { engine: self.0.clone(), watch: self.0.watch_program(), seen: 0, seen_edit: 0, pc: PcSampler::default(), seen_moderation, seen_sent, sent_channel: None })
     }
 }
 
@@ -23,6 +23,7 @@ struct EngineSession {
     pc: PcSampler,
     seen_moderation: u64,
     seen_sent: u64,
+    sent_channel: Option<Value>,
 }
 
 impl Session for EngineSession {
@@ -64,6 +65,19 @@ impl Session for EngineSession {
 
     fn can_moderate(&mut self) -> bool {
         self.engine.twitch().state().moderation.is_some() && self.can_send()
+    }
+
+    fn channel(&mut self) -> Option<Value> {
+        if !self.can_moderate() {
+            self.sent_channel = None;
+            return None;
+        }
+        let message = ws::channel_message(&self.engine.twitch().state().moderation?);
+        if self.sent_channel.as_ref() == Some(&message) {
+            return None;
+        }
+        self.sent_channel = Some(message.clone());
+        Some(message)
     }
 
     fn moderate(&mut self, action: Action) {

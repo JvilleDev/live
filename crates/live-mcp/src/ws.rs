@@ -4,7 +4,7 @@
 //! Kept apart from the MCP tools on purpose: agents do not get any of this.
 
 use crate::http;
-use live_engine::{AudioMeter, ChatMessage, Metric, Metrics, PcStats, PreviewFrame, REMOTE_MAX_FPS, twitch::Action};
+use live_engine::{AudioMeter, ChatMessage, Metric, Metrics, PcStats, PreviewFrame, REMOTE_MAX_FPS, twitch::{Action, Moderation}};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
@@ -53,6 +53,10 @@ pub trait Session {
     fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>);
     /// Whether this chat is the signed-in account's own, with leave to moderate it.
     fn can_moderate(&mut self) -> bool;
+    /// The `channel` message, when how the chat is restricted or who is banned has changed.
+    fn channel(&mut self) -> Option<Value> {
+        None
+    }
     /// Ask Twitch for it, with the PC's account.
     fn moderate(&mut self, action: Action);
     /// Whether this chat is the signed-in account's own, so a client may write in it.
@@ -90,7 +94,7 @@ fn preview_request(text: &str) -> Option<(u32, bool, Option<u32>)> {
 }
 
 /// `{"type":"moderate","action":"timeout","user_id":"1","seconds":600}`. The ids are the ones
-/// each chat line carries.
+/// each chat line carries. What restricts the whole chat takes `"on":true` or `false`.
 fn moderate_request(text: &str) -> Option<Action> {
     let message: Value = serde_json::from_str(text).ok()?;
     if message["type"] != "moderate" {
@@ -99,6 +103,7 @@ fn moderate_request(text: &str) -> Option<Action> {
     // Twitch's ids: digits for users, a UUID for messages. They end up in an address.
     let id = |key: &str| message[key].as_str().filter(|v| !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).map(str::to_string);
     let user = || id("user_id");
+    let on = || message["on"].as_bool();
     Some(match message["action"].as_str()? {
         "delete" => Action::DeleteMessage { message_id: id("message_id")? },
         // Twitch allows up to two weeks.
@@ -111,8 +116,27 @@ fn moderate_request(text: &str) -> Option<Action> {
         "vip" => Action::Vip { user_id: user()?, add: true },
         "unvip" => Action::Vip { user_id: user()?, add: false },
         "shoutout" => Action::Shoutout { user_id: user()? },
+        "clear" => Action::ClearChat,
+        // The same wait and age as the PC's menu.
+        "slow" => Action::SlowMode(on()?.then_some(30)),
+        "followers" => Action::FollowersOnly(on()?.then_some(10)),
+        "subscribers" => Action::SubscribersOnly(on()?),
+        "emotes" => Action::EmotesOnly(on()?),
+        "unique" => Action::UniqueChat(on()?),
+        "shield" => Action::Shield(on()?),
         _ => return None,
     })
+}
+
+/// The `channel` message. What Twitch has not answered is `null`.
+pub fn channel_message(state: &Moderation) -> Value {
+    let modes = state.modes.as_ref().map(|m| {
+        json!({ "slow": m.slow, "followers": m.followers_only, "subscribers": m.subscribers_only, "emotes": m.emotes_only, "unique": m.unique })
+    });
+    let banned = state.banned.as_ref().map(|list| {
+        list.iter().map(|b| json!({ "user_id": b.user_id, "name": b.name, "timed_out": b.timed_out })).collect::<Vec<_>>()
+    });
+    json!({ "type": "channel", "modes": modes, "shield": state.shield, "banned": banned })
 }
 
 /// `{"type":"chat_send","text":"hello"}`.
@@ -353,7 +377,7 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
                 send(&mut socket, Message::text(message))?;
                 (connected, last_line) = (Some((up, can)), newest.max(last_line));
             }
-            for outcome in [session.outcome(), session.chat_sent()].into_iter().flatten() {
+            for outcome in [session.channel(), session.outcome(), session.chat_sent()].into_iter().flatten() {
                 send(&mut socket, Message::text(outcome.to_string()))?;
             }
         }
@@ -458,9 +482,12 @@ mod tests {
         let ask = |body: &str| moderate_request(&format!(r#"{{"type":"moderate",{body}}}"#));
         assert_eq!(ask(r#""action":"timeout","user_id":"42","seconds":600"#), Some(Action::Ban { user_id: "42".into(), seconds: Some(600) }));
         assert_eq!(ask(r#""action":"ban","user_id":"42""#), Some(Action::Ban { user_id: "42".into(), seconds: None }));
-        for bad in [r#""action":"ban""#, r#""action":"ban","user_id":"1&x=2""#, r#""action":"timeout","user_id":"42""#, r#""action":"clear""#] {
+        for bad in [r#""action":"ban""#, r#""action":"ban","user_id":"1&x=2""#, r#""action":"timeout","user_id":"42""#, r#""action":"slow""#] {
             assert_eq!(ask(bad), None, "{bad}");
         }
+        assert_eq!(ask(r#""action":"clear""#), Some(Action::ClearChat));
+        assert_eq!(ask(r#""action":"slow","on":true"#), Some(Action::SlowMode(Some(30))));
+        assert_eq!(ask(r#""action":"followers","on":false"#), Some(Action::FollowersOnly(None)));
         assert_eq!(moderate_request(r#"{"type":"preview","fps":5}"#), None);
     }
 }
