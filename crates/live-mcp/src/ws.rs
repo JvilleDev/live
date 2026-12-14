@@ -1,9 +1,10 @@
 //! `/ws`: what a paired phone watches, over a WebSocket. The program (and in studio mode the
-//! edited scene) as JPEG pictures while it asks for them, the computer's and the stream's numbers every second, and the chat (read only).
+//! edited scene) as JPEG pictures while it asks for them, the audio meters ten times a second, the computer's and the stream's
+//! numbers every second, and the chat (read only).
 //! Kept apart from the MCP tools on purpose: agents do not get any of this.
 
 use crate::http;
-use live_engine::{ChatMessage, Metric, Metrics, PcStats, PreviewFrame, REMOTE_MAX_FPS};
+use live_engine::{AudioMeter, ChatMessage, Metric, Metrics, PcStats, PreviewFrame, REMOTE_MAX_FPS};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
@@ -45,6 +46,8 @@ pub trait Session {
     fn edit_frame(&mut self) -> Option<Arc<PreviewFrame>>;
     /// The `stats` message.
     fn stats(&mut self) -> Value;
+    /// The `audio` message.
+    fn audio(&mut self) -> Value;
     /// Whether the chat is connected, and its latest lines, oldest first.
     fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>);
 }
@@ -166,6 +169,18 @@ pub fn stats_message(pc: &PcStats, live: &Metrics, viewers: Option<u32>) -> Valu
     })
 }
 
+/// The `audio` message. A muted channel shows no level, as on the desktop.
+pub fn audio_message(meters: &[AudioMeter]) -> Value {
+    let channels: Vec<Value> = meters
+        .iter()
+        .map(|m| {
+            let peak = m.peak_db.value().filter(|_| !m.muted).map(|db| (*db as f64 * 10.0).round() / 10.0);
+            json!({ "channel": m.name, "peak_db": peak })
+        })
+        .collect();
+    json!({ "type": "audio", "channels": channels })
+}
+
 /// The chat lines after `after`, at most the history's length.
 fn chat_message(connected: bool, lines: &[ChatMessage], after: u64) -> Value {
     let new = &lines[lines.partition_point(|m| m.id <= after)..];
@@ -187,7 +202,7 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
 
     let (mut fps, mut edit) = (0, false);
     let now = Instant::now();
-    let (mut check_due, mut stats_due, mut chat_due) = (now, now, now);
+    let (mut check_due, mut stats_due, mut chat_due, mut audio_due) = (now, now, now, now);
     // The program's picture and the edited scene's.
     let mut picture_due = [now, now];
     let mut flow = Flow::new(now);
@@ -238,6 +253,12 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
                 let number = flow.sent(done - now, interval, done);
                 send(&mut socket, Message::Ping(number.to_be_bytes().to_vec().into()))?;
             }
+        }
+        // As often as the engine measures them.
+        if now >= audio_due {
+            audio_due = now + Duration::from_millis(100);
+            let audio = session.audio().to_string();
+            send(&mut socket, Message::text(audio))?;
         }
         if now >= stats_due {
             stats_due = now + Duration::from_secs(1);
@@ -317,6 +338,16 @@ mod tests {
         let message = stats_message(&PcStats::default(), &live, Some(0));
         assert_eq!(message["stream"], json!({ "kbps": 6500.0, "fps": 60.0, "dropped_network": 0, "viewers": 0 }));
         assert_eq!(message["live"]["dropped_encoder"], 0);
+    }
+
+    #[test]
+    fn muted_and_unmeasured_channels_have_no_level() {
+        let meter = |name: &str, peak_db, muted| AudioMeter { name: name.into(), peak_db, rms_db: Metric::Unavailable, clipped: false, muted, gain: 1.0, underruns: 0, error: None };
+        let meters = [meter("Mic", Metric::Value(-12.34), false), meter("Game", Metric::Value(-3.0), true), meter("Media", Metric::Unavailable, false)];
+        assert_eq!(
+            audio_message(&meters),
+            json!({ "type": "audio", "channels": [{ "channel": "Mic", "peak_db": -12.3 }, { "channel": "Game", "peak_db": null }, { "channel": "Media", "peak_db": null }] })
+        );
     }
 
     #[test]

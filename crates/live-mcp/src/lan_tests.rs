@@ -86,6 +86,10 @@ impl ws::Session for Still {
         json!({ "type": "stats" })
     }
 
+    fn audio(&mut self) -> Value {
+        json!({ "type": "audio", "channels": [] })
+    }
+
     fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>) {
         (true, Arc::new(vec![ChatMessage { id: 1, user: "Ann".into(), text: "hi".into(), ..Default::default() }]))
     }

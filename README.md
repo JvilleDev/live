@@ -98,6 +98,9 @@ window is minimized. Each picture is followed by a ping and at most three per st
 so a slow client gets fewer pictures rather than late ones; JPEG quality moves between 40 and 75 to
 keep the pace. Clients must answer pings, as WebSocket libraries do by themselves.
 
+Text messages from Live: `audio` ten times a second (`channels`, each with `channel` and `peak_db`,
+`null` while muted or without sound), `stats` every second and `chat` as lines arrive.
+
 Live sends:
 
 - binary: one JPEG of what is on air (or of the edited scene, see `edit`).

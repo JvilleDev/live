@@ -44,6 +44,10 @@ impl Session for EngineSession {
         ws::stats_message(&self.pc.sample(), &snapshot.metrics, viewers)
     }
 
+    fn audio(&mut self) -> Value {
+        ws::audio_message(&self.engine.snapshot().audio)
+    }
+
     fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>) {
         let snapshot = self.engine.snapshot();
         (snapshot.chat_connected, snapshot.chat)
