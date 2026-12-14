@@ -1,5 +1,9 @@
 package com.jvilledev.live
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -21,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,6 +34,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
@@ -52,6 +60,19 @@ const val MAX_DB = 12f
 fun gainToDb(gain: Float): Float = (20f * log10(gain.coerceAtLeast(1e-5f))).coerceIn(FLOOR_DB, MAX_DB)
 
 fun dbToGain(db: Float): Float = if (db <= FLOOR_DB) 0f else 10f.pow(db / 20f)
+
+// The meter's zones and fall speed, as on the desktop.
+private const val METER_TOP_DB = 0f
+private val Zones = listOf(
+    Triple(FLOOR_DB, -20f, Color(0xFF3FB950)),
+    Triple(-20f, -9f, Color(0xFFD29922)),
+    Triple(-9f, METER_TOP_DB, Accent),
+)
+private const val FALL_DB_PER_S = 30f
+
+/** How long the bar takes to get from [shown] to [target]: it rises at once and falls steadily. */
+fun meterMillis(shown: Float, target: Float): Int =
+    if (target >= shown) 60 else ((shown - target) / FALL_DB_PER_S * 1000).roundToInt()
 
 @Composable
 fun AudioTab(state: StudioState, model: RemoteViewModel) {
@@ -92,9 +113,16 @@ private fun Strip(channel: Channel, model: RemoteViewModel) {
             fontSize = 12.sp,
             fontFamily = Mono,
         )
-        Fader(channel.name, db, channel.muted, Modifier.weight(1f).padding(vertical = 8.dp)) { next ->
-            dragged = next
-            model.setGain(channel.name, dbToGain(next))
+        Row(
+            Modifier.weight(1f).padding(vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            // Read here, so ten messages a second redraw only the meters.
+            Meter { if (channel.muted) FLOOR_DB else model.feed.levels[channel.name] ?: FLOOR_DB }
+            Fader(channel.name, db, channel.muted, Modifier) { next ->
+                dragged = next
+                model.setGain(channel.name, dbToGain(next))
+            }
         }
         val icon = when {
             channel.name.contains("mic", ignoreCase = true) -> if (channel.muted) Icons.micOff else Icons.mic
@@ -115,6 +143,29 @@ private fun Strip(channel: Channel, model: RemoteViewModel) {
     }
 }
 
+/** The channel's sound right now, apart from where its fader is. */
+@Composable
+private fun Meter(peakDb: () -> Float) {
+    val target = peakDb().coerceIn(FLOOR_DB, METER_TOP_DB)
+    val shown = remember { Animatable(FLOOR_DB) }
+    LaunchedEffect(target) {
+        shown.animateTo(target, tween(meterMillis(shown.value, target), easing = LinearEasing))
+    }
+    Canvas(Modifier.width(10.dp).fillMaxHeight()) {
+        fun y(db: Float) = size.height * (db / FLOOR_DB)
+        fun band(low: Float, high: Float, color: Color) =
+            drawRect(color, Offset(0f, y(high)), Size(size.width, y(low) - y(high)))
+        for ((low, high, color) in Zones) {
+            band(low, high, color.copy(alpha = 0.18f))
+            if (shown.value > low) band(low, minOf(shown.value, high), color)
+        }
+        // A line every 6 dB.
+        for (step in 1 until 10) {
+            drawRect(Color.Black.copy(alpha = 0.6f), Offset(0f, y(-6f * step)), Size(size.width, 1.dp.toPx()))
+        }
+    }
+}
+
 /** Moves only by dragging, from where it is: a stray tap never jumps the level on air. */
 @Composable
 private fun Fader(name: String, db: Float, muted: Boolean, modifier: Modifier, onChange: (Float) -> Unit) {
@@ -123,7 +174,7 @@ private fun Fader(name: String, db: Float, muted: Boolean, modifier: Modifier, o
     val change by rememberUpdatedState(onChange)
     BoxWithConstraints(
         modifier
-            .width(64.dp)
+            .width(52.dp)
             .fillMaxHeight()
             .pointerInput(name) {
                 val knob = 28.dp.toPx()
@@ -145,7 +196,7 @@ private fun Fader(name: String, db: Float, muted: Boolean, modifier: Modifier, o
         val filled = travel * ((db - FLOOR_DB) / range)
         Box(Modifier.width(6.dp).fillMaxHeight().background(Track, RoundedCornerShape(3.dp)))
         Box(Modifier.width(6.dp).height(filled + 14.dp).background(if (muted) Muted else Accent, RoundedCornerShape(3.dp)))
-        Box(Modifier.offset(y = -filled).size(48.dp, 28.dp).background(Bright, RoundedCornerShape(8.dp)), Alignment.Center) {
+        Box(Modifier.offset(y = -filled).size(44.dp, 28.dp).background(Bright, RoundedCornerShape(8.dp)), Alignment.Center) {
             Box(Modifier.size(24.dp, 2.dp).background(Track))
         }
     }

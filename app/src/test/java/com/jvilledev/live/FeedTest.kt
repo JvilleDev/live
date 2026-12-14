@@ -16,6 +16,12 @@ class FeedTest {
     }
 
     @Test
+    fun mutedOrSilentChannelsHaveNoLevel() {
+        val message = parseFeed("""{"type":"audio","channels":[{"channel":"Mic","peak_db":-12.5},{"channel":"Game","peak_db":null}]}""")
+        assertEquals(FeedMessage.Levels(mapOf("Mic" to -12.5f)), message)
+    }
+
+    @Test
     fun readsChat() {
         val message = parseFeed("""{"type":"chat","connected":true,"messages":[{"id":"1","author":"a","color":null,"text":"hi"}]}""")
         assertEquals(FeedMessage.Chat(true, listOf(ChatLine("1", "a", null, "hi"))), message)

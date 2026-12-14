@@ -40,6 +40,8 @@ data class ChatLine(val id: String, val author: String, val color: String?, val 
 sealed interface FeedMessage {
     data class Numbers(val stats: Stats) : FeedMessage
     data class Chat(val connected: Boolean, val lines: List<ChatLine>) : FeedMessage
+    /** The peak of each channel in dBFS; a muted or silent one is left out. */
+    data class Levels(val peaks: Map<String, Float>) : FeedMessage
 }
 
 fun parseFeed(json: String): FeedMessage? = try {
@@ -65,6 +67,14 @@ fun parseFeed(json: String): FeedMessage? = try {
                     droppedNetwork = stream.number("dropped_network")?.toLong(),
                     viewers = stream.number("viewers")?.toLong(),
                 ),
+            )
+        }
+        "audio" -> {
+            val channels = root.getJSONArray("channels")
+            FeedMessage.Levels(
+                (0 until channels.length()).map { channels.getJSONObject(it) }
+                    .filterNot { it.isNull("peak_db") }
+                    .associate { it.getString("channel") to it.getDouble("peak_db").toFloat() },
             )
         }
         "chat" -> {
@@ -105,6 +115,8 @@ class Feed {
 
     var stats by mutableStateOf<Stats?>(null)
         private set
+    var levels by mutableStateOf(emptyMap<String, Float>())
+        private set
     var chat by mutableStateOf(emptyList<ChatLine>())
         private set
     var chatConnected by mutableStateOf(false)
@@ -134,6 +146,7 @@ class Feed {
                 frame = null
                 nextFrame = null
                 stats = null
+                levels = emptyMap()
                 chatConnected = false
                 delay(3_000)
             }
@@ -141,6 +154,7 @@ class Feed {
             frame = null
             nextFrame = null
             stats = null
+            levels = emptyMap()
             chat = emptyList()
             client.dispatcher.executorService.shutdown()
         }
@@ -170,6 +184,7 @@ class Feed {
                     if (!done.isActive) return
                     when (val message = parseFeed(text)) {
                         is FeedMessage.Numbers -> stats = message.stats
+                        is FeedMessage.Levels -> levels = message.peaks
                         is FeedMessage.Chat -> {
                             chatConnected = message.connected
                             chat = (chat + message.lines).distinctBy { it.id }.takeLast(CHAT_KEPT)
