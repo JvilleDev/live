@@ -1,8 +1,11 @@
 package com.jvilledev.live
 
 import android.text.format.DateUtils
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -201,28 +204,8 @@ internal fun confirmText(state: StudioState): String {
 @Composable
 private fun Preview(state: StudioState, feed: Feed) {
     Box(Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding().aspectRatio(16f / 9f)) {
-        val frame = feed.frame
-        StudioFade(state.studioMode && state.studioReady) { on ->
-            Box(Modifier.fillMaxSize(), Alignment.Center) {
-                if (on) {
-                    val next = lastPicture(feed.nextFrame)
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        StudioPicture(next, "Preview", Warning, Modifier.weight(1f))
-                        StudioPicture(frame, "Program", Accent, Modifier.weight(1f))
-                    }
-                } else if (frame != null) {
-                    Image(frame, "Stream preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                } else {
-                    Text(
-                        feed.problem ?: "Waiting for the picture…",
-                        color = Muted,
-                        fontSize = 14.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 32.dp),
-                    )
-                }
-            }
-        }
+        val open = studioProgress(state.studioMode && state.studioReady)
+        StudioStage(open, feed, margin = 0.dp, gap = 2.dp, top = 0.dp, bottom = 0.dp, corner = 0.dp)
         Row(Modifier.align(Alignment.TopStart).padding(10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (state.streaming) {
                 Badge(
@@ -238,14 +221,6 @@ private fun Preview(state: StudioState, feed: Feed) {
         feed.stats?.viewers?.let {
             Box(Modifier.align(Alignment.BottomEnd).padding(10.dp)) { Badge("$it viewers") }
         }
-    }
-}
-
-@Composable
-private fun StudioPicture(frame: ImageBitmap?, label: String, color: Color, modifier: Modifier) {
-    Box(modifier.aspectRatio(16f / 9f).border(2.dp, color)) {
-        if (frame != null) Image(frame, label, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-        Box(Modifier.align(Alignment.TopStart).padding(6.dp)) { Badge(label) }
     }
 }
 
@@ -331,14 +306,16 @@ private fun ScenesTab(state: StudioState, model: RemoteViewModel) {
                     Text("Studio mode", color = Bright, fontSize = 15.sp)
                     if (!state.studioReady) Text("Update Live on your PC to use it.", color = Muted, fontSize = 12.sp)
                 }
-                StudioFade(studio) { on ->
-                    if (on) {
-                        Button(
-                            onClick = model::transition,
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentStrong, contentColor = Color.White),
-                            modifier = Modifier.padding(end = 12.dp),
-                        ) { Text("Transition", fontWeight = FontWeight.SemiBold) }
-                    }
+                AnimatedVisibility(
+                    studio,
+                    enter = slideInHorizontally { it } + expandHorizontally(expandFrom = Alignment.Start),
+                    exit = slideOutHorizontally { it } + shrinkHorizontally(shrinkTowards = Alignment.Start),
+                ) {
+                    Button(
+                        onClick = model::transition,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentStrong, contentColor = Color.White),
+                        modifier = Modifier.padding(end = 12.dp),
+                    ) { Text("Transition", fontWeight = FontWeight.SemiBold) }
                 }
                 Switch(
                     checked = studio,
@@ -511,15 +488,12 @@ private fun SectionLabel(text: String) {
 @Composable
 internal fun SceneTile(scene: Scene, next: Boolean, height: Dp = 64.dp, onClick: () -> Unit) {
     val shape = RoundedCornerShape(16.dp)
-    // Faded, like the picture, when studio mode moves the marks.
-    val fill by animateColorAsState(if (scene.active) Selected else Raised, tween(300), label = "fill")
-    val edge by animateColorAsState(if (next) Warning else if (scene.active) Accent else Raised, tween(300), label = "edge")
     Box(
         Modifier
             .height(height)
             .clip(shape)
-            .background(fill)
-            .border(2.dp, edge, shape)
+            .background(if (scene.active) Selected else Raised)
+            .border(2.dp, if (next) Warning else if (scene.active) Accent else Raised, shape)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { selected = scene.active }
             .padding(horizontal = 8.dp),

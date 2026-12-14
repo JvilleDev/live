@@ -2,7 +2,8 @@ package com.jvilledev.live
 
 import android.app.Activity
 import android.text.format.DateUtils
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -44,10 +46,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -58,7 +62,9 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -205,33 +211,9 @@ private fun Stage(state: StudioState, model: RemoteViewModel, modifier: Modifier
 private fun Screen(state: StudioState, model: RemoteViewModel, modifier: Modifier) {
     val studio = state.studioMode && state.studioReady
     val feed = model.feed
+    val open = studioProgress(studio)
     Box(modifier.aspectRatio(16f / 9f).clip(RoundedCornerShape(14.dp)).background(Color.Black)) {
-        val frame = feed.frame
-        StudioFade(studio) { on ->
-            if (on) {
-                val next = lastPicture(feed.nextFrame)
-                Box(Modifier.fillMaxSize().padding(start = 8.dp, end = 8.dp, top = 36.dp, bottom = 60.dp), Alignment.Center) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        StudioShot(next, "Preview", Warning, Modifier.weight(1f))
-                        StudioShot(frame, "Program", Accent, Modifier.weight(1f))
-                    }
-                }
-            } else {
-                Box(Modifier.fillMaxSize(), Alignment.Center) {
-                    if (frame != null) {
-                        Image(frame, "Stream preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                    } else {
-                        Text(
-                            feed.problem ?: "Waiting for the picture…",
-                            color = Muted,
-                            fontSize = 14.sp,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 32.dp),
-                        )
-                    }
-                }
-            }
-        }
+        StudioStage(open, feed, margin = 8.dp, gap = 6.dp, top = 36.dp, bottom = 60.dp, corner = 10.dp)
         Box(Modifier.align(Alignment.TopStart).padding(10.dp)) { AirBadges(state) }
         Viewers(feed, Modifier.align(Alignment.TopEnd).padding(10.dp))
         if (state.studioReady) {
@@ -252,17 +234,15 @@ private fun Screen(state: StudioState, model: RemoteViewModel, modifier: Modifie
                         modifier = Modifier.semantics { contentDescription = "Studio mode" },
                     )
                 }
-                Box(Modifier.weight(1f)) {
-                    StudioFade(studio) { on ->
-                        if (on) {
-                            Button(
-                                onClick = model::transition,
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentStrong, contentColor = Color.White),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth().height(48.dp),
-                            ) { Text("Transition", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
-                        }
-                    }
+                // Rises from under the edge of the picture, and goes back there.
+                if (open > 0f) {
+                    Button(
+                        onClick = model::transition,
+                        enabled = studio,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentStrong, contentColor = Color.White),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).offset(y = 56.dp * (1f - open)),
+                    ) { Text("Transition", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
                 }
             }
         }
@@ -288,12 +268,67 @@ private fun Viewers(feed: Feed, modifier: Modifier) {
     feed.stats?.viewers?.let { Box(modifier) { Badge("$it viewers") } }
 }
 
+/** How far into studio mode the picture is, from 0 to 1. */
 @Composable
-private fun StudioShot(frame: ImageBitmap?, label: String, color: Color, modifier: Modifier) {
-    val shape = RoundedCornerShape(10.dp)
-    Box(modifier.aspectRatio(16f / 9f).clip(shape).background(Color.Black).border(2.dp, color, shape)) {
+internal fun studioProgress(studio: Boolean): Float {
+    val open by animateFloatAsState(if (studio) 1f else 0f, tween(350, easing = FastOutSlowInEasing), label = "studio")
+    return open
+}
+
+/**
+ * What fills the picture's area. Entering studio mode, what is on air shrinks into the right half as
+ * the preview slides in from the left; leaving it does the same backwards.
+ */
+@Composable
+internal fun StudioStage(open: Float, feed: Feed, margin: Dp, gap: Dp, top: Dp, bottom: Dp, corner: Dp) {
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+        val width = (maxWidth - margin * 2 - gap) / 2
+        val height = width * 9f / 16f
+        val y = top + (maxHeight - top - bottom - height) / 2
+        if (open > 0f) {
+            // Kept while it slides away, after Live has stopped sending it.
+            val kept = remember { arrayOfNulls<ImageBitmap>(1) }
+            feed.nextFrame?.let { kept[0] = it }
+            Shot(
+                kept[0],
+                "Preview",
+                Modifier.offset(lerp(-width, margin, open), y).size(width, height),
+                Warning,
+                open,
+                corner,
+            )
+        }
+        val frame = feed.frame
+        Shot(
+            frame,
+            "Program",
+            Modifier
+                .offset(lerp(0.dp, margin + width + gap, open), lerp(0.dp, y, open))
+                .size(lerp(maxWidth, width, open), lerp(maxHeight, height, open)),
+            Accent,
+            open,
+            corner,
+        )
+        if (frame == null && open == 0f) {
+            Text(
+                feed.problem ?: "Waiting for the picture…",
+                color = Muted,
+                fontSize = 14.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.align(Alignment.Center).padding(horizontal = 32.dp),
+            )
+        }
+    }
+}
+
+/** One picture; its frame and name come with studio mode. */
+@Composable
+private fun Shot(frame: ImageBitmap?, label: String, modifier: Modifier, color: Color, open: Float, corner: Dp) {
+    val shape = RoundedCornerShape(corner * open)
+    val edge = if (open > 0f) Modifier.border(2.dp * open, color, shape) else Modifier
+    Box(modifier.clip(shape).background(Color.Black).then(edge)) {
         if (frame != null) Image(frame, label, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-        Box(Modifier.align(Alignment.TopStart).padding(6.dp)) { Badge(label) }
+        if (open > 0f) Box(Modifier.align(Alignment.TopStart).padding(6.dp)) { Badge(label) }
     }
 }
 
@@ -328,18 +363,4 @@ fun ConfirmDialog(state: StudioState, onConfirm: () -> Unit, onClose: () -> Unit
             }
         }
     }
-}
-
-/** Between studio mode and the single picture, both ways: one fades into the other. */
-@Composable
-internal fun StudioFade(studio: Boolean, content: @Composable (Boolean) -> Unit) {
-    Crossfade(studio, animationSpec = tween(300), label = "studio", content = content)
-}
-
-/** The picture, or the last there was: leaving studio mode drops it while it is still fading out. */
-@Composable
-internal fun lastPicture(picture: ImageBitmap?): ImageBitmap? {
-    val kept = remember { arrayOfNulls<ImageBitmap>(1) }
-    if (picture != null) kept[0] = picture
-    return kept[0]
 }
