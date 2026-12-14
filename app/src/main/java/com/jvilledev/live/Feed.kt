@@ -35,11 +35,28 @@ data class Stats(
     val viewers: Long?,
 )
 
-data class ChatLine(val id: String, val author: String, val color: String?, val text: String)
+/** [userId] and [messageId] are Twitch's, what moderating asks for; `null` where there is none. */
+data class ChatLine(
+    val id: String,
+    val author: String,
+    val color: String?,
+    val text: String,
+    val userId: String? = null,
+    val messageId: String? = null,
+    val broadcaster: Boolean = false,
+)
 
 sealed interface FeedMessage {
     data class Numbers(val stats: Stats) : FeedMessage
-    data class Chat(val connected: Boolean, val lines: List<ChatLine>) : FeedMessage
+    data class Chat(
+        val connected: Boolean,
+        val lines: List<ChatLine>,
+        val canSend: Boolean = false,
+        val canModerate: Boolean = false,
+        val deleted: Set<String> = emptySet(),
+    ) : FeedMessage
+    /** How a message written here, or a moderation asked from here, ended. */
+    data class Result(val moderation: Boolean, val ok: Boolean, val text: String?) : FeedMessage
     /** The peak of each channel in dBFS; a muted or silent one is left out. */
     data class Levels(val peaks: Map<String, Float>) : FeedMessage
 }
@@ -79,6 +96,8 @@ fun parseFeed(json: String): FeedMessage? = try {
         }
         "chat" -> {
             val messages = root.getJSONArray("messages")
+            val deleted = root.optJSONArray("deleted")
+            fun JSONObject.id(key: String) = if (isNull(key)) null else optString(key).ifEmpty { null }
             FeedMessage.Chat(
                 root.getBoolean("connected"),
                 (0 until messages.length()).map { index ->
@@ -88,21 +107,83 @@ fun parseFeed(json: String): FeedMessage? = try {
                         author = line.getString("author"),
                         color = if (line.isNull("color")) null else line.getString("color"),
                         text = line.getString("text"),
+                        userId = line.id("user_id"),
+                        messageId = line.id("message_id"),
+                        broadcaster = line.optBoolean("broadcaster"),
                     )
                 },
+                canSend = root.optBoolean("can_send"),
+                canModerate = root.optBoolean("can_moderate"),
+                deleted = deleted?.let { ids -> (0 until ids.length()).map(ids::getString).toSet() }.orEmpty(),
             )
         }
+        "chat_sent", "moderation" -> FeedMessage.Result(
+            moderation = root.getString("type") == "moderation",
+            ok = root.getBoolean("ok"),
+            text = root.optString("text").ifEmpty { null },
+        )
         else -> null
     }
 } catch (_: JSONException) {
     null
 }
 
-private const val PREVIEW = """{"type":"preview","max_width":640,"fps":30,"edit":true}"""
+/** The heights the picture can be asked in; `null` is as tall as the PC's own preview. */
+val PreviewHeights = listOf(null, 360, 720, 1080)
+
+internal fun previewRequest(height: Int?) =
+    """{"type":"preview","max_width":640,"fps":30,"edit":true""" + (height?.let { ""","height":$it""" } ?: "") + "}"
 private const val CHAT_KEPT = 100
 
+/** The longest message Twitch takes. */
+const val CHAT_MAX = 500
+
+internal fun chatRequest(text: String) = JSONObject().put("type", "chat_send").put("text", text).toString()
+
+/** What can be done to who wrote a line; [wire] is what the PC calls it. */
+enum class Moderation(val wire: String, val seconds: Int? = null) {
+    Delete("delete"),
+    Timeout("timeout", 600),
+    Ban("ban"),
+    Shoutout("shoutout"),
+}
+
+internal fun moderationRequest(action: Moderation, line: ChatLine) = JSONObject()
+    .put("type", "moderate")
+    .put("action", action.wire)
+    .putOpt("user_id", line.userId)
+    .putOpt("message_id", line.messageId)
+    .putOpt("seconds", action.seconds)
+    .toString()
+
 /** What Live pushes while the screen is on: the picture, the numbers and the chat. */
-class Feed {
+class Feed(height: Int? = null) {
+    /** The resolution asked for the pictures. */
+    var height by mutableStateOf(height)
+        private set
+
+    @Volatile
+    private var socket: WebSocket? = null
+
+    /** Ask for another resolution, on the connection there is. */
+    fun choose(height: Int?) {
+        this.height = height
+        socket?.send(previewRequest(height))
+    }
+
+    /** Whether the PC's Twitch account may write in this chat, and moderate it. */
+    var canSend by mutableStateOf(false)
+        private set
+    var canModerate by mutableStateOf(false)
+        private set
+
+    var onResult: (FeedMessage.Result) -> Unit = {}
+
+    /** Writes in the chat; `false` when there is no connection to send it on. */
+    fun say(text: String) = socket?.send(chatRequest(text)) == true
+
+    fun moderate(action: Moderation, line: ChatLine) = socket?.send(moderationRequest(action, line)) == true
+
     var frame by mutableStateOf<ImageBitmap?>(null)
         private set
     /** The scene being prepared in studio mode. */
@@ -148,6 +229,8 @@ class Feed {
                 stats = null
                 levels = emptyMap()
                 chatConnected = false
+                canSend = false
+                canModerate = false
                 delay(3_000)
             }
         } finally {
@@ -156,6 +239,10 @@ class Feed {
             stats = null
             levels = emptyMap()
             chat = emptyList()
+            chatConnected = false
+            canSend = false
+            canModerate = false
+            socket = null
             client.dispatcher.executorService.shutdown()
         }
     }
@@ -167,7 +254,7 @@ class Feed {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     problem = null
                     chat = emptyList()
-                    webSocket.send(PREVIEW)
+                    webSocket.send(previewRequest(height))
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
@@ -187,8 +274,13 @@ class Feed {
                         is FeedMessage.Levels -> levels = message.peaks
                         is FeedMessage.Chat -> {
                             chatConnected = message.connected
-                            chat = (chat + message.lines).distinctBy { it.id }.takeLast(CHAT_KEPT)
+                            canSend = message.canSend
+                            canModerate = message.canModerate
+                            chat = (chat + message.lines).distinctBy { it.id }
+                                .filterNot { it.id in message.deleted }
+                                .takeLast(CHAT_KEPT)
                         }
+                        is FeedMessage.Result -> onResult(message)
                         null -> {}
                     }
                 }
@@ -209,6 +301,7 @@ class Feed {
                 }
             },
         )
+        this.socket = socket
         done.invokeOnCancellation { socket.cancel() }
     }
 }

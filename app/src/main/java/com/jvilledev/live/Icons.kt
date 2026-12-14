@@ -40,6 +40,7 @@ object Icons {
     val phone = lines("M8 3h8a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM11 18h2")
     val grid = lines("M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z")
     val chat = lines("M4 5h16v11H9l-5 4z")
+    val send = lines("M4 4l17 8-17 8 3-8zM7 12h14")
     val layers = lines("M12 4l9 5-9 5-9-5zM3 14l9 5 9-5")
     val faders = lines("M7 4v16M17 4v16M4 14h6M14 8h6")
     val eye = lines("M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 1 1 0 6a3 3 0 1 1 0-6")

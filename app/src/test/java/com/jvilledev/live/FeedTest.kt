@@ -22,6 +22,37 @@ class FeedTest {
     }
 
     @Test
+    fun asksForAHeightOnlyWhenOneIsChosen() {
+        assertEquals(false, previewRequest(null).contains("height"))
+        assertEquals(true, previewRequest(720).endsWith(""","height":720}"""))
+    }
+
+    @Test
+    fun readsWhatModeratingNeeds() {
+        val message = parseFeed(
+            """{"type":"chat","connected":true,"can_send":true,"can_moderate":true,"deleted":["1"],""" +
+                """"messages":[{"id":"2","author":"a","color":null,"text":"hi","user_id":"42","message_id":null,"broadcaster":false}]}""",
+        )
+        assertEquals(FeedMessage.Chat(true, listOf(ChatLine("2", "a", null, "hi", userId = "42")), true, true, setOf("1")), message)
+    }
+
+    @Test
+    fun readsHowARequestEnded() {
+        assertEquals(FeedMessage.Result(false, true, null), parseFeed("""{"type":"chat_sent","ok":true}"""))
+        assertEquals(FeedMessage.Result(true, false, "no"), parseFeed("""{"type":"moderation","ok":false,"text":"no"}"""))
+    }
+
+    @Test
+    fun writesWhatThePcReads() {
+        assertEquals("say \"hi\"", org.json.JSONObject(chatRequest("say \"hi\"")).getString("text"))
+        val timeout = org.json.JSONObject(moderationRequest(Moderation.Timeout, ChatLine("1", "a", null, "x", userId = "42")))
+        assertEquals("timeout", timeout.getString("action"))
+        assertEquals("42", timeout.getString("user_id"))
+        assertEquals(600, timeout.getInt("seconds"))
+        assertEquals(false, timeout.has("message_id"))
+    }
+
+    @Test
     fun readsChat() {
         val message = parseFeed("""{"type":"chat","connected":true,"messages":[{"id":"1","author":"a","color":null,"text":"hi"}]}""")
         assertEquals(FeedMessage.Chat(true, listOf(ChatLine("1", "a", null, "hi"))), message)

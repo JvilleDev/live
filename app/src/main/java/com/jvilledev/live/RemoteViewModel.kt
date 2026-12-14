@@ -1,6 +1,7 @@
 package com.jvilledev.live
 
 import android.app.Application
+import android.content.Context
 import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,8 +36,56 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     val configured: Boolean get() = client != null
     val connection: Connection? get() = client?.connection
 
+    private val preferences = application.getSharedPreferences("preview", Context.MODE_PRIVATE)
+
     /** Preview, stats and chat, pushed by the desktop. */
-    val feed = Feed()
+    val feed = Feed(preferences.getInt("height", 0).takeIf { it > 0 })
+
+    init {
+        feed.onResult = ::onChatResult
+    }
+
+    /** What is being written in the chat; here so that turning the phone keeps it. */
+    var draft by mutableStateOf("")
+    private var lastSaid = ""
+
+    /** Something that went well and is worth saying. */
+    var notice by mutableStateOf<String?>(null)
+        private set
+
+    fun dismissNotice() {
+        notice = null
+    }
+
+    fun sendChat() {
+        val text = draft.trim()
+        if (text.isEmpty()) return
+        if (feed.say(text)) {
+            lastSaid = text
+            draft = ""
+        } else {
+            actionError = "Not connected to Live."
+        }
+    }
+
+    fun moderate(action: Moderation, line: ChatLine) {
+        if (!feed.moderate(action, line)) actionError = "Not connected to Live."
+    }
+
+    private fun onChatResult(result: FeedMessage.Result) {
+        if (result.ok) {
+            if (result.moderation) notice = result.text
+            return
+        }
+        actionError = result.text ?: "Twitch refused it."
+        // Given back, so it need not be typed again.
+        if (!result.moderation && draft.isEmpty()) draft = lastSaid
+    }
+
+    fun setPreviewHeight(height: Int?) {
+        preferences.edit().putInt("height", height ?: 0).apply()
+        feed.choose(height)
+    }
 
     /** `null` until the desktop app has answered. */
     var state by mutableStateOf<StudioState?>(null)

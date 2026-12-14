@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -95,9 +96,12 @@ fun LandscapeDeck(state: StudioState, model: RemoteViewModel, tab: Tab, onTab: (
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Stage(state, model, Modifier.weight(1f))
-            Column(Modifier.width(300.dp).fillMaxHeight()) {
-                HealthStrip(state, model.feed.stats, inset = 4.dp, gap = 4.dp)
-                Problem(state, inset = 4.dp)
+            val typing = keyboardUp()
+            Column(Modifier.width(300.dp).fillMaxHeight().imePadding()) {
+                if (!typing) {
+                    HealthStrip(state, model.feed.stats, inset = 4.dp, gap = 4.dp)
+                    Problem(state, inset = 4.dp)
+                }
                 Box(Modifier.weight(1f).padding(top = 8.dp)) {
                     TabContent(panel, state, model, inset = 0.dp)
                 }
@@ -208,7 +212,10 @@ private fun Screen(state: StudioState, model: RemoteViewModel, modifier: Modifie
     Box(modifier.aspectRatio(16f / 9f).clip(RoundedCornerShape(14.dp)).background(Color.Black)) {
         StudioStage(open, feed, margin = 8.dp, gap = 6.dp, top = 36.dp, bottom = 60.dp, corner = 10.dp)
         Box(Modifier.align(Alignment.TopStart).padding(10.dp)) { AirBadges(state) }
-        Viewers(feed, Modifier.align(Alignment.TopEnd).padding(10.dp))
+        Row(Modifier.align(Alignment.TopEnd).padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Viewers(feed, Modifier)
+            PreviewQuality(feed.height, model::setPreviewHeight)
+        }
         if (state.studioReady) {
             Row(
                 Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(8.dp),

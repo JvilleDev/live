@@ -27,12 +27,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,10 +42,16 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -70,12 +73,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -107,6 +107,14 @@ fun RemoteScreen(model: RemoteViewModel) {
         onDispose { view.keepScreenOn = false }
     }
 
+    val notice = model.notice
+    LaunchedEffect(notice) {
+        if (notice != null) {
+            snackbar.showSnackbar(notice)
+            model.dismissNotice()
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         val state = model.state
         if (state == null) {
@@ -136,15 +144,19 @@ private fun Deck(state: StudioState, model: RemoteViewModel) {
         if (wide) {
             LandscapeDeck(state, model, tab, { tab = it }, askToStream)
         } else {
-            Column(Modifier.fillMaxSize()) {
-                Preview(state, feed)
-                HealthStrip(state, feed.stats)
-                Problem(state)
+            // With the keyboard up, what is left goes to the picture and the chat.
+            val typing = keyboardUp()
+            Column(Modifier.fillMaxSize().imePadding()) {
+                Preview(state, model)
+                if (!typing) {
+                    HealthStrip(state, feed.stats)
+                    Problem(state)
+                }
                 Box(Modifier.weight(1f)) { TabContent(tab, state, model) }
                 if (tab == Tab.Scenes || tab == Tab.Sources || tab == Tab.Audio) {
                     StreamActions(state, model, askToStream)
                 }
-                NavigationBar(tab) { tab = it }
+                if (!typing) NavigationBar(tab) { tab = it }
             }
         }
 
@@ -156,6 +168,9 @@ private fun Deck(state: StudioState, model: RemoteViewModel) {
     }
 }
 
+@Composable
+internal fun keyboardUp() = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
 /** The tab's content; [inset] is its margin at the sides, where the default is not wanted. */
 @Composable
 internal fun TabContent(tab: Tab, state: StudioState, model: RemoteViewModel, inset: Dp? = null) {
@@ -163,7 +178,7 @@ internal fun TabContent(tab: Tab, state: StudioState, model: RemoteViewModel, in
         Tab.Scenes -> ScenesTab(state, model)
         Tab.Sources -> SourcesTab(state, model, inset ?: 16.dp)
         Tab.Audio -> AudioTab(state, model, inset ?: 12.dp)
-        Tab.Chat -> Chat(model.feed, inset ?: 20.dp)
+        Tab.Chat -> ChatPanel(model, inset ?: 20.dp)
         Tab.Stats -> StatsTab(state, model.feed, inset ?: 20.dp)
     }
 }
@@ -201,7 +216,8 @@ internal fun confirmText(state: StudioState): String {
 
 /** The same size with or without studio mode, so that turning it on moves nothing underneath. */
 @Composable
-private fun Preview(state: StudioState, feed: Feed) {
+private fun Preview(state: StudioState, model: RemoteViewModel) {
+    val feed = model.feed
     Box(Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding().aspectRatio(16f / 9f)) {
         val open = studioProgress(state.studioMode && state.studioReady)
         StudioStage(open, feed, margin = 0.dp, gap = 2.dp, top = 0.dp, bottom = 0.dp, corner = 0.dp)
@@ -217,6 +233,7 @@ private fun Preview(state: StudioState, feed: Feed) {
             }
             state.recordingSecs?.let { Badge("REC " + DateUtils.formatElapsedTime(it), mono = true) }
         }
+        PreviewQuality(feed.height, model::setPreviewHeight, Modifier.align(Alignment.TopEnd).padding(4.dp))
         feed.stats?.viewers?.let {
             Box(Modifier.align(Alignment.BottomEnd).padding(10.dp)) { Badge("$it viewers") }
         }
@@ -337,60 +354,6 @@ private fun StreamActions(state: StudioState, model: RemoteViewModel, onStream: 
         RecordButton(state.recordingSecs != null) { model.setRecording(state.recordingSecs == null) }
         BigButton(if (state.streaming) "Stop stream" else "Go live", Modifier.weight(1f), onClick = onStream)
     }
-}
-
-@Composable
-private fun Chat(feed: Feed, inset: Dp = 20.dp) {
-    val lines = feed.chat
-    if (lines.isEmpty()) {
-        Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
-            Text(
-                when {
-                    feed.problem != null -> feed.problem!!
-                    feed.chatConnected -> "No messages yet."
-                    else -> "Chat is not connected in Live."
-                },
-                color = Muted,
-                textAlign = TextAlign.Center,
-            )
-        }
-        return
-    }
-    val list = rememberLazyListState()
-    // Reversed, so the newest stays at the bottom unless the finger has scrolled back.
-    LaunchedEffect(lines.last().id) {
-        if (list.firstVisibleItemIndex <= 1) list.scrollToItem(0)
-    }
-    LazyColumn(
-        state = list,
-        modifier = Modifier.fillMaxSize(),
-        reverseLayout = true,
-        contentPadding = PaddingValues(horizontal = inset, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        items(lines.asReversed(), key = { it.id }) { line ->
-            val color = authorColor(line.color)
-            Text(
-                buildAnnotatedString {
-                    withStyle(SpanStyle(color = color, fontWeight = FontWeight.SemiBold)) { append(line.author) }
-                    append("  ")
-                    append(line.text)
-                },
-                color = Bright,
-                fontSize = 15.sp,
-            )
-        }
-    }
-}
-
-/** The color the person chose, lightened when it would be lost on the dark background. */
-private fun authorColor(hex: String?): Color {
-    val value = hex?.removePrefix("#")?.takeIf { it.length == 6 }?.toLongOrNull(16) ?: return Accent
-    val color = Color(0xFF000000 or value)
-    val luminance = 0.2126f * color.red + 0.7152f * color.green + 0.0722f * color.blue
-    if (luminance >= 0.45f) return color
-    fun lift(channel: Float) = channel + (1 - channel) * 0.5f
-    return Color(lift(color.red), lift(color.green), lift(color.blue))
 }
 
 @Composable
@@ -578,5 +541,32 @@ private fun WaitingForLive(problem: String?, onChangeConnection: () -> Unit) {
         Spacer(Modifier.weight(1f))
         // The only way back if the token was wrong.
         TextButton(onClick = onChangeConnection) { Text("Change connection", color = Muted) }
+    }
+}
+
+/** How sharp the pictures are, on the picture itself: one tap to see it, another to change it. */
+@Composable
+internal fun PreviewQuality(height: Int?, onPick: (Int?) -> Unit, modifier: Modifier = Modifier) {
+    var open by remember { mutableStateOf(false) }
+    Box(modifier) {
+        Box(
+            Modifier
+                .clickable(role = Role.Button) { open = true }
+                .semantics { contentDescription = "Preview resolution" }
+                .padding(6.dp),
+        ) {
+            Badge(height?.let { "${it}p" } ?: "Auto")
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            PreviewHeights.forEach { choice ->
+                DropdownMenuItem(
+                    text = { Text(choice?.let { "${it}p" } ?: "Auto (same as the PC)") },
+                    onClick = {
+                        onPick(choice)
+                        open = false
+                    },
+                )
+            }
+        }
     }
 }
