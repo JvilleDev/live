@@ -2,6 +2,8 @@ package com.jvilledev.live
 
 import android.app.Activity
 import android.text.format.DateUtils
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -204,23 +207,30 @@ private fun Screen(state: StudioState, model: RemoteViewModel, modifier: Modifie
     val feed = model.feed
     Box(modifier.aspectRatio(16f / 9f).clip(RoundedCornerShape(14.dp)).background(Color.Black)) {
         val frame = feed.frame
-        if (studio) {
-            Box(Modifier.fillMaxSize().padding(start = 8.dp, end = 8.dp, top = 36.dp, bottom = 60.dp), Alignment.Center) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StudioShot(feed.nextFrame, "Preview", Warning, Modifier.weight(1f))
-                    StudioShot(frame, "Program", Accent, Modifier.weight(1f))
+        StudioFade(studio) { on ->
+            if (on) {
+                val next = lastPicture(feed.nextFrame)
+                Box(Modifier.fillMaxSize().padding(start = 8.dp, end = 8.dp, top = 36.dp, bottom = 60.dp), Alignment.Center) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StudioShot(next, "Preview", Warning, Modifier.weight(1f))
+                        StudioShot(frame, "Program", Accent, Modifier.weight(1f))
+                    }
+                }
+            } else {
+                Box(Modifier.fillMaxSize(), Alignment.Center) {
+                    if (frame != null) {
+                        Image(frame, "Stream preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                    } else {
+                        Text(
+                            feed.problem ?: "Waiting for the picture…",
+                            color = Muted,
+                            fontSize = 14.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 32.dp),
+                        )
+                    }
                 }
             }
-        } else if (frame != null) {
-            Image(frame, "Stream preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-        } else {
-            Text(
-                feed.problem ?: "Waiting for the picture…",
-                color = Muted,
-                fontSize = 14.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.align(Alignment.Center).padding(horizontal = 32.dp),
-            )
         }
         Box(Modifier.align(Alignment.TopStart).padding(10.dp)) { AirBadges(state) }
         Viewers(feed, Modifier.align(Alignment.TopEnd).padding(10.dp))
@@ -242,13 +252,17 @@ private fun Screen(state: StudioState, model: RemoteViewModel, modifier: Modifie
                         modifier = Modifier.semantics { contentDescription = "Studio mode" },
                     )
                 }
-                if (studio) {
-                    Button(
-                        onClick = model::transition,
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentStrong, contentColor = Color.White),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f).height(48.dp),
-                    ) { Text("Transition", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
+                Box(Modifier.weight(1f)) {
+                    StudioFade(studio) { on ->
+                        if (on) {
+                            Button(
+                                onClick = model::transition,
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentStrong, contentColor = Color.White),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth().height(48.dp),
+                            ) { Text("Transition", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
+                        }
+                    }
                 }
             }
         }
@@ -314,4 +328,18 @@ fun ConfirmDialog(state: StudioState, onConfirm: () -> Unit, onClose: () -> Unit
             }
         }
     }
+}
+
+/** Between studio mode and the single picture, both ways: one fades into the other. */
+@Composable
+internal fun StudioFade(studio: Boolean, content: @Composable (Boolean) -> Unit) {
+    Crossfade(studio, animationSpec = tween(300), label = "studio", content = content)
+}
+
+/** The picture, or the last there was: leaving studio mode drops it while it is still fading out. */
+@Composable
+internal fun lastPicture(picture: ImageBitmap?): ImageBitmap? {
+    val kept = remember { arrayOfNulls<ImageBitmap>(1) }
+    if (picture != null) kept[0] = picture
+    return kept[0]
 }

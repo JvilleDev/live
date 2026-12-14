@@ -1,6 +1,8 @@
 package com.jvilledev.live
 
 import android.text.format.DateUtils
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -200,21 +202,26 @@ internal fun confirmText(state: StudioState): String {
 private fun Preview(state: StudioState, feed: Feed) {
     Box(Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding().aspectRatio(16f / 9f)) {
         val frame = feed.frame
-        if (state.studioMode && state.studioReady) {
-            Row(Modifier.align(Alignment.Center), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                StudioPicture(feed.nextFrame, "Preview", Warning, Modifier.weight(1f))
-                StudioPicture(frame, "Program", Accent, Modifier.weight(1f))
+        StudioFade(state.studioMode && state.studioReady) { on ->
+            Box(Modifier.fillMaxSize(), Alignment.Center) {
+                if (on) {
+                    val next = lastPicture(feed.nextFrame)
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        StudioPicture(next, "Preview", Warning, Modifier.weight(1f))
+                        StudioPicture(frame, "Program", Accent, Modifier.weight(1f))
+                    }
+                } else if (frame != null) {
+                    Image(frame, "Stream preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                } else {
+                    Text(
+                        feed.problem ?: "Waiting for the picture…",
+                        color = Muted,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 32.dp),
+                    )
+                }
             }
-        } else if (frame != null) {
-            Image(frame, "Stream preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-        } else {
-            Text(
-                feed.problem ?: "Waiting for the picture…",
-                color = Muted,
-                fontSize = 14.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.align(Alignment.Center).padding(horizontal = 32.dp),
-            )
         }
         Row(Modifier.align(Alignment.TopStart).padding(10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (state.streaming) {
@@ -324,12 +331,14 @@ private fun ScenesTab(state: StudioState, model: RemoteViewModel) {
                     Text("Studio mode", color = Bright, fontSize = 15.sp)
                     if (!state.studioReady) Text("Update Live on your PC to use it.", color = Muted, fontSize = 12.sp)
                 }
-                if (studio) {
-                    Button(
-                        onClick = model::transition,
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentStrong, contentColor = Color.White),
-                        modifier = Modifier.padding(end = 12.dp),
-                    ) { Text("Transition", fontWeight = FontWeight.SemiBold) }
+                StudioFade(studio) { on ->
+                    if (on) {
+                        Button(
+                            onClick = model::transition,
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentStrong, contentColor = Color.White),
+                            modifier = Modifier.padding(end = 12.dp),
+                        ) { Text("Transition", fontWeight = FontWeight.SemiBold) }
+                    }
                 }
                 Switch(
                     checked = studio,
@@ -502,12 +511,15 @@ private fun SectionLabel(text: String) {
 @Composable
 internal fun SceneTile(scene: Scene, next: Boolean, height: Dp = 64.dp, onClick: () -> Unit) {
     val shape = RoundedCornerShape(16.dp)
+    // Faded, like the picture, when studio mode moves the marks.
+    val fill by animateColorAsState(if (scene.active) Selected else Raised, tween(300), label = "fill")
+    val edge by animateColorAsState(if (next) Warning else if (scene.active) Accent else Raised, tween(300), label = "edge")
     Box(
         Modifier
             .height(height)
             .clip(shape)
-            .background(if (scene.active) Selected else Raised)
-            .border(2.dp, if (next) Warning else if (scene.active) Accent else Raised, shape)
+            .background(fill)
+            .border(2.dp, edge, shape)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { selected = scene.active }
             .padding(horizontal = 8.dp),
