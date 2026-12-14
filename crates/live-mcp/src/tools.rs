@@ -1,6 +1,6 @@
 //! MCP tool definitions and their implementation over the engine's public API.
 
-use live_engine::{Command, CountdownAction, Engine, ItemPatch, MicFilters, StreamState, Transition, VideoPatch, scene::{Countdown, SourceKind, TextStyle}, secrets, twitch::Login};
+use live_engine::{Command, CountdownAction, Engine, ItemPatch, MediaAction, MicFilters, PlayState, StreamState, Transition, VideoPatch, scene::{Countdown, SourceKind, TextStyle}, secrets, twitch::Login};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -26,18 +26,19 @@ pub fn list() -> Vec<Value> {
         tool("set_active_scene", "Switch the program scene.", json!({ "scene_id": id("scene id") }), &["scene_id"]),
         tool("set_studio_mode", "Studio mode holds scene edits back from the stream until studio_transition. Turning it off keeps the scene on air and sends the edits.", json!({ "enabled": { "type": "boolean" } }), &["enabled"]),
         tool("select_preview_scene", "Studio mode only: choose the scene being edited and previewed, without changing what is on air.", json!({ "scene_id": id("scene id") }), &["scene_id"]),
-        tool("studio_transition", "Studio mode only: send the edited scenes to air.", json!({}), &[]),
+        tool("studio_transition", "Studio mode only: send the edited scenes to air. The preview scene goes on air and the one that was on air becomes the preview.",json!({}), &[]),
         tool("remove_scene", "Delete a scene and its items.", json!({ "scene_id": id("scene id") }), &["scene_id"]),
         tool(
             "add_source",
-            "Create a source and place it on top of a scene (default: active scene). A name that already belongs to a source of that type places that same source instead.Needs by type: window: window_title and/or exe from list_windows; display: display (0-based); image: path; video: path (looping optional); text: text; countdown, text and chat accept font, font_size, bold, color; countdown: seconds; avatar: path (silent image), talking_path; chat: channel; alerts: follow_image, sub_image, bits_image, raid_image, sound, seconds, all optional (needs Twitch connected); chat also takes background (picture while there are no messages); viewers: nothing; discord: nothing (needs Discord connected in Settings); browser: url (width, height, css optional); color: color; scene: source_scene_id.",
+            "Create a source and place it on top of a scene (default: active scene). A name that already belongs to a source of that type places that same source instead.Needs by type: window: window_title and/or exe from list_windows (include_audio also mixes the sound of its program); display: display (0-based); image: path; video: path (looping optional); text: text; countdown, text and chat accept font, font_size, bold, color; countdown: seconds; avatar: path (silent image), talking_path; chat: channel; alerts: follow_image, sub_image, bits_image, raid_image, sound, seconds, all optional (needs Twitch connected); chat also takes background (picture while there are no messages); viewers: nothing; discord: nothing (needs Discord connected in Settings); browser: url (width, height, css optional); color: color; scene: source_scene_id; music: files, or path to a folder of them (a playlist with its own mixer channel; give scenes the same name to share it, so it keeps playing across them).",
             json!({
-                "type": { "type": "string", "enum": ["window", "display", "image", "video", "text", "countdown", "avatar", "chat", "alerts", "viewers", "discord", "audio_input", "audio_output", "app_audio", "browser", "color", "scene"] },
+                "type": { "type": "string", "enum": ["window", "display", "image", "video", "text", "countdown", "avatar", "chat", "alerts", "viewers", "discord", "audio_input", "audio_output", "app_audio", "browser", "color", "scene", "music"] },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "music: absolute audio file paths, played in order and over again while on air" },
                 "follow_image": id("alerts: picture for follows"), "sub_image": id("alerts: picture for subscriptions"), "bits_image": id("alerts: picture for bits"), "raid_image": id("alerts: picture for raids"), "sound": id("alerts: sound file"), "background": id("chat: picture shown while empty"),
                 "display": num("0-based display index"), "looping": { "type": "boolean" }, "hide_after": num("chat: seconds a message stays, 0 = always"), "hide_empty": { "type": "boolean", "description": "viewers: fade out while nobody is watching" }, "text": id("text to show"), "font_size": num("8..400"), "font": id("installed font family, see list_fonts"), "bold": { "type": "boolean" },
                 "seconds": num("countdown length"), "until": id("count down to this time of day, HH:MM"), "end_text": id("shown at zero"), "next_scene_id": id("scene to switch to at zero"), "talking_path": id("image shown while talking"), "channel": id("Twitch channel"), "source_scene_id": id("scene to embed"),
                 "name": id("display name"), "scene_id": id("scene id"),
-                "window_title": id("window title"), "exe": id("process name, e.g. chrome.exe"),
+                "include_audio": { "type": "boolean", "description": "window: also capture the sound of its program" }, "window_title": id("window title"), "exe": id("process name, e.g. chrome.exe"),
                 "path": id("absolute image or video path"), "url": id("web page address"), "css": id("extra style for the web page"), "color": id("#RRGGBB[AA]"),
                 "x": num("canvas px"), "y": num("canvas px"), "width": num("canvas px"), "height": num("canvas px")
             }),
@@ -46,12 +47,13 @@ pub fn list() -> Vec<Value> {
         tool(
             "update_item",
             "Move, resize, crop, show/hide or change opacity of a scene item. Position/size are canvas pixels; crop is source pixels.",
-            json!({ "item_id": id("item id"), "x": num("px"), "y": num("px"), "width": num("px"), "height": num("px"), "opacity": num("0..1"), "visible": { "type": "boolean" }, "locked": { "type": "boolean" }, "fit_to_canvas": { "type": "boolean" }, "crop_left": num("px"), "crop_top": num("px"), "crop_right": num("px"), "crop_bottom": num("px") }),
+            json!({ "item_id": id("item id"), "x": num("px"), "y": num("px"), "width": num("px"), "height": num("px"), "opacity": num("0..1"), "rotation": num("degrees clockwise"), "visible": { "type": "boolean" }, "locked": { "type": "boolean" }, "fit_to_canvas": { "type": "boolean" }, "crop_left": num("px"), "crop_top": num("px"), "crop_right": num("px"), "crop_bottom": num("px"), "color": id("#RRGGBB mark for the source in the list, or \"none\"") }),
             &["item_id"],
         ),
         tool("reorder_item", "Set an item's draw order within its scene (0 = bottom).", json!({ "item_id": id("item id"), "index": num("0-based") }), &["item_id", "index"]),
         tool("remove_item", "Remove an item (and its source if unused).", json!({ "item_id": id("item id") }), &["item_id"]),
-        tool("set_audio", "Mute or set linear gain of a mixer channel (see get_state audio).", json!({ "channel": id("mixer channel name"), "muted": { "type": "boolean" }, "gain": num("0..4") }), &["channel"]),
+        tool("set_audio", "Mute, set linear gain or monitor a mixer channel (see get_state audio). monitor plays the channel on the user's own output (headphones) without changing the stream or recording; mute and gain apply to it too.", json!({ "channel": id("mixer channel name"), "muted": { "type": "boolean" }, "gain": num("0..4"), "monitor": { "type": "boolean" } }), &["channel"]),
+        tool("music_control", "Control a playlist that is on screen (get_state audio gives its player). stop goes back to the start of the track.", json!({ "channel": id("mixer channel name of the playlist"), "action": { "type": "string", "enum": ["toggle", "play", "pause", "stop", "next", "previous", "seek"] }, "seconds": num("seek: seconds into the track") }), &["channel", "action"]),
         tool("set_video_config", "Change output settings (rejected while streaming).", json!({ "bitrate_kbps": num("500..20000"), "fps": num("30 or 60"), "output_width": num("even"), "output_height": num("even"), "encoder": { "type": "string", "enum": ["auto", "nvenc", "hardware", "software"] } }), &[]),
         tool("start_stream", "Go live on every destination the user turned on (Twitch and the others). Only works if the user enabled agent stream control in the app.", json!({}), &[]),
         tool("stop_stream", "Stop the current stream.", json!({}), &[]),
@@ -85,6 +87,21 @@ fn parse_color(s: &str) -> Result<Vec<u8>, String> {
         v.push(255);
     }
     Ok(v)
+}
+
+/// The sound files directly in `folder`, by name.
+fn audio_files(folder: &str) -> Result<Vec<String>, String> {
+    let entries = std::fs::read_dir(folder).map_err(|e| format!("cannot read folder: {e}"))?;
+    let mut files: Vec<String> = entries
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.is_file() && p.extension().and_then(|x| x.to_str()).is_some_and(|x| ["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"].iter().any(|k| x.eq_ignore_ascii_case(k))))
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Err("no sound files in that folder".into());
+    }
+    Ok(files)
 }
 
 /// "HH:MM".
@@ -155,7 +172,7 @@ fn state(engine: &Engine) -> Value {
                     let t = &i.transform;
                     json!({
                         "item_id": i.id, "name": src.map(|x| &x.name), "source": src.map(|x| public_kind(&x.kind)), "visible": i.visible, "locked": i.locked,
-                        "x": t.x, "y": t.y, "size": t.size, "scale": [t.scale_x, t.scale_y], "crop": t.crop, "opacity": t.opacity,
+                        "x": t.x, "y": t.y, "size": t.size, "scale": [t.scale_x, t.scale_y], "crop": t.crop, "opacity": t.opacity, "rotation": t.rotation,
                         "native_size": status.and_then(|x| x.size), "error": status.and_then(|x| x.error.as_ref())
                     })
                 })
@@ -167,7 +184,18 @@ fn state(engine: &Engine) -> Value {
     let audio: Vec<Value> = s
         .audio
         .iter()
-        .map(|a| json!({ "channel": a.name, "muted": a.muted, "gain": a.gain, "peak_db": a.peak_db.value(), "rms_db": a.rms_db.value(), "error": a.error }))
+        .map(|a| {
+            let mut channel = json!({ "channel": a.name, "muted": a.muted, "gain": a.gain, "monitor": a.monitor, "monitor_error": a.monitor_error, "peak_db": a.peak_db.value(), "rms_db": a.rms_db.value(), "error": a.error });
+            if let Some(p) = s.players.iter().find(|p| Some(p.source) == a.source).map(|p| &p.progress) {
+                let state = match p.state {
+                    PlayState::Playing => "playing",
+                    PlayState::Paused => "paused",
+                    PlayState::Stopped => "stopped",
+                };
+                channel["player"] = json!({ "state": state, "track": p.track + 1, "tracks": p.tracks, "title": p.title, "position_secs": p.position_secs, "duration_secs": p.duration_secs });
+            }
+            channel
+        })
         .collect();
     json!({
         "scenes": scenes,
@@ -363,7 +391,8 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
                         .find(|w| title.is_none_or(|t| w.title == t) && exe.is_none_or(|e| w.exe.eq_ignore_ascii_case(e)))
                         .ok_or("no open window matches")?;
                     let name = w.exe.clone();
-                    (SourceKind::WindowCapture { title: w.title, class: w.class, exe: w.exe }, name)
+                    let audio = a["include_audio"].as_bool().unwrap_or(false);
+                    (SourceKind::WindowCapture { title: w.title, class: w.class, exe: w.exe, audio }, name)
                 }
                 "image" => {
                     let path = str_arg(&a, "path")?;
@@ -452,6 +481,16 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
                     (SourceKind::AppAudio { exe }, name)
                 }
                 "scene" => (SourceKind::NestedScene { scene: uuid_arg(&a, "source_scene_id")? }, "Scene".to_string()),
+                "music" => {
+                    let files: Vec<String> = match a["path"].as_str() {
+                        Some(folder) => audio_files(folder)?,
+                        None => serde_json::from_value(a["files"].clone()).map_err(|_| "give files or path")?,
+                    };
+                    if let Some(missing) = files.iter().find(|f| !std::path::Path::new(f).is_file()) {
+                        return Err(format!("no such file: {missing}"));
+                    }
+                    (SourceKind::MusicPlaylist { files }, "Music".to_string())
+                }
                 other => return Err(format!("unknown source type: {other}")),
             };
             let name = a["name"].as_str().unwrap_or(&default_name).to_string();
@@ -476,8 +515,21 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
         }
         "update_item" => {
             let id = uuid_arg(&a, "item_id")?;
+            // "#RRGGBB" marks the source's row in the list; "none" takes the mark away.
+            let color = match a["color"].as_str() {
+                Some("none") => Some(None),
+                Some(c) => Some(Some(parse_color(c)?)),
+                None => None,
+            };
             let patch: ItemPatch = serde_json::from_value(a).map_err(|e| e.to_string())?;
-            engine.edit(|s| s.update_item(id, &patch))?;
+            engine.edit(|s| {
+                s.update_item(id, &patch)?;
+                if let Some(color) = &color {
+                    let source = s.collection.scenes.iter().flat_map(|x| &x.items).find(|i| i.id == id).map(|i| i.source).ok_or("unknown item")?;
+                    s.set_source_color(source, color.as_ref().map(|c| [c[0], c[1], c[2]]))?;
+                }
+                Ok(())
+            })?;
             text(json!({ "ok": true }))
         }
         "reorder_item" => {
@@ -493,10 +545,37 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
         }
         "set_audio" => {
             let channel = str_arg(&a, "channel")?;
-            let sources = engine.studio().collection.sources;
-            let known = sources.values().filter(|s| s.kind.is_audio()).map(|s| s.name.clone()).chain(["Media".to_string()]);
-            let name = known.into_iter().find(|n| n.eq_ignore_ascii_case(channel)).ok_or("unknown channel")?;
-            engine.edit(|s| s.set_level(&name, a["gain"].as_f64().map(|g| g as f32), a["muted"].as_bool()))?;
+            let name = engine.studio().channel_names().into_iter().find(|n| n.eq_ignore_ascii_case(channel)).ok_or("unknown channel")?;
+            engine.edit(|s| {
+                s.set_level(&name, a["gain"].as_f64().map(|g| g as f32), a["muted"].as_bool())?;
+                match a["monitor"].as_bool() {
+                    Some(monitor) => s.set_monitor(&name, monitor),
+                    None => Ok(()),
+                }
+            })?;
+            text(json!({ "ok": true }))
+        }
+        "music_control" => {
+            let channel = str_arg(&a, "channel")?;
+            let snap = engine.snapshot();
+            let source = snap
+                .audio
+                .iter()
+                .filter(|m| m.name.eq_ignore_ascii_case(channel))
+                .filter_map(|m| m.source)
+                .find(|id| snap.players.iter().any(|p| p.source == *id))
+                .ok_or("that channel is not a playlist on screen")?;
+            let action = match str_arg(&a, "action")? {
+                "toggle" => MediaAction::PlayPause,
+                "play" => MediaAction::Play,
+                "pause" => MediaAction::Pause,
+                "stop" => MediaAction::Stop,
+                "next" => MediaAction::Next,
+                "previous" => MediaAction::Previous,
+                "seek" => MediaAction::Seek(a["seconds"].as_f64().ok_or("missing argument: seconds")?),
+                other => return Err(format!("unknown action: {other}")),
+            };
+            engine.send(Command::Media { source, action });
             text(json!({ "ok": true }))
         }
         "set_video_config" => {

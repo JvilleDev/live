@@ -34,6 +34,8 @@ pub enum CaptureKind {
     Output(String),
     /// Only what one process and its children play (Windows 10 2004 or later).
     Process(u32),
+    /// Everything that plays except one process and its children, on every output.
+    AllBut(u32),
 }
 
 #[derive(Default)]
@@ -183,7 +185,10 @@ unsafe fn run(
 /// The audio client for `kind`, and the stream flags it needs.
 unsafe fn open(kind: &CaptureKind) -> Result<(IAudioClient, u32), AudioError> {
     if let CaptureKind::Process(pid) = kind {
-        return Ok((unsafe { process_client(*pid)? }, AUDCLNT_STREAMFLAGS_LOOPBACK));
+        return Ok((unsafe { process_client(*pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)? }, AUDCLNT_STREAMFLAGS_LOOPBACK));
+    }
+    if let CaptureKind::AllBut(pid) = kind {
+        return Ok((unsafe { process_client(*pid, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE)? }, AUDCLNT_STREAMFLAGS_LOOPBACK));
     }
     // SAFETY: COM calls on interfaces owned here; the id string outlives the call using it.
     unsafe {
@@ -218,11 +223,11 @@ struct BlobVariant {
     data: *const u8,
 }
 
-unsafe fn process_client(pid: u32) -> Result<IAudioClient, AudioError> {
+unsafe fn process_client(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IAudioClient, AudioError> {
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId: pid, ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE },
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId: pid, ProcessLoopbackMode: mode },
         },
     };
     let variant = BlobVariant { vt: VT_BLOB.0, reserved: [0; 3], size: size_of_val(&params) as u32, data: (&raw const params).cast() };

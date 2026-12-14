@@ -6,13 +6,17 @@
 
 mod audio;
 mod speech;
+mod speech_model;
+pub use speech_model::{SpeechModel, download_speech_model, speech_model};
 mod avatar;
 mod stinger;
 mod transitions;
 pub use transitions::{Custom, Direction, Effect, Shape};
 mod countdown;
+mod chat_commands;
 mod destinations;
 pub mod platforms;
+pub use chat_commands::ChatCommand;
 pub use destinations::{Destination, Service};
 mod engine;
 mod feed;
@@ -41,7 +45,7 @@ mod sources;
 mod studio;
 mod sysmetrics;
 
-pub use engine::Engine;
+pub use engine::{Engine, TRANSITION_RUNNING};
 pub use live_core::{EncoderChoice, Metric};
 pub use gesture::{Grip, Modifiers as GripKeys, drag, item_rect};
 pub use import::ImportReport;
@@ -53,6 +57,7 @@ pub use live_cam::{Control as CameraControl, link as external_cam_link, preview 
 pub use live_scene as scene;
 pub use live_twitch as twitch;
 pub use live_discord as discord;
-pub use snapshot::{AudioMeter, Command, Metrics, CountdownAction, CountdownStatus, PreviewFrame, Recording, Screenshot, Snapshot, SourceStatus, StreamState, Target, TargetStatus, WindowEntry};
-pub use studio::{AudioSettings, DEVICE_OFF, ItemPatch, Level, MicFilters, Program, Studio, Transition, VideoPatch, WEB_AUDIO, channel_name, config_dir};
+pub use snapshot::{AudioMeter, Command, Metrics, CountdownAction, CountdownStatus, PlayerStatus, PreviewFrame, Recording, Screenshot, Snapshot, SourceStatus, StreamState, StreamSummary, Target, TargetStatus, WindowEntry};
+pub use media::{MediaAction, PlayState, Progress};
+pub use studio::{ALERTS, AudioSettings, DEVICE_OFF, STINGER, ItemPatch, Level, MicFilters, Program, Studio, Transition, VideoPatch, WEB_AUDIO, channel_name, config_dir};
 pub use live_audio::{AudioDevice, devices as audio_devices, playing_applications};

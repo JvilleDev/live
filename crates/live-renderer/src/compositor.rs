@@ -12,15 +12,21 @@ use windows::{
 };
 
 const HLSL: &str = r#"
-cbuffer C : register(b0) { float4 rect; float4 params; float4 src; float4 wipe; float4 tint; float4 key; };   // rect: ndc x0,y0,w,h ; params: opacity, opaque, key smoothness, key on ; src: u0,v0,du,dv ; wipe: shape, progress, softness, invert
+cbuffer C : register(b0) { float4 rect; float4 params; float4 src; float4 wipe; float4 tint; float4 key; float4 spin; float4 pivot; };   // rect: ndc x0,y0,w,h ; params: opacity, opaque, key smoothness, key on ; src: u0,v0,du,dv ; wipe: shape, progress, softness, invert
 // tint: brightness, contrast, saturation ; key: r, g, b, similarity
+// spin: cos, sin, target width, target height ; pivot: the point turned around, as a fraction of rect
 Texture2D tex : register(t0);
 SamplerState samp : register(s0);
 struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 VSOut vs(uint id : SV_VertexID) {
     float2 uv = float2(id & 1, id >> 1);
     VSOut o;
-    o.pos = float4(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w, 0, 1);
+    float2 about = rect.xy + pivot.xy * rect.zw;
+    // Turned clockwise in pixels, where x and y measure the same.
+    float2 pixels = float2(spin.z, -spin.w) * 0.5;
+    float2 d = (rect.xy + uv * rect.zw - about) * pixels;
+    d = float2(d.x * spin.x - d.y * spin.y, d.x * spin.y + d.y * spin.x);
+    o.pos = float4(about + d / pixels, 0, 1);
     o.uv = src.xy + uv * src.zw;
     return o;
 }
@@ -72,6 +78,10 @@ pub struct Layer<'a> {
     pub wipe: Option<Wipe>,
     /// The source's picture filters.
     pub look: Look,
+    /// Degrees clockwise around `origin`.
+    pub rotation: f32,
+    /// The point of `dest` that stays put, as fractions of its size.
+    pub origin: [f32; 2],
 }
 
 /// How a layer's colors are changed.
@@ -176,7 +186,7 @@ impl Compositor {
 
             let mut cbuf = None;
             device.CreateBuffer(
-                &D3D11_BUFFER_DESC { ByteWidth: 96, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() },
+                &D3D11_BUFFER_DESC { ByteWidth: 128, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() },
                 None,
                 Some(&mut cbuf),
             )?;
@@ -288,7 +298,8 @@ impl Compositor {
                     Some(([r, g, b], similarity, smoothness)) => ([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, similarity], smoothness.max(0.001), 1.0),
                     None => ([0.0; 4], 1.0, 0.0),
                 };
-                let data: [f32; 24] = [
+                let (sin, cos) = l.rotation.to_radians().sin_cos();
+                let data: [f32; 32] = [
                     r.x / cw * 2.0 - 1.0,
                     1.0 - r.y / ch * 2.0,
                     r.w / cw * 2.0,
@@ -313,6 +324,14 @@ impl Compositor {
                     key[1],
                     key[2],
                     key[3],
+                    cos,
+                    sin,
+                    cw,
+                    ch,
+                    l.origin[0],
+                    l.origin[1],
+                    0.0,
+                    0.0,
                 ];
                 self.ctx.UpdateSubresource(&self.cbuf, 0, None, data.as_ptr() as *const _, 0, 0);
                 self.ctx.PSSetShaderResources(0, Some(&[Some(srv)]));

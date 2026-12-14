@@ -14,6 +14,12 @@ pub enum Entry {
     Item(SharedString, Action),
     /// An item with a square of its color (RGB) before the label.
     Swatch(u32, SharedString, Action),
+    /// Who or what the menu is about; not clickable.
+    Header(SharedString),
+    /// Asks once more on the spot: the first click turns the row into `sure`, the second does it.
+    Confirm { label: SharedString, sure: SharedString, action: Action },
+    /// A label with several short choices on one row.
+    Row(SharedString, Vec<(SharedString, Action)>),
     Separator,
 }
 
@@ -65,16 +71,23 @@ struct Request {
     /// The selector the menu belongs to; it opens beside it instead of at `at`.
     trigger: Option<Bounds<Pixels>>,
     entries: Rc<Vec<Entry>>,
+    /// Takes the place of the menu just used, where it was.
+    follow: bool,
 }
 impl Global for Request {}
 
 pub fn open(at: Point<Pixels>, entries: Vec<Entry>, cx: &mut App) {
-    request(at, None, entries, cx);
+    request(at, None, false, entries, cx);
 }
 
-fn request(at: Point<Pixels>, trigger: Option<Bounds<Pixels>>, entries: Vec<Entry>, cx: &mut App) {
+fn request(at: Point<Pixels>, trigger: Option<Bounds<Pixels>>, follow: bool, entries: Vec<Entry>, cx: &mut App) {
     let serial = cx.try_global::<Request>().map_or(0, |r| r.serial) + 1;
-    cx.set_global(Request { serial, at, trigger, entries: Rc::new(entries) });
+    cx.set_global(Request { serial, at, trigger, follow, entries: Rc::new(entries) });
+}
+
+/// The next step of the menu just used, drawn where that one was.
+pub fn follow(entries: Vec<Entry>, cx: &mut App) {
+    request(Point::default(), None, true, entries, cx);
 }
 
 /// A selector: a click on `trigger` lists its choices right under it, as wide as it is.
@@ -83,7 +96,7 @@ pub fn dropdown(trigger: Stateful<Div>, entries: impl Fn(&mut App) -> Vec<Entry>
     let seen = bounds.clone();
     let trigger = trigger.on_click(move |_, _, cx| {
         let entries = entries(cx);
-        request(Point::default(), Some(bounds.get()), entries, cx);
+        request(Point::default(), Some(bounds.get()), false, entries, cx);
     });
     div()
         .relative()
@@ -126,12 +139,14 @@ pub fn item_entries(engine: &Arc<Engine>, id: ItemId) -> Vec<Entry> {
     // A sound has no place on the canvas.
     let sound = studio.collection.sources.get(&source).is_some_and(|s| s.kind.is_audio());
     let centered = engine.clone();
+    let quarter = items[at].transform.rotation + 90.0;
     let patch = |label: &'static str, p: ItemPatch| change(label, engine, move |s| s.update_item(id, &p));
     let mut entries = vec![
         item("Properties\u{2026}", move |_, cx| crate::add_source::edit(source, cx)),
         item("Transform\u{2026}", move |_, cx| crate::dialogs::transform(id, cx)),
         Entry::Separator,
         patch("Fit to screen", ItemPatch { fit_to_canvas: Some(true), ..Default::default() }),
+        patch("Rotate 90\u{00b0}", ItemPatch { rotation: Some(quarter), ..Default::default() }),
         item("Center on screen", move |window, _| {
             center(&centered, id);
             window.refresh();
@@ -145,7 +160,7 @@ pub fn item_entries(engine: &Arc<Engine>, id: ItemId) -> Vec<Entry> {
         Entry::Separator,
         {
             let engine = engine.clone();
-            item("Color\u{2026}", move |window, cx| open(window.mouse_position(), color_entries(&engine, source), cx))
+            item("Color\u{2026}", move |_, cx| follow(color_entries(&engine, source), cx))
         },
         Entry::Separator,
         change("Remove", engine, move |s| s.remove_item(id)),
@@ -163,6 +178,10 @@ pub struct ContextMenu {
     open: bool,
     /// Still drawn while it folds away.
     closing: bool,
+    /// The `Confirm` row clicked once.
+    armed: Option<usize>,
+    /// Where the last menu was drawn.
+    drawn: (f32, f32),
     _watch: Subscription,
 }
 
@@ -171,9 +190,10 @@ impl ContextMenu {
         let watch = cx.observe_global::<Request>(|this, cx| {
             this.open = true;
             this.closing = false;
+            this.armed = None;
             cx.notify();
         });
-        Self { open: false, closing: false, _watch: watch }
+        Self { open: false, closing: false, armed: None, drawn: (0.0, 0.0), _watch: watch }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -205,7 +225,7 @@ const ROW: f32 = 26.0;
 impl Render for ContextMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(request) = cx.try_global::<Request>().filter(|_| self.open) else { return div().into_any_element() };
-        let (at, trigger, entries, serial) = (request.at, request.trigger, request.entries.clone(), request.serial);
+        let (at, trigger, follow, entries, serial) = (request.at, request.trigger, request.follow, request.entries.clone(), request.serial);
         let closing = self.closing;
         let height: f32 = entries.iter().map(|e| if matches!(e, Entry::Separator) { 9.0 } else { ROW }).sum::<f32>() + 10.0;
         // Kept inside the window.
@@ -224,8 +244,10 @@ impl Render for ContextMenu {
             None => {
                 // A list longer than the window scrolls.
                 let height = height.min(f32::from(view.height) - 8.0);
-                let left = f32::from(at.x).min(f32::from(view.width) - WIDTH - 4.0).max(0.0);
-                let top = f32::from(at.y).min(f32::from(view.height) - height - 4.0).max(0.0);
+                let (x, y) = if follow { self.drawn } else { (f32::from(at.x), f32::from(at.y)) };
+                let left = x.min(f32::from(view.width) - WIDTH - 4.0).max(0.0);
+                let top = y.min(f32::from(view.height) - height - 4.0).max(0.0);
+                self.drawn = (left, top);
                 (left, top, WIDTH, height, true)
             }
         };
@@ -248,6 +270,63 @@ impl Render for ContextMenu {
         for (i, entry) in entries.iter().enumerate() {
             list = match entry {
                 Entry::Separator => list.child(div().h(px(1.)).flex_shrink_0().my(px(4.)).bg(rgb(0x45464d))),
+                Entry::Header(name) => list.child(div().h(px(ROW)).flex_shrink_0().px(px(12.)).flex().items_center().text_color(rgb(0x9a9ca5)).child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))),
+                Entry::Confirm { label, sure, action } => {
+                    let action = action.clone();
+                    let armed = self.armed == Some(i);
+                    list.child(
+                        div()
+                            .id(("menu-entry", i))
+                            .h(px(ROW))
+                            .flex_shrink_0()
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .when(armed, |s| s.bg(rgb(0xc93a3f)))
+                            .hover(|s| s.bg(rgb(0xe5484d)))
+                            .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(if armed { sure.clone() } else { label.clone() }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.closing {
+                                    return;
+                                }
+                                if this.armed != Some(i) {
+                                    this.armed = Some(i);
+                                    cx.notify();
+                                    return;
+                                }
+                                this.close(cx);
+                                action(window, cx);
+                            })),
+                    )
+                }
+                Entry::Row(label, choices) => {
+                    let mut row = div().h(px(ROW)).flex_shrink_0().px(px(12.)).flex().items_center().gap(px(2.)).child(div().flex_1().min_w(px(0.)).whitespace_nowrap().child(label.clone()));
+                    for (j, (choice, action)) in choices.iter().enumerate() {
+                        let action = action.clone();
+                        row = row.child(
+                            div()
+                                .id(("menu-choice", i * 16 + j))
+                                .h(px(20.))
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(4.))
+                                .bg(rgb(0x35363c))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0xe5484d)))
+                                .child(choice.clone())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.closing {
+                                        return;
+                                    }
+                                    this.close(cx);
+                                    action(window, cx);
+                                })),
+                        );
+                    }
+                    list.child(row)
+                }
                 Entry::Item(label, action) | Entry::Swatch(_, label, action) => {
                     let action = action.clone();
                     let swatch = match entry {

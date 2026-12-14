@@ -168,7 +168,14 @@ fn default_chat_style() -> TextStyle {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SourceKind {
-    WindowCapture { title: String, class: String, exe: String },
+    WindowCapture {
+        title: String,
+        class: String,
+        exe: String,
+        /// Also hear the program that owns the window, as one mixer channel with this source's name.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        audio: bool,
+    },
     MonitorCapture { index: u32 },
     Image { path: String },
     /// Solid color, `[r, g, b, a]`.
@@ -296,6 +303,16 @@ impl SourceKind {
     pub fn is_audio(&self) -> bool {
         matches!(self, Self::AudioInput { .. } | Self::AudioOutput { .. } | Self::AppAudio { .. })
     }
+
+    /// Whether the source captures sound: heard only, or drawn and heard.
+    pub fn has_sound(&self) -> bool {
+        self.is_audio() || matches!(self, Self::WindowCapture { audio: true, .. })
+    }
+
+    /// Whether the source plays a file whose sound, if it has any, gets a mixer channel.
+    pub fn plays_file(&self) -> bool {
+        matches!(self, Self::Video { .. } | Self::MusicPlaylist { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -323,6 +340,7 @@ pub struct Filter {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FilterKind {
     Gain { db: f32 },
+    NoiseSuppression,
     NoiseGate { threshold_db: f32 },
     Compressor { threshold_db: f32, ratio: f32 },
     Limiter { threshold_db: f32 },
@@ -334,8 +352,9 @@ pub enum FilterKind {
 
 impl FilterKind {
     /// What can be added to a sound, with its starting values.
-    pub const AUDIO: [FilterKind; 4] = [
+    pub const AUDIO: [FilterKind; 5] = [
         Self::Gain { db: 0.0 },
+        Self::NoiseSuppression,
         Self::NoiseGate { threshold_db: -45.0 },
         Self::Compressor { threshold_db: -18.0, ratio: 4.0 },
         Self::Limiter { threshold_db: -6.0 },
@@ -349,6 +368,7 @@ impl FilterKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Gain { .. } => "Gain",
+            Self::NoiseSuppression => "Noise suppression",
             Self::NoiseGate { .. } => "Noise gate",
             Self::Compressor { .. } => "Compressor",
             Self::Limiter { .. } => "Limiter",
@@ -366,6 +386,7 @@ impl FilterKind {
         let c = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { lo.max(0.0).min(hi) };
         match self {
             Self::Gain { db } => Self::Gain { db: c(db, -30.0, 30.0) },
+            Self::NoiseSuppression => self,
             Self::NoiseGate { threshold_db } => Self::NoiseGate { threshold_db: c(threshold_db, -90.0, 0.0) },
             Self::Compressor { threshold_db, ratio } => Self::Compressor { threshold_db: c(threshold_db, -60.0, 0.0), ratio: c(ratio, 1.0, 20.0) },
             Self::Limiter { threshold_db } => Self::Limiter { threshold_db: c(threshold_db, -30.0, 0.0) },

@@ -25,8 +25,7 @@ Added later the same day: device selection and per-channel volume, per-applicati
 sound and music playlist, camera (FFmpeg/DirectShow) and slideshow sources, mouse editing in the
 preview, rename/reorder/duplicate/lock, undo, system-wide hotkeys.
 
-Not done: local-file web sources, sound and images for the built-in alerts, noise suppression,
-rotation, hand-drawn avatar transitions, thumbnails in Add source, local monitoring of media
+Not done: local-file web sources, hand-drawn avatar transitions, thumbnails in Add source, local monitoring of media
 sound, floating windows.
 
 Not verified: the new preview, mixer, hotkey and source dialogs on screen; an opened camera; a

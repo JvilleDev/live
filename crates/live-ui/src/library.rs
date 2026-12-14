@@ -1,7 +1,7 @@
 //! Scene collections and profiles, like OBS's menus of the same names: switch, create, duplicate,
 //! rename, remove, and import what the installed OBS has.
 
-use crate::components::{LINE, MUTED, chip, error_text, list_row, primary_button};
+use crate::components::{Help as _, LINE, MUTED,chip, error_text, list_row, primary_button};
 use crate::modal::{self, Frame, Modal, Motion};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{App, Context, Div, Entity, Global, IntoElement, PathPromptOptions, Render, Subscription, Window, div, prelude::*, px, rgb};
@@ -157,7 +157,15 @@ impl LibraryDialog {
             );
         }
         let button = |id: usize, label: &'static str, action: Action, cx: &mut Context<Self>| {
-            chip((key, 1000 + id), label).on_click(cx.listener(move |this, _, window, cx| this.act(shelf, action, window, cx)))
+            let tip = match (shelf, action) {
+                (Shelf::Collections, Action::New) => "Create an empty collection with the name above and switch to it",
+                (Shelf::Profiles, Action::New) => "Create a profile with default output settings and the name above",
+                (Shelf::Collections, Action::Duplicate) => "Copy the current collection under the name above and switch to it",
+                (Shelf::Profiles, Action::Duplicate) => "Copy the current profile under the name above and switch to it",
+                (_, Action::Rename) => "Give the current one the name written above",
+                (_, Action::Remove) => "Delete the current one (asks for a second click)",
+            };
+            chip((key, 1000 + id), label).help(tip).on_click(cx.listener(move |this, _, window, cx| this.act(shelf, action, window, cx)))
         };
         let remove = if self.confirm == Some(shelf) { "Click again to remove" } else { "Remove" };
         div()
@@ -200,7 +208,7 @@ impl LibraryDialog {
                     .py(px(2.))
                     .child(div().w(px(110.)).text_color(rgb(MUTED)).text_size(px(11.)).child(kind))
                     .child(div().flex_1().child(entry.name))
-                    .child(chip(("obs-one", i), "Import").on_click(cx.listener(move |this, _, _, cx| {
+                    .child(chip(("obs-one", i), "Import").help("Copy it from OBS into Live and switch to it").on_click(cx.listener(move |this, _, _, cx| {
                         let path = path.clone();
                         this.import(Some(shelf), cx, move |s| import_one(s, shelf, &path));
                     }))),
@@ -224,9 +232,9 @@ impl LibraryDialog {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.))
-                    .child(primary_button("obs-all", "Import everything").on_click(cx.listener(move |this, _, _, cx| this.import(None, cx, |s| s.import_all(&library)))))
-                    .child(chip("obs-file", "Collection file\u{2026}").on_click(cx.listener(|this, _, _, cx| this.browse(Shelf::Collections, cx))))
-                    .child(chip("obs-folder", "Profile folder\u{2026}").on_click(cx.listener(|this, _, _, cx| this.browse(Shelf::Profiles, cx)))),
+                    .child(primary_button("obs-all", "Import everything").help("Import every OBS collection and profile Live does not have yet").on_click(cx.listener(move |this, _, _, cx| this.import(None, cx, |s| s.import_all(&library)))))
+                    .child(chip("obs-file", "Collection file\u{2026}").help("Import an OBS scene collection from a file you pick").on_click(cx.listener(|this, _, _, cx| this.browse(Shelf::Collections, cx))))
+                    .child(chip("obs-folder", "Profile folder\u{2026}").help("Import an OBS profile from a folder you pick").on_click(cx.listener(|this, _, _, cx| this.browse(Shelf::Profiles, cx)))),
             )
     }
 }

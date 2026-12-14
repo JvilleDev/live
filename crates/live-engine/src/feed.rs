@@ -24,6 +24,16 @@ pub(crate) struct Wanted {
     pub fps: u32,
     /// The edited scene too.
     pub edit: bool,
+    /// The tallest picture a viewer chose; 0 when none did.
+    pub height: u32,
+    /// Somebody chose none, so the pictures are also at least as tall as the PC's preview.
+    pub as_preview: bool,
+}
+
+impl Wanted {
+    fn new(fps: u32, edit: bool, height: Option<u32>) -> Self {
+        Self { fps, edit, height: height.unwrap_or(0), as_preview: height.is_none() }
+    }
 }
 
 impl State {
@@ -49,7 +59,7 @@ impl Feed {
     /// The fastest anyone asked for, and whether anyone wants the edited scene;
     /// `None` while nobody watches.
     pub(crate) fn wanted(&self) -> Option<Wanted> {
-        self.state().wanted.values().copied().reduce(|a, b| Wanted { fps: a.fps.max(b.fps), edit: a.edit || b.edit })
+        self.state().wanted.values().copied().reduce(|a, b| Wanted { fps: a.fps.max(b.fps), edit: a.edit || b.edit, height: a.height.max(b.height), as_preview: a.as_preview || b.as_preview })
     }
 
     pub(crate) fn publish(&self, frame: PreviewFrame) {
@@ -86,13 +96,14 @@ pub struct ProgramWatch {
 
 impl ProgramWatch {
     /// Ask for pictures, within the limits; `fps` 0 stops them. With `edit`, also of the scene
-    /// being edited while studio mode is on.
-    pub fn set(&self, fps: u32, edit: bool) {
+    /// being edited while studio mode is on. `height` is the viewer's choice; `None` follows the
+    /// PC's preview.
+    pub fn set(&self, fps: u32, edit: bool, height: Option<u32>) {
         let mut state = self.feed.state();
         if fps == 0 {
             state.wanted.remove(&self.id);
         } else {
-            state.wanted.insert(self.id, Wanted { fps: fps.min(MAX_FPS), edit });
+            state.wanted.insert(self.id, Wanted::new(fps.min(MAX_FPS), edit, height));
         }
         state.drop_unwanted();
     }
@@ -112,7 +123,7 @@ impl ProgramWatch {
 
 impl Drop for ProgramWatch {
     fn drop(&mut self) {
-        self.set(0, false);
+        self.set(0, false, None);
     }
 }
 
@@ -129,25 +140,25 @@ mod tests {
         let feed = Arc::new(Feed::default());
         let (a, b) = (feed.watch(), feed.watch());
         assert_eq!(feed.wanted(), None);
-        a.set(60, false);
-        assert_eq!(feed.wanted(), Some(Wanted { fps: MAX_FPS, edit: false }));
-        a.set(5, false);
-        b.set(2, true);
-        assert_eq!(feed.wanted(), Some(Wanted { fps: 5, edit: true }));
+        a.set(60, false, None);
+        assert_eq!(feed.wanted(), Some(Wanted::new(MAX_FPS, false, None)));
+        a.set(5, false, None);
+        b.set(2, true, Some(1080));
+        assert_eq!(feed.wanted(), Some(Wanted { fps: 5, edit: true, height: 1080, as_preview: true }));
         feed.publish_edit(frame(1));
         assert!(b.newer_edit(0).is_some());
         assert!(a.newer_edit(0).is_none(), "only for who asked");
         feed.clear_edit();
         assert!(b.newer_edit(0).is_none());
         feed.publish_edit(frame(1));
-        b.set(2, false);
+        b.set(2, false, None);
         assert!(feed.state().edit.is_none());
         feed.publish_edit(frame(2));
         assert!(feed.state().edit.is_none(), "not kept while nobody wants it");
         feed.publish(frame(1));
         assert!(a.newer(0).is_some());
         assert!(a.newer(1).is_none());
-        a.set(0, false);
+        a.set(0, false, None);
         assert!(a.newer(0).is_none(), "no pictures for who stopped asking");
         drop(b);
         assert_eq!(feed.wanted(), None);

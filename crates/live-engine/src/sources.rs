@@ -1,11 +1,11 @@
 //! Runtime GPU resources of the sources currently on screen.
 
 use crate::{
-    audio::AudioShared,
+    audio::{AudioShared, PlayerKey},
     avatar::{Animator, Face, Motion, close_eyes, half_blink},
     countdown::{Timer, format_time, local_seconds, seconds_until},
-    media::{AudioPlayer, Feed, has_audio, play_here},
-    snapshot::{CountdownAction, CountdownStatus, SourceStatus},
+    media::{AudioPlayer, Feed, MediaAction, has_audio},
+    snapshot::{CountdownAction, CountdownStatus, PlayerStatus, SourceStatus},
     speech,
     text,
     video::{VideoDecoder, first_frame},
@@ -67,7 +67,7 @@ enum Kind {
     Video { decoder: VideoDecoder, seen: u64, tex: ID3D11Texture2D, opaque: bool, _sound: Option<AudioPlayer> },
     Slideshow { images: Vec<Still>, seconds: u32 },
     /// A playlist has no picture.
-    Music { _player: AudioPlayer },
+    Music { player: AudioPlayer },
     Web { page: Page, seen: u64, tex: ID3D11Texture2D },
     /// A phone's camera; `image` is sized to the pictures it sends.
     Phone { camera: live_cam::Camera, seen: u64, image: Option<Still> },
@@ -76,7 +76,13 @@ enum Kind {
 
 struct CaptionBubble {
     listener: speech::Listener,
+    /// The size of an ordinary two-line bubble, which stands in for it while nobody is speaking.
+    idle_size: Option<(u32, u32)>,
     shown: String,
+    /// The phrase `shown` belongs to.
+    phrase: u64,
+    /// The last redraw brought words that were not on screen.
+    entering: bool,
     image: Option<Still>,
     pixels: Vec<u8>,
     settled: Option<text::Bitmap>,
@@ -93,7 +99,8 @@ impl CaptionBubble {
 
     fn new(listener: speech::Listener) -> Self {
         let now = Instant::now();
-        Self { listener, shown: String::new(), image: None, pixels: Vec::new(), settled: None, scratch: Vec::new(),
+        let idle_size = speech::bubble("Live captions appear here while you are speaking.").ok().map(|(w, h, _)| (w, h));
+        Self { listener, idle_size, shown: String::new(), phrase: 0, entering: false, image: None, pixels: Vec::new(), settled: None, scratch: Vec::new(),
             updated: now, last_tick: now, visibility: 0., leaving: false, needs_upload: false }
     }
 
@@ -101,7 +108,7 @@ impl CaptionBubble {
         let now = Instant::now();
         let dt = (now - self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
-        let caption = self.listener.caption();
+        let (phrase, caption) = self.listener.caption();
         self.leaving = caption.is_empty();
         if self.leaving {
             self.visibility = (self.visibility - dt / 0.22).max(0.);
@@ -114,8 +121,12 @@ impl CaptionBubble {
             }
         } else {
             self.visibility = (self.visibility + dt / 0.28).min(1.);
-            if self.shown != caption && (self.shown.is_empty() || now - self.updated >= Self::WORD_TIME) {
-                let (settled, next) = next_caption_word(&self.shown, &caption);
+            if self.shown == caption {
+                self.phrase = phrase;
+            } else if self.shown.is_empty() || now - self.updated >= Self::WORD_TIME {
+                // Another phrase starts over, word by word; its own final does not.
+                let shown = if phrase == self.phrase { self.shown.as_str() } else { "" };
+                let (next, new) = next_caption(shown, &caption);
                 if let Ok((w, h, pixels)) = speech::bubble(&next) {
                     let image = match self.image.as_ref() {
                         Some(image) if (image.w, image.h) == (w, h) => image.clone(),
@@ -124,23 +135,20 @@ impl CaptionBubble {
                             Still { tex, w, h, opaque: false }
                         }
                     };
-                    self.settled = if settled.is_empty() {
-                        None
-                    } else if settled == self.shown {
-                        self.image.as_ref().map(|old| (old.w, old.h, std::mem::take(&mut self.pixels)))
-                    } else {
-                        speech::bubble(&settled).ok()
-                    };
+                    self.entering = new.contains(&true);
+                    self.settled = if self.entering { speech::bubble_hiding(&next, &new).ok() } else { None };
                     self.image = Some(image);
                     self.pixels = pixels;
                     self.shown = next;
+                    self.phrase = phrase;
                     self.updated = now;
                     self.needs_upload = true;
                 }
             }
         }
         let Some(image) = self.image.as_ref().filter(|_| self.needs_upload) else { return };
-        let progress = ((now - self.updated).as_secs_f32() / Self::WORD_TIME.as_secs_f32()).min(1.);
+        // Changes of case or punctuation, and dropped words, appear at once.
+        let progress = if self.entering { ((now - self.updated).as_secs_f32() / Self::WORD_TIME.as_secs_f32()).min(1.) } else { 1. };
         let pixels = if progress >= 1. {
             self.settled = None;
             &self.pixels
@@ -175,15 +183,37 @@ impl CaptionBubble {
     }
 }
 
-/// Keep visible words that still match, including when the recognizer drops old words.
-fn next_caption_word(shown: &str, caption: &str) -> (String, String) {
-    let shown: Vec<_> = shown.split_whitespace().collect();
-    let caption: Vec<_> = caption.split_whitespace().collect();
-    let prefix = shown.iter().zip(&caption).take_while(|(a, b)| a == b).count();
-    let settled = (prefix + 1..=shown.len().min(caption.len())).rev()
-        .find(|&len| shown[shown.len() - len..] == caption[..len])
-        .unwrap_or(prefix);
-    (caption[..settled].join(" "), caption[..(settled + 1).min(caption.len())].join(" "))
+/// The text to draw next on the way from `shown` to `caption`, and which of its words are new to
+/// the screen. Words match regardless of case and punctuation, so those change in place; corrected
+/// words are replaced together and further words arrive one at a time.
+fn next_caption(shown: &str, caption: &str) -> (String, Vec<bool>) {
+    let key = |word: &str| word.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let old: Vec<_> = shown.split_whitespace().map(key).collect();
+    let words: Vec<_> = caption.split_whitespace().collect();
+    let keys: Vec<_> = words.iter().map(|word| key(word)).collect();
+    // Longest common subsequence, so old words dropped or corrected do not restart the rest.
+    let mut common = vec![vec![0u16; keys.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..keys.len()).rev() {
+            common[i][j] = if old[i] == keys[j] { common[i + 1][j + 1] + 1 } else { common[i + 1][j].max(common[i][j + 1]) };
+        }
+    }
+    let mut new: Vec<bool> = keys.iter().map(|key| !key.is_empty()).collect();
+    let (mut i, mut j, mut old_end, mut end) = (0, 0, 0, 0);
+    while i < old.len() && j < keys.len() {
+        if old[i] == keys[j] {
+            new[j] = false;
+            (i, j) = (i + 1, j + 1);
+            (old_end, end) = (i, j);
+        } else if common[i + 1][j] >= common[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let shown_words = (end + (old.len() - old_end).max(1)).min(words.len());
+    new.truncate(shown_words);
+    (words[..shown_words].join(" "), new)
 }
 
 fn caption_ink(pixels: &[u8], width: usize, height: usize, x: usize, y: i32) -> f32 {
@@ -389,9 +419,8 @@ pub struct Sources {
     alert_version: u64,
     /// How long the current alert stays.
     alert_time: Duration,
-    /// The current alert's sound in the "Media" channel, when the Desktop channel cannot carry it.
+    /// The current alert's sound, in the "Alerts" channel.
     alert_sound: Option<AudioPlayer>,
-    pub desktop_heard: bool,
     /// Sources viewers can see right now: the program scene and the overlay.
     pub on_air: Vec<SourceId>,
     viewers: Option<u32>,
@@ -484,16 +513,16 @@ fn find_window<'a>(list: &'a [WindowInfo], title: &str, class: &str, exe: &str) 
         .or_else(|| list.iter().find(|w| w.exe == exe && w.class == class))
 }
 
-fn player(audio: &AudioShared, files: Vec<String>, looping: bool) -> Result<AudioPlayer, String> {
+fn player(audio: &AudioShared, key: PlayerKey, files: Vec<String>, looping: bool) -> Result<AudioPlayer, String> {
     let (player, feed) = AudioPlayer::start(files, looping)?;
-    audio.play(feed);
+    audio.play(key, feed);
     Ok(player)
 }
 
-fn video(dev: &ID3D11Device, audio: &AudioShared, (decoder, sound): Opened, opaque: bool) -> Result<Kind, String> {
+fn video(dev: &ID3D11Device, audio: &AudioShared, key: PlayerKey, (decoder, sound): Opened, opaque: bool) -> Result<Kind, String> {
     let tex = frame_texture(dev, decoder.width, decoder.height)?;
     let sound = sound.map(|(player, feed)| {
-        audio.play(feed);
+        audio.play(key, feed);
         player
     });
     Ok(Kind::Video { decoder, seen: 0, tex, opaque, _sound: sound })
@@ -513,10 +542,10 @@ fn open_video(opaque: bool, open: impl FnOnce() -> Result<Opened, String> + Send
     Ok(Kind::Opening { ready, opaque })
 }
 
-fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &SourceKind, aired: bool) -> Kind {
+fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, id: SourceId, spec: &SourceKind, aired: bool) -> Kind {
     let dev = &d3d.device;
     let made = match spec {
-        SourceKind::WindowCapture { title, class, exe } => match find_window(&enumerate_windows(), title, class, exe) {
+        SourceKind::WindowCapture { title, class, exe, .. } => match find_window(&enumerate_windows(), title, class, exe) {
             Some(w) => WindowCapture::start(d3d.clone(), w.hwnd).map(Kind::Capture).map_err(|e| e.to_string()),
             None => Err("window not open".into()),
         },
@@ -558,7 +587,7 @@ fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &So
             if images.is_empty() { Err("none of the pictures could be read".into()) } else { Ok(Kind::Slideshow { images, seconds: (*seconds).max(1) }) }
         }
         SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::AppAudio { .. } => Ok(Kind::Sound),
-        SourceKind::MusicPlaylist { files } if aired => player(audio, files.clone(), true).map(|_player| Kind::Music { _player }),
+        SourceKind::MusicPlaylist { files } if aired => player(audio, PlayerKey::Source(id), files.clone(), true).map(|player| Kind::Music { player }),
         SourceKind::MusicPlaylist { .. } => Ok(Kind::Sound),
         SourceKind::Browser { url, width, height, css } => {
             Page::open(web.clone(), PageSpec { url: url.clone(), width: *width, height: *height, css: css.clone() }).and_then(|page| {
@@ -596,7 +625,7 @@ fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &So
 impl Sources {
     /// `browser_profile` is where the hidden browser keeps its data.
     pub fn new(browser_profile: std::path::PathBuf, audio: Arc<AudioShared>) -> Self {
-        Self { audio, web: Arc::new(Host::new(browser_profile)), live: HashMap::new(), microphones: HashMap::new(), chat: Vec::new(), waiting: Default::default(), alert: None, alert_version: 0, alert_time: Duration::from_secs(6), alert_sound: None, desktop_heard: true, on_air: Vec::new(), viewers: None, viewers_version: 0, voice: Vec::new(), posters: HashMap::new() }
+        Self { audio, web: Arc::new(Host::new(browser_profile)), live: HashMap::new(), microphones: HashMap::new(), chat: Vec::new(), waiting: Default::default(), alert: None, alert_version: 0, alert_time: Duration::from_secs(6), alert_sound: None, on_air: Vec::new(), viewers: None, viewers_version: 0, voice: Vec::new(), posters: HashMap::new() }
     }
 
     /// Start sources that are needed, stop the rest, and retry failed ones every 2 s.
@@ -634,19 +663,27 @@ impl Sources {
                 *old = spec.clone();
             }
         }
+        // Nor does hearing the window too: the picture is the same.
+        for (id, spec) in wanted {
+            let Some(Runtime { spec: SourceKind::WindowCapture { audio: heard, title: t, class: c, exe: e }, .. }) = self.live.get_mut(id) else { continue };
+            if matches!(spec, SourceKind::WindowCapture { title, class, exe, .. } if title == t && class == c && exe == e) {
+                *heard = spec.has_sound();
+            }
+        }
         self.live.retain(|id, r| {
             // A camera that stopped delivering is reopened like a failed source.
             let closed = matches!(&r.kind, Kind::Capture(c) if c.is_closed())
                 || matches!((&r.kind, &r.spec), (Kind::Video { decoder, .. }, SourceKind::Camera { .. }) if decoder.ended() && r.since.elapsed() > Duration::from_secs(2));
             let retry = matches!(r.kind, Kind::Failed(_)) && r.since.elapsed() > Duration::from_secs(2);
             let moved = starts_on_air(&r.spec) && r.aired != self.on_air.contains(id);
-            !closed && !retry && !moved && wanted.iter().any(|(w, spec)| w == id && *spec == r.spec)
+            let arrived = matches!(&r.kind, Kind::Captions(b) if b.listener.can_retry());
+            !closed && !retry && !moved && !arrived && wanted.iter().any(|(w, spec)| w == id && *spec == r.spec)
         });
         let mut changed = self.live.len() != before;
         for (id, spec) in wanted {
             if !self.live.contains_key(id) {
                 let aired = self.on_air.contains(id);
-                self.live.insert(*id, Runtime { kind: create(d3d, &self.web, &self.audio, spec, aired), spec: spec.clone(), since: Instant::now(), aired });
+                self.live.insert(*id, Runtime { kind: create(d3d, &self.web, &self.audio, *id, spec, aired), spec: spec.clone(), since: Instant::now(), aired });
                 changed = true;
             }
         }
@@ -691,7 +728,9 @@ impl Sources {
 
     /// Newest chat messages, for the on-screen chat source.
     pub fn set_chat(&mut self, messages: &[live_stream::ChatMessage]) {
-        self.chat = messages[messages.len().saturating_sub(CHAT_KEPT)..].to_vec();
+        // What a moderator deleted is not for the viewers.
+        let shown: Vec<_> = messages.iter().filter(|m| !m.deleted).cloned().collect();
+        self.chat = shown[shown.len().saturating_sub(CHAT_KEPT)..].to_vec();
     }
 
     pub fn set_voice(&mut self, people: Vec<voice::Person>) {
@@ -723,6 +762,22 @@ impl Sources {
         }
     }
 
+    pub fn control_media(&mut self, source: SourceId, action: MediaAction) {
+        if let Some(Runtime { kind: Kind::Music { player }, .. }) = self.live.get(&source) {
+            player.control(action);
+        }
+    }
+
+    pub fn players(&self) -> Vec<PlayerStatus> {
+        self.live
+            .iter()
+            .filter_map(|(id, r)| match &r.kind {
+                Kind::Music { player } => Some(PlayerStatus { source: *id, progress: player.progress() }),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn countdowns(&self) -> Vec<CountdownStatus> {
         self.live
             .iter()
@@ -746,10 +801,7 @@ impl Sources {
         self.alert_time = Duration::from_secs(look.seconds.clamp(1, 60) as u64);
         self.alert_sound = None;
         if audible && !look.sound.is_empty() {
-            play_here(&look.sound);
-            if !self.desktop_heard {
-                self.alert_sound = player(&self.audio, vec![look.sound], false).ok();
-            }
+            self.alert_sound = player(&self.audio, PlayerKey::Alerts, vec![look.sound], false).ok();
         }
         self.alert = Some((alert, Instant::now()));
         self.alert_version += 1;
@@ -767,7 +819,7 @@ impl Sources {
                 self.start_alert(next);
             }
         }
-        for r in self.live.values_mut() {
+        for (id, r) in self.live.iter_mut() {
             if let Kind::Opening { ready, opaque } = &r.kind {
                 let opened = match ready.try_recv() {
                     Ok(result) => result,
@@ -775,7 +827,7 @@ impl Sources {
                     Err(TryRecvError::Disconnected) => Err("could not open the video".into()),
                 };
                 let opaque = *opaque;
-                r.kind = opened.and_then(|o| video(&d3d.device, &self.audio, o, opaque)).unwrap_or_else(Kind::Failed);
+                r.kind = opened.and_then(|o| video(&d3d.device, &self.audio, PlayerKey::Source(*id), o, opaque)).unwrap_or_else(Kind::Failed);
                 r.since = Instant::now();
             }
             match &mut r.kind {
@@ -979,8 +1031,59 @@ impl Sources {
                     Kind::Phone { camera, .. } => camera.controls(),
                     _ => None,
                 };
-                SourceStatus { source: *id, size: self.image(*id).map(|i| (i.w, i.h)), error, microphone_db, camera }
+                let mut size = self.image(*id).map(|i| (i.w, i.h));
+                let mut idle = false;
+                if let (Kind::Captions(bubble), None) = (&runtime.kind, size) {
+                    (size, idle) = (bubble.idle_size, true);
+                }
+                SourceStatus { source: *id, size, idle, error, microphone_db, camera }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_final_differing_in_case_and_punctuation_animates_nothing() {
+        let (next, new) = next_caption("hola como estas", "Hola, como estas.");
+        assert_eq!(next, "Hola, como estas.");
+        assert_eq!(new, [false; 3]);
+    }
+
+    #[test]
+    fn only_corrected_words_are_new() {
+        let (next, new) = next_caption("vamos a ber el juego", "Vamos a ver el juego.");
+        assert_eq!(next, "Vamos a ver el juego.");
+        assert_eq!(new, [false, false, true, false, false]);
+        let (next, new) = next_caption("como estas", "¿Cómo estás?");
+        // Words already on screen are replaced together, not typed again one by one.
+        assert_eq!((next.as_str(), new), ("¿Cómo estás?", vec![true, true]));
+    }
+
+    #[test]
+    fn further_words_arrive_one_at_a_time() {
+        let (next, new) = next_caption("hola", "Hola, que tal");
+        assert_eq!((next.as_str(), new), ("Hola, que", vec![false, true]));
+        let (next, new) = next_caption("", "hola que");
+        assert_eq!((next.as_str(), new), ("hola", vec![true]));
+    }
+
+    #[test]
+    fn dropped_old_words_do_not_bring_the_rest_in_again() {
+        let (next, new) = next_caption("one two three four", "three four five");
+        assert_eq!((next.as_str(), new), ("three four five", vec![false, false, true]));
+    }
+
+    #[test]
+    fn every_step_gets_closer_to_the_final() {
+        let caption = "Bueno, hoy vamos a jugar otra partida más.";
+        let mut shown = "bueno oye vamos a jugar".to_owned();
+        for _ in 0..10 {
+            shown = next_caption(&shown, caption).0;
+        }
+        assert_eq!(shown, caption);
     }
 }

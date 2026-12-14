@@ -1,6 +1,6 @@
 //! OBS's "Edit Transform" dialog and the properties of an added transition.
 
-use crate::components::{self, MUTED, chip, error_text, primary_button};
+use crate::components::{self, Help as _, MUTED,chip, error_text, primary_button};
 use crate::modal::{self, Frame, Modal, Motion};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{App, Context,Div, Entity, Global, IntoElement, PathPromptOptions, Render, Subscription, Window, div, prelude::*, px, rgb};
@@ -41,16 +41,16 @@ pub fn edit_transition(name: String, cx: &mut App) {
     open(Which::Transition(Some(name), kind), cx);
 }
 
-const SHORT: [&str; 8] = ["X", "Y", "W", "H", "L", "R", "T", "B"];
+const SHORT: [&str; 9] = ["X", "Y", "W", "H", "L", "R", "T", "B", "\u{00b0}"];
 
 pub struct Dialogs {
     engine: Arc<Engine>,
     /// What the dialog is about; it stays while the dialog fades out.
     open: Option<Which>,
     motion: Motion,
-    /// X, Y, width, height and the four crops, and what they were last filled with.
+    /// X, Y, width, height, the four crops and the rotation, and what they were last filled with.
     fields: Vec<(Entity<InputState>, Subscription)>,
-    filled: Option<[i32; 8]>,
+    filled: Option<[i32; 9]>,
     /// The settings being edited.
     effect: Effect,
     name: Option<Entity<InputState>>,
@@ -96,7 +96,9 @@ impl Dialogs {
         if !value.is_finite() || value.round() as i32 == shown[field] || ((2..4).contains(&field) && value < 1.0) {
             return;
         }
-        let result = if field >= 4 {
+        let result = if field == 8 {
+            self.engine.edit(|s| s.update_item(id, &ItemPatch { rotation: Some(value), ..Default::default() }))
+        } else if field >= 4 {
             let v = Some(value.max(0.0) as u32);
             let mut patch = ItemPatch::default();
             *[&mut patch.crop_left, &mut patch.crop_right, &mut patch.crop_top, &mut patch.crop_bottom][field - 4] = v;
@@ -135,12 +137,12 @@ impl Dialogs {
                 self.fields.push((input, watch));
             }
         }
-        let crop = self.engine.studio().active().items.iter().find(|i| i.id == id).map(|i| i.transform.crop);
-        let (Some(c), Some((_, rect))) = (crop, self.measured(id)) else {
+        let item = self.engine.studio().active().items.iter().find(|i| i.id == id).map(|i| (i.transform.crop, i.transform.rotation));
+        let (Some((c, turned)), Some((_, rect))) = (item, self.measured(id)) else {
             return div().text_color(rgb(MUTED)).child("This source has no picture to place right now.");
         };
         let r = rect.map(|v| v.round() as i32);
-        let now = [r[0], r[1], r[2], r[3], c.left as i32, c.right as i32, c.top as i32, c.bottom as i32];
+        let now = [r[0], r[1], r[2], r[3], c.left as i32, c.right as i32, c.top as i32, c.bottom as i32, turned.round() as i32];
         if self.filled != Some(now) {
             self.filled = Some(now);
             for ((input, _), value) in self.fields.iter().zip(now) {
@@ -149,7 +151,7 @@ impl Dialogs {
         }
         let boxed = |at: usize| div().flex_1().min_w(px(0.)).flex().items_center().gap(px(6.)).child(components::note(SHORT[at])).children(self.fields.get(at).map(|(input, _)| div().flex_1().child(Input::new(input))));
         let pair = |a: usize, b: usize| div().flex().gap(px(8.)).child(boxed(a)).child(boxed(b));
-        let place = components::section("Place").child(components::row("Position", pair(0, 1))).child(components::row("Size", pair(2, 3)));
+        let place = components::section("Place").child(components::row("Position", pair(0, 1))).child(components::row("Size", pair(2, 3))).child(components::row("Rotation", div().flex().child(boxed(8))));
         let cropped = components::section("Crop").child(components::row("Sides", pair(4, 5))).child(components::row("Top, bottom", pair(6, 7)));
         let act = |this: &mut Self, f: &dyn Fn(&Arc<Engine>) -> Result<(), String>, cx: &mut Context<Self>| {
             this.error = f(&this.engine).err();
@@ -159,10 +161,10 @@ impl Dialogs {
         let buttons = div()
             .flex()
             .gap(px(6.))
-            .child(chip("tr-fit", "Fit to screen").on_click(cx.listener(move |this, _, _, cx| {
+            .child(chip("tr-fit", "Fit to screen").help("Scale it to fit inside the canvas").on_click(cx.listener(move |this, _, _, cx| {
                 act(this, &|e| e.edit(|s| s.update_item(id, &ItemPatch { fit_to_canvas: Some(true), ..Default::default() })), cx)
             })))
-            .child(chip("tr-center", "Center").on_click(cx.listener(move |this, _, _, cx| {
+            .child(chip("tr-center", "Center").help("Move it to the middle of the canvas, keeping its size").on_click(cx.listener(move |this, _, _, cx| {
                 act(
                     this,
                     &|e| {
@@ -172,7 +174,7 @@ impl Dialogs {
                     cx,
                 )
             })))
-            .child(chip("tr-reset", "Reset").on_click(cx.listener(move |this, _, _, cx| act(this, &|e| e.edit(|s| s.set_transform(id, crate::menu::reset())), cx))));
+            .child(chip("tr-reset", "Reset").help("Its own size at the top left corner, with no crop or rotation").on_click(cx.listener(move |this, _, _, cx| act(this, &|e| e.edit(|s| s.set_transform(id, crate::menu::reset())), cx))));
         div().flex().flex_col().gap(px(10.)).child(place).child(cropped).child(buttons)
     }
 

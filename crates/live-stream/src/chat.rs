@@ -32,6 +32,8 @@ pub struct ChatMessage {
     pub broadcaster: bool,
     pub subscriber: bool,
     pub bot: bool,
+    /// A moderator took it out: not for viewers, marked in the streamer's own views.
+    pub deleted: bool,
     /// When it arrived.
     pub received: Option<Instant>,
 }
@@ -69,6 +71,16 @@ struct Shared {
     connected: AtomicBool,
     revision: AtomicU64,
     stop: AtomicBool,
+}
+
+fn mark_deleted(messages: &mut VecDeque<ChatMessage>, removal: &Removal) {
+    for m in messages {
+        m.deleted |= match removal {
+            Removal::Message(id) => m.message_id == *id,
+            Removal::User(id) => m.user_id == *id,
+            Removal::All => true,
+        };
+    }
 }
 
 /// A running chat connection; dropping it disconnects (without blocking).
@@ -163,11 +175,7 @@ fn session(channel: &str, s: &Shared) -> std::io::Result<()> {
                 s.connected.store(true, Ordering::Relaxed);
                 s.revision.fetch_add(1, Ordering::Relaxed);
             } else if let Some(removal) = parse_removal(line) {
-                s.messages.lock().unwrap().retain(|m| match &removal {
-                    Removal::Message(id) => m.message_id != *id,
-                    Removal::User(id) => m.user_id != *id,
-                    Removal::All => false,
-                });
+                mark_deleted(&mut s.messages.lock().unwrap(), &removal);
                 s.revision.fetch_add(1, Ordering::Relaxed);
             } else if let Some(mut m) = parse(line) {
                 m.id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -240,6 +248,7 @@ fn parse(line: &str) -> Option<ChatMessage> {
         // Founders are the first subscribers, with their own badge.
         subscriber: tag("subscriber") == Some("1") || badge("founder"),
         bot: BOTS.contains(&login),
+        deleted: false,
         received: None,
     })
 }
@@ -247,6 +256,17 @@ fn parse(line: &str) -> Option<ChatMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removals_mark_messages_and_keep_them() {
+        let line = |id: &str, user: &str| ChatMessage { message_id: id.into(), user_id: user.into(), ..Default::default() };
+        let mut messages = VecDeque::from([line("a", "1"), line("b", "2"), line("c", "1")]);
+        let deleted = |m: &VecDeque<ChatMessage>| m.iter().map(|m| m.deleted).collect::<Vec<_>>();
+        mark_deleted(&mut messages, &Removal::Message("b".into()));
+        assert_eq!(deleted(&messages), [false, true, false]);
+        mark_deleted(&mut messages, &Removal::User("1".into()));
+        assert_eq!(deleted(&messages), [true, true, true]);
+    }
 
     #[test]
     fn parses_tagged_and_plain_messages() {

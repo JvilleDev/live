@@ -77,7 +77,7 @@ fn act(engine: &Arc<Engine>, action: &str) {
                     Err(_) => return,
                 },
                 Some(("mute", channel)) => engine.edit(|s| {
-                    let muted = s.audio.level(channel).muted;
+                    let muted = s.level(channel).muted;
                     s.set_level(channel, None, Some(!muted))
                 }),
                 _ => return,

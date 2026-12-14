@@ -3,6 +3,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 use windows::{
     Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{
@@ -14,6 +15,7 @@ use windows::{
         Foundation::HWND,
         Graphics::{Direct3D11::*, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, Gdi::HMONITOR},
         System::WinRT::{Direct3D11::IDirect3DDxgiInterfaceAccess, Graphics::Capture::IGraphicsCaptureItemInterop},
+        UI::WindowsAndMessaging::IsIconic,
     },
     core::Interface,
 };
@@ -46,6 +48,25 @@ struct Shared {
     latest: Option<ID3D11Texture2D>,
     info: Option<FrameInfo>,
     closed: bool,
+}
+
+/// One still picture of a window as tightly packed BGRA, for choosing which one to capture. `None`
+/// when there is nothing to show: it is minimized, closed or delivers no frame within `wait`.
+/// Blocks, so call it away from the UI thread.
+pub fn snapshot(d3d: Arc<D3dContext>, hwnd: isize, wait: Duration) -> Option<(u32, u32, Vec<u8>)> {
+    // SAFETY: the call only reads the window's state; a stale handle answers "no".
+    if unsafe { IsIconic(HWND(hwnd as *mut _)) }.as_bool() {
+        return None;
+    }
+    let capture = WindowCapture::start(d3d, hwnd).ok()?;
+    let since = Instant::now();
+    while capture.latest().is_none() {
+        if since.elapsed() > wait || capture.is_closed() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    capture.read_back_bgra()
 }
 
 /// Capture of a single window into a GPU-resident "latest frame" texture.
@@ -184,7 +205,8 @@ impl WindowCapture {
         self.shared.lock().unwrap().closed
     }
 
-    /// Diagnostics only: copy the latest frame to the CPU as tightly packed BGRA.
+    /// Copy the latest frame to the CPU as tightly packed BGRA. Not for the capture path: it waits
+    /// for the GPU.
     pub fn read_back_bgra(&self) -> Option<(u32, u32, Vec<u8>)> {
         let (tex, info) = self.latest()?;
         unsafe {

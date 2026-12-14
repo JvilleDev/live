@@ -1,10 +1,10 @@
 //! `/ws`: what a paired phone watches, over a WebSocket. The program (and in studio mode the
 //! edited scene) as JPEG pictures while it asks for them, the audio meters ten times a second, the computer's and the stream's
-//! numbers every second, and the chat (read only).
+//! numbers every second, and the chat, which the client may also write in and moderate.
 //! Kept apart from the MCP tools on purpose: agents do not get any of this.
 
 use crate::http;
-use live_engine::{AudioMeter, ChatMessage, Metric, Metrics, PcStats, PreviewFrame, REMOTE_MAX_FPS};
+use live_engine::{AudioMeter, ChatMessage, Metric, Metrics, PcStats, PreviewFrame, REMOTE_MAX_FPS, twitch::Action};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
@@ -38,8 +38,9 @@ pub trait Source: Send + Sync {
 
 /// One connection's view; dropping it stops whatever it asked for.
 pub trait Session {
-    /// Ask for pictures; `fps` 0 stops them, `edit` adds the edited scene in studio mode.
-    fn preview(&mut self, fps: u32, edit: bool);
+    /// Ask for pictures; `fps` 0 stops them, `edit` adds the edited scene in studio mode, and
+    /// `height` is how tall the client wants them (`None`: as tall as the PC's preview).
+    fn preview(&mut self, fps: u32, edit: bool, height: Option<u32>);
     /// A picture of the program not handed out yet.
     fn frame(&mut self) -> Option<Arc<PreviewFrame>>;
     /// The same of the edited scene.
@@ -50,6 +51,18 @@ pub trait Session {
     fn audio(&mut self) -> Value;
     /// Whether the chat is connected, and its latest lines, oldest first.
     fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>);
+    /// Whether this chat is the signed-in account's own, with leave to moderate it.
+    fn can_moderate(&mut self) -> bool;
+    /// Ask Twitch for it, with the PC's account.
+    fn moderate(&mut self, action: Action);
+    /// Whether this chat is the signed-in account's own, so a client may write in it.
+    fn can_send(&mut self) -> bool;
+    /// Say it there, as the PC's account.
+    fn send_chat(&mut self, text: &str);
+    /// The `chat_sent` message for a chat message that ended since the last call.
+    fn chat_sent(&mut self) -> Option<Value>;
+    /// The `moderation` message for a request that ended since the last call.
+    fn outcome(&mut self) -> Option<Value>;
 }
 
 /// The key of a well-formed WebSocket upgrade request.
@@ -64,15 +77,51 @@ pub fn upgrade_key(request: &http::Request) -> Option<&str> {
 const PROGRAM: u8 = 0;
 const EDITED: u8 = 1;
 
-/// `{"type":"preview","fps":8,"edit":true}`, within the limits. The size is not the client's to ask
-/// (older apps send `max_width`): pictures are as large as the PC's preview.
-fn preview_request(text: &str) -> Option<(u32, bool)> {
+/// `{"type":"preview","fps":8,"edit":true,"height":720}`, within the limits. Without `height`
+/// pictures are as tall as the PC's preview (`max_width`, which older apps send, is ignored).
+fn preview_request(text: &str) -> Option<(u32, bool, Option<u32>)> {
     let message: Value = serde_json::from_str(text).ok()?;
     if message["type"] != "preview" {
         return None;
     }
     let fps = message["fps"].as_f64()?.clamp(0.0, REMOTE_MAX_FPS as f64) as u32;
-    Some((fps, message["edit"].as_bool().unwrap_or(false)))
+    let height = message["height"].as_u64().map(|h| h.clamp(360, 1080) as u32);
+    Some((fps, message["edit"].as_bool().unwrap_or(false), height))
+}
+
+/// `{"type":"moderate","action":"timeout","user_id":"1","seconds":600}`. The ids are the ones
+/// each chat line carries.
+fn moderate_request(text: &str) -> Option<Action> {
+    let message: Value = serde_json::from_str(text).ok()?;
+    if message["type"] != "moderate" {
+        return None;
+    }
+    // Twitch's ids: digits for users, a UUID for messages. They end up in an address.
+    let id = |key: &str| message[key].as_str().filter(|v| !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).map(str::to_string);
+    let user = || id("user_id");
+    Some(match message["action"].as_str()? {
+        "delete" => Action::DeleteMessage { message_id: id("message_id")? },
+        // Twitch allows up to two weeks.
+        "timeout" => Action::Ban { user_id: user()?, seconds: Some(message["seconds"].as_u64().filter(|s| (1..=1_209_600).contains(s))? as u32) },
+        "ban" => Action::Ban { user_id: user()?, seconds: None },
+        "unban" => Action::Unban { user_id: user()? },
+        "warn" => Action::Warn { user_id: user()?, reason: message["reason"].as_str().filter(|r| !r.trim().is_empty())?.chars().take(500).collect() },
+        "mod" => Action::Moderator { user_id: user()?, add: true },
+        "unmod" => Action::Moderator { user_id: user()?, add: false },
+        "vip" => Action::Vip { user_id: user()?, add: true },
+        "unvip" => Action::Vip { user_id: user()?, add: false },
+        "shoutout" => Action::Shoutout { user_id: user()? },
+        _ => return None,
+    })
+}
+
+/// `{"type":"chat_send","text":"hello"}`.
+fn chat_request(text: &str) -> Option<String> {
+    let message: Value = serde_json::from_str(text).ok()?;
+    if message["type"] != "chat_send" {
+        return None;
+    }
+    message["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
 }
 
 /// How fast one connection takes pictures. Each is followed by a ping; the answer says the client
@@ -181,14 +230,25 @@ pub fn audio_message(meters: &[AudioMeter]) -> Value {
     json!({ "type": "audio", "channels": channels })
 }
 
+fn deleted_lines(lines: &[ChatMessage]) -> Vec<u64> {
+    lines.iter().filter(|m| m.deleted).map(|m| m.id).collect()
+}
+
 /// The chat lines after `after`, at most the history's length.
-fn chat_message(connected: bool, lines: &[ChatMessage], after: u64) -> Value {
+fn chat_message(connected: bool, can_moderate: bool, can_send: bool, lines: &[ChatMessage], after: u64) -> Value {
     let new = &lines[lines.partition_point(|m| m.id <= after)..];
     let messages: Vec<Value> = new[new.len().saturating_sub(CHAT_HISTORY)..]
         .iter()
-        .map(|m| json!({ "id": m.id.to_string(), "author": m.user, "color": m.color.map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")), "text": m.text }))
+        .map(|m| {
+            json!({
+                "id": m.id.to_string(), "author": m.user, "color": m.color.map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")), "text": m.text,
+                "user_id": m.user_id, "message_id": m.message_id, "moderator": m.moderator, "vip": m.vip, "broadcaster": m.broadcaster,
+            })
+        })
         .collect();
-    json!({ "type": "chat", "connected": connected, "messages": messages })
+    // All of them, not only the new: a line already sent may have been deleted since.
+    let deleted: Vec<String> = deleted_lines(lines).iter().map(u64::to_string).collect();
+    json!({ "type": "chat", "connected": connected, "can_moderate": can_moderate, "can_send": can_send, "messages": messages, "deleted": deleted })
 }
 
 /// Accept the upgrade on `stream`, whose reads must time out after [`POLL`], and serve it until the
@@ -207,12 +267,28 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
     let mut picture_due = [now, now];
     let mut flow = Flow::new(now);
     let (mut connected, mut last_line) = (None, 0);
+    let mut deleted = Vec::new();
     loop {
         match socket.read() {
             Ok(Message::Text(text)) => {
                 if let Some(asked) = preview_request(text.as_str()) {
-                    (fps, edit) = asked;
-                    session.preview(fps, edit);
+                    let height;
+                    (fps, edit, height) = asked;
+                    session.preview(fps, edit, height);
+                } else if let Some(action) = moderate_request(text.as_str()) {
+                    if session.can_moderate() {
+                        session.moderate(action);
+                    } else {
+                        let refused = json!({ "type": "moderation", "ok": false, "text": "Connect this channel's Twitch account on the PC to moderate" });
+                        send(&mut socket, Message::text(refused.to_string()))?;
+                    }
+                } else if let Some(said) = chat_request(text.as_str()) {
+                    if session.can_send() {
+                        session.send_chat(&said);
+                    } else {
+                        let refused = json!({ "type": "chat_sent", "ok": false, "text": "Connect this channel's Twitch account on the PC to chat" });
+                        send(&mut socket, Message::text(refused.to_string()))?;
+                    }
                 }
             }
             Ok(Message::Pong(data)) => {
@@ -269,10 +345,16 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
             chat_due = now + Duration::from_millis(250);
             let (up, lines) = session.chat();
             let newest = lines.last().map_or(0, |m| m.id);
-            if connected != Some(up) || newest > last_line {
-                let message = chat_message(up, &lines, last_line).to_string();
+            let can = (session.can_moderate(), session.can_send());
+            let gone = deleted_lines(&lines);
+            if connected != Some((up, can)) || newest > last_line || gone != deleted {
+                deleted = gone;
+                let message = chat_message(up, can.0, can.1, &lines, last_line).to_string();
                 send(&mut socket, Message::text(message))?;
-                (connected, last_line) = (Some(up), newest.max(last_line));
+                (connected, last_line) = (Some((up, can)), newest.max(last_line));
+            }
+            for outcome in [session.outcome(), session.chat_sent()].into_iter().flatten() {
+                send(&mut socket, Message::text(outcome.to_string()))?;
             }
         }
     }
@@ -284,10 +366,11 @@ mod tests {
 
     #[test]
     fn preview_is_limited() {
-        assert_eq!(preview_request(r#"{"type":"preview","max_width":640,"fps":8}"#), Some((8, false)));
-        assert_eq!(preview_request(r#"{"type":"preview","fps":240}"#), Some((30, false)));
-        assert_eq!(preview_request(r#"{"type":"preview","fps":0}"#), Some((0, false)));
-        assert_eq!(preview_request(r#"{"type":"preview","fps":5,"edit":true}"#), Some((5, true)));
+        assert_eq!(preview_request(r#"{"type":"preview","max_width":640,"fps":8}"#), Some((8, false, None)));
+        assert_eq!(preview_request(r#"{"type":"preview","fps":240}"#), Some((30, false, None)));
+        assert_eq!(preview_request(r#"{"type":"preview","fps":0}"#), Some((0, false, None)));
+        assert_eq!(preview_request(r#"{"type":"preview","fps":5,"edit":true}"#), Some((5, true, None)));
+        assert_eq!(preview_request(r#"{"type":"preview","fps":5,"height":4000}"#), Some((5, false, Some(1080))));
         assert_eq!(preview_request(r#"{"type":"other","fps":5}"#), None);
         assert_eq!(preview_request("not json"), None);
     }
@@ -342,7 +425,7 @@ mod tests {
 
     #[test]
     fn muted_and_unmeasured_channels_have_no_level() {
-        let meter = |name: &str, peak_db, muted| AudioMeter { name: name.into(), peak_db, rms_db: Metric::Unavailable, clipped: false, muted, gain: 1.0, underruns: 0, error: None };
+        let meter = |name: &str, peak_db, muted| AudioMeter { name: name.into(), source: None, peak_db, rms_db: Metric::Unavailable, clipped: false, muted, gain: 1.0, monitor: false, monitor_error: None, underruns: 0, error: None };
         let meters = [meter("Mic", Metric::Value(-12.34), false), meter("Game", Metric::Value(-3.0), true), meter("Media", Metric::Unavailable, false)];
         assert_eq!(
             audio_message(&meters),
@@ -353,12 +436,31 @@ mod tests {
     #[test]
     fn chat_sends_history_once_then_only_new_lines() {
         let lines: Vec<ChatMessage> = (1..=70).map(|id| ChatMessage { id, user: "Ann".into(), color: (id == 70).then_some([255, 128, 0]), text: "hi".into(), ..Default::default() }).collect();
-        let first = chat_message(true, &lines, 0);
+        let first = chat_message(true, true, true, &lines, 0);
         assert_eq!(first["messages"].as_array().unwrap().len(), 50);
         assert_eq!(first["messages"][0]["id"], "21");
         assert_eq!(first["messages"][49]["color"], "#FF8000");
         assert!(first["messages"][0]["color"].is_null());
-        assert_eq!(chat_message(true, &lines, 68)["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(chat_message(false, &lines, 70), json!({ "type": "chat", "connected": false, "messages": [] }));
+        assert_eq!(chat_message(true, true, true, &lines, 68)["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(chat_message(false, false, false, &lines, 70), json!({ "type": "chat", "connected": false, "can_moderate": false, "can_send": false, "messages": [], "deleted": [] }));
+    }
+
+    #[test]
+    fn chat_requests_need_something_to_say() {
+        assert_eq!(chat_request(r#"{"type":"chat_send","text":" hi "}"#), Some("hi".into()));
+        for bad in [r#"{"type":"chat_send","text":"  "}"#, r#"{"type":"chat_send"}"#, r#"{"type":"preview","text":"hi"}"#] {
+            assert_eq!(chat_request(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn moderation_requests_are_checked() {
+        let ask = |body: &str| moderate_request(&format!(r#"{{"type":"moderate",{body}}}"#));
+        assert_eq!(ask(r#""action":"timeout","user_id":"42","seconds":600"#), Some(Action::Ban { user_id: "42".into(), seconds: Some(600) }));
+        assert_eq!(ask(r#""action":"ban","user_id":"42""#), Some(Action::Ban { user_id: "42".into(), seconds: None }));
+        for bad in [r#""action":"ban""#, r#""action":"ban","user_id":"1&x=2""#, r#""action":"timeout","user_id":"42""#, r#""action":"clear""#] {
+            assert_eq!(ask(bad), None, "{bad}");
+        }
+        assert_eq!(moderate_request(r#"{"type":"preview","fps":5}"#), None);
     }
 }

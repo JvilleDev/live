@@ -1,13 +1,15 @@
 //! Local microphone analysis. Capture and Parakeet inference run independently of rendering.
 
-use crate::text::{self, Bitmap};
+use crate::{
+    speech_model,
+    text::{self, Bitmap},
+};
 use live_audio::{AudioCapture, CHANNELS, CaptureKind, SAMPLE_RATE, ring};
 use live_scene::TextStyle;
 use sherpa_onnx::{
     OfflineModelConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig,
 };
 use std::{
-    path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -15,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MODEL: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
+const NO_MODEL: &str = "Download the speech model in this source's properties.";
 const RATE: usize = 16_000;
 const STRIDE: usize = CHANNELS * (SAMPLE_RATE as usize / RATE);
 const CAPTION_LIFETIME: Duration = Duration::from_secs(3);
@@ -25,6 +27,44 @@ pub(crate) const BUBBLE_BG: [u8; 3] = [40, 34, 31];
 struct Captions {
     partial: String,
     final_text: Option<(String, Instant)>,
+    /// Which phrase the newest text belongs to; a partial and its final share it.
+    phrase: u64,
+    /// The next text starts another phrase.
+    ended: bool,
+}
+
+impl Captions {
+    fn update(&mut self, done: bool, text: String) {
+        if self.ended && !text.is_empty() {
+            self.phrase += 1;
+            self.ended = false;
+        }
+        if !done {
+            self.partial = text;
+            return;
+        }
+        // A final decode that heard nothing keeps what is already on screen.
+        let text = if text.is_empty() { std::mem::take(&mut self.partial) } else { text };
+        self.partial.clear();
+        self.ended = true;
+        if !text.is_empty() {
+            self.final_text = Some((text, Instant::now()));
+        }
+    }
+
+    /// The phrase number and its text, empty when there is nothing to show.
+    fn current(&self) -> (u64, String) {
+        let text = if !self.partial.is_empty() {
+            self.partial.clone()
+        } else {
+            self.final_text
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < CAPTION_LIFETIME)
+                .map(|(text, _)| text.clone())
+                .unwrap_or_default()
+        };
+        (self.phrase, text)
+    }
 }
 
 #[derive(Default)]
@@ -64,21 +104,17 @@ impl Listener {
         peak.is_finite().then(|| 20.0 * peak.max(1e-5).log10())
     }
 
-    pub(crate) fn caption(&self) -> String {
-        let state = self.0.captions.lock().unwrap();
-        if !state.partial.is_empty() {
-            return state.partial.clone();
-        }
-        state
-            .final_text
-            .as_ref()
-            .filter(|(_, at)| at.elapsed() < CAPTION_LIFETIME)
-            .map(|(text, _)| text.clone())
-            .unwrap_or_default()
+    pub(crate) fn caption(&self) -> (u64, String) {
+        self.0.captions.lock().unwrap().current()
     }
 
     pub(crate) fn error(&self) -> Option<String> {
         self.0.error.lock().unwrap().clone()
+    }
+
+    /// Stopped for lack of the model, which has been installed since.
+    pub(crate) fn can_retry(&self) -> bool {
+        self.0.error.lock().unwrap().as_deref() == Some(NO_MODEL) && speech_model::installed().is_some()
     }
 }
 
@@ -118,6 +154,7 @@ fn listen(microphone: String, captions: bool, shared: &Shared) -> Result<(), Str
             consumer.skip((available - pcm.len()) / STRIDE * STRIDE);
             if let Some(recognizer) = &mut recognizer {
                 recognizer.reset();
+                shared.captions.lock().unwrap().ended = true;
             }
         }
         let len = consumer.pop(&mut pcm);
@@ -127,16 +164,7 @@ fn listen(microphone: String, captions: bool, shared: &Shared) -> Result<(), Str
             let Some((done, text)) = recognizer.accept(&samples[..len / STRIDE]) else {
                 continue;
             };
-            let text = recent_words(&text);
-            let mut state = shared.captions.lock().unwrap();
-            if done {
-                state.partial.clear();
-                if !text.is_empty() {
-                    state.final_text = Some((text, Instant::now()));
-                }
-            } else {
-                state.partial = text;
-            }
+            shared.captions.lock().unwrap().update(done, recent_words(&text));
         } else {
             let peak = pcm[..len]
                 .iter()
@@ -214,13 +242,18 @@ fn recent_words(text: &str) -> String {
 }
 
 pub(crate) fn bubble(text: &str) -> Result<Bitmap, String> {
+    bubble_hiding(text, &[])
+}
+
+/// The bubble of `text` with the words set in `hidden` left blank, in the same layout.
+pub(crate) fn bubble_hiding(text: &str, hidden: &[bool]) -> Result<Bitmap, String> {
     let style = TextStyle {
         size: 33,
         weight: 700,
         color: [255; 3],
         ..Default::default()
     };
-    let (tw, th, glyphs) = text::rasterize_wrapped(text, &style, 450)?;
+    let (tw, th, glyphs) = text::rasterize_wrapped_hiding(text, &style, 450, hidden)?;
     let (w, body) = (tw + 40, th + 24);
     let h = body + 12;
     let mut pixels = vec![0; (w * h * 4) as usize];
@@ -277,20 +310,10 @@ impl Recognizer {
     }
 
     fn load_model() -> Result<OfflineRecognizer, String> {
-        let path = PathBuf::from(
-            std::env::var_os("LOCALAPPDATA").ok_or("Could not locate the local speech files.")?,
-        )
-        .join("Live")
-        .join("speech")
-        .join(MODEL);
+        let path = speech_model::installed().ok_or(NO_MODEL)?;
         let file = |name| {
-            let file = path.join(name);
-            if !file.is_file() {
-                return Err(
-                    "Install the Parakeet model with scripts/setup-captions.ps1.".to_owned(),
-                );
-            }
-            file.into_os_string()
+            path.join(name)
+                .into_os_string()
                 .into_string()
                 .map_err(|_| "Invalid speech model path.".to_owned())
         };
@@ -384,5 +407,45 @@ impl Drop for Recognizer {
                     drop(model);
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_final_stays_in_the_phrase_of_its_partials() {
+        let mut captions = Captions::default();
+        captions.update(false, "hola que".into());
+        let (phrase, _) = captions.current();
+        captions.update(true, "Hola, que tal.".into());
+        assert_eq!(captions.current(), (phrase, "Hola, que tal.".into()));
+        captions.update(false, "otra".into());
+        assert_eq!(captions.current(), (phrase + 1, "otra".into()));
+    }
+
+    #[test]
+    fn an_empty_final_keeps_the_partial() {
+        let mut captions = Captions::default();
+        captions.update(true, "Antes.".into());
+        captions.update(false, "hola".into());
+        let shown = captions.current();
+        captions.update(true, String::new());
+        assert_eq!(captions.current(), shown);
+    }
+
+    #[test]
+    fn hidden_words_do_not_move_the_others() {
+        let text = "one two three four five six seven eight nine ten eleven twelve thirteen";
+        let mut hidden = vec![false; 13];
+        hidden[12] = true;
+        let (w, h, full) = bubble(text).unwrap();
+        let (hidden_w, hidden_h, without) = bubble_hiding(text, &hidden).unwrap();
+        assert_eq!((w, h), (hidden_w, hidden_h));
+        let changed: Vec<_> = full.chunks_exact(4).zip(without.chunks_exact(4)).filter(|(a, b)| a != b).collect();
+        assert!(!changed.is_empty());
+        // Ink is only ever taken away, back to the bubble's own color.
+        assert!(changed.iter().all(|(_, b)| b[..3] == BUBBLE_BG));
     }
 }

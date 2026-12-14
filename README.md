@@ -22,9 +22,10 @@ For a manual build in PowerShell, run
 Choose a microphone in the **Avatar** source properties. The selected device drives
 the animation independently of the audio mixer.
 
-Run `powershell -ExecutionPolicy Bypass -File scripts/setup-captions.ps1` once to
-install the optional local Parakeet model. Add **Live Captions**,
-select a microphone, and choose an avatar in the same scene or **Manual position**.
+Add **Live Captions**, select a microphone, and choose an avatar in the same scene
+or **Manual position**. The optional local Parakeet model (about 670 MB) is downloaded
+once with **Download model** in the source's properties. While nobody speaks, the
+preview marks where a manually placed bubble will appear so you can move it.
 Partial captions appear during speech. The bubble fades in with a bounce and
 each new word animates into place. Audio stays on the computer and this
 source does not add the microphone to the audio mix.
@@ -79,7 +80,9 @@ and also watch the live view below.
 ### Studio mode
 
 `/mcp` has `set_studio_mode {enabled}`, `select_preview_scene {scene_id}` and `studio_transition {}`
-(the last two fail while studio mode is off). `set_active_scene` still cuts straight to air. In
+(the last two fail while studio mode is off). The transition swaps: the previewed scene goes on air
+and the one that was on air becomes the preview. With the same scene on both, it only sends the
+edits. `set_active_scene` still cuts straight to air. In
 `get_state`, `scenes[].active` marks the scene on air and `edit_scene_id` the one being edited.
 
 ### Live view: `/ws`
@@ -110,8 +113,23 @@ Live sends:
   `"stream":{"kbps","fps","dropped_network","viewers"}}`. `pc` is the whole computer (`gpu_pct` is its
   busiest 3D engine), `live` this program. `null` means not measured: `stream` while not streaming,
   `dropped_encoder` while nothing is encoding, `viewers` without a connected Twitch channel.
-- `{"type":"chat","connected":true,"messages":[{"id","author","color","text"}]}`: up to 50 recent
-  lines on connecting, then only new ones. `color` is `#RRGGBB` or `null`. Read only.
+- `{"type":"chat","connected":true,"can_moderate":true,"can_send":true,"messages":[{"id","author","color","text",`
+  `"user_id","message_id","moderator","vip","broadcaster"}],"deleted":["12"]}`: up to 50 recent lines on connecting,
+  then only new ones, and again when `can_moderate` or `can_send` changes or a line is deleted. `deleted` holds
+  the `id` of every line a moderator took out. `color` is `#RRGGBB` or `null`.
+  `can_moderate` means the chat is the channel of the Twitch account signed in on the PC, with
+  moderation granted.
+
+While `can_send` (the chat is the channel of the account signed in on the PC), a client may send
+`{"type":"chat_send","text":"hello"}` and the PC says it there. Each ends in
+`{"type":"chat_sent","ok":true}`, or `"ok":false` with the reason in `text`, sent to every client.
+
+While `can_moderate`, a client may send
+`{"type":"moderate","action":"timeout","user_id":"42","seconds":600}` and the PC does it with its
+account; the account and its token stay there. `action` is `delete` (with `message_id`), `timeout`
+(with `seconds`), `ban`, `unban`, `warn` (with `reason`), `mod`, `unmod`, `vip`, `unvip` or
+`shoutout`. Each ends in `{"type":"moderation","ok":true,"text":"User banned"}`, sent to every
+client.
 
 ### How a client connects
 
@@ -156,6 +174,33 @@ Every request is one connection, sends `Content-Length` and gets `Connection: cl
   They are saved with the scene collection; `get_state` gives each scene's `group` and `group_id`.
 - Scene transitions: cut and fade, plus any number of swipe, slide, fade to color, luma wipe and
   stinger (a video with transparency and a transition point) transitions, each with its settings.
+- Microphone filters include noise suppression. The mixer says when somebody talks into a muted
+  microphone (the live view's `audio` message then carries `talking_muted`), and the arrow button
+  of a channel lowers it while you talk.
+- The headphones button of a mixer channel (`set_audio`'s `monitor`) plays it on your default
+  output, without changing the stream or recording. You hear what the channel adds to the mix:
+  filters, ducking, volume and mute included, and nothing while it is off screen. It is saved with
+  the settings.
+  - So that it does not come back through the Desktop channel, while any channel is monitored Live
+    captures everything that plays on the computer except itself (on every output, not only the
+    chosen one), plus its web widgets' browser. With application channels, the desktop is captured
+    program by program as usual, leaving Live out.
+  - Desktop, application and web widget channels already play on your device, so monitoring them
+    sounds twice. With speakers instead of headphones, a microphone picks the monitor up again;
+    so does a virtual device that records what you hear (such as "Stereo Mix") when it is a source.
+- Every video, playlist and overlay with sound has a mixer channel of its own, and so do alerts
+  ("Alerts") and the stinger transition ("Stinger"). They start from the level the single "Media"
+  channel had. "Alerts" is monitored unless you turn that off, which is how you hear them; alert
+  sounds need FFmpeg.
+- Next to a playlist's channel: track name, progress bar (drag it to jump), elapsed and remaining
+  time, previous, play/pause, stop (back to the start of the track) and next. Over MCP:
+  `music_control`, and `get_state` gives each playlist's `player`.
+- Recordings are written as MKV and turned into MP4 (without re-encoding) when they end. The MKV is
+  deleted once the MP4 is ready; it stays if FFmpeg is missing or fails.
+- Rotate a source from its menu or the Transform dialog; a rotated one is moved with the pointer
+  but not resized with it.
+- After a stream, Stream Controls shows its length, peak viewers, dropped frames and reconnects.
+- Settings > Connections > Chat commands answers `!name` in your own chat.
 - Ctrl+Z / Ctrl+Y (or the title bar) undo and redo.
 - Settings > Hotkeys: system-wide shortcuts for streaming, recording, mute and scenes.
 - `cargo run -p live-audio --example audio_probe` lists devices and applications with sound.
@@ -175,7 +220,7 @@ Every request is one connection, sends `Content-Length` and gets `Connection: cl
 ## Video, recording and OBS import
 
 - Video, camera and playlist sources need `ffmpeg` and `ffprobe` on `PATH` (or `LIVE_FFMPEG_DIR`).
-- Recordings are written to `%USERPROFILE%\Videos\Live` (or `LIVE_RECORD_DIR`) as FLV.
+- Recordings are written to `%USERPROFILE%\Videos\Live` (or `LIVE_RECORD_DIR`) as MP4.
 - Scenes panel > Import OBS reads a collection from `%APPDATA%\obs-studio\basic\scenes`.
 - `cargo run -p live-engine --example headless_check -- <collection.json> <out_dir>` exercises the
   engine without a window (set `LIVE_CONFIG_DIR` and `LIVE_RECORD_DIR` to scratch folders).

@@ -41,12 +41,18 @@ pub struct WindowEntry {
 #[derive(Debug, Clone)]
 pub struct AudioMeter {
     pub name: String,
+    /// The source it belongs to; alerts and the stinger have none.
+    pub source: Option<live_scene::SourceId>,
     /// dBFS of the last mixed chunk; `Unavailable` if the source never produced audio.
     pub peak_db: Metric<f32>,
     pub rms_db: Metric<f32>,
     pub clipped: bool,
     pub muted: bool,
     pub gain: f32,
+    /// The streamer hears this channel on their own output.
+    pub monitor: bool,
+    /// Why it cannot be heard there although `monitor` is on.
+    pub monitor_error: Option<String>,
     pub underruns: u32,
     /// Why the channel is not capturing (device missing, application closed).
     pub error: Option<String>,
@@ -117,6 +123,29 @@ pub struct PreviewFrame {
     pub items: Vec<(live_scene::ItemId, live_scene::Transform)>,
 }
 
+/// How a stream went, from the first connection to the stop.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StreamSummary {
+    pub secs: u64,
+    /// `None` if Twitch never told.
+    pub peak_viewers: Option<u32>,
+    pub dropped_encoder: u64,
+    pub dropped_network: u64,
+    pub reconnects: u64,
+}
+
+impl StreamSummary {
+    /// Take in one reading of the running stream. The counts only grow while it lasts; a
+    /// destination that is removed takes its own with it.
+    pub(crate) fn update(&mut self, now: StreamSummary) {
+        self.secs = self.secs.max(now.secs);
+        self.peak_viewers = self.peak_viewers.max(now.peak_viewers);
+        self.dropped_encoder = self.dropped_encoder.max(now.dropped_encoder);
+        self.dropped_network = self.dropped_network.max(now.dropped_network);
+        self.reconnects = self.reconnects.max(now.reconnects);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     /// All destinations together: live while any of them is.
@@ -132,6 +161,8 @@ pub struct Snapshot {
     pub audio: Vec<AudioMeter>,
     /// The microphone's level, even while it is not on screen.
     pub mic_db: Option<f32>,
+    /// Somebody is talking into a muted microphone.
+    pub talking_muted: bool,
     pub metrics: Metrics,
     /// The scenes being edited; the stream's picture too while studio mode is off.
     pub preview: Option<Arc<PreviewFrame>>,
@@ -141,9 +172,13 @@ pub struct Snapshot {
     /// The video encoder of the running stream or recording.
     pub encoder_name: Option<String>,
     pub recording: Option<Recording>,
+    /// The last stream that ended, since the application started.
+    pub last_stream: Option<StreamSummary>,
     pub record_error: Option<String>,
     /// Countdowns currently on screen.
     pub countdowns: Vec<CountdownStatus>,
+    /// The playlists that are playing, paused or stopped.
+    pub players: Vec<PlayerStatus>,
     /// Channel being read, if any, and whether the connection is up.
     pub chat_channel: Option<String>,
     pub chat_connected: bool,
@@ -166,6 +201,12 @@ pub struct CountdownStatus {
     pub running: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerStatus {
+    pub source: live_scene::SourceId,
+    pub progress: crate::media::Progress,
+}
+
 #[derive(Debug, Clone)]
 pub struct Recording {
     pub path: String,
@@ -185,14 +226,17 @@ impl Default for Snapshot {
             sources: vec![],
             audio: vec![],
             mic_db: None,
+            talking_muted: false,
             metrics: Metrics::default(),
             preview: None,
             program: None,
             encoder_codecs: vec![],
             encoder_name: None,
             recording: None,
+            last_stream: None,
             record_error: None,
             countdowns: vec![],
+            players: vec![],
             chat_channel: None,
             chat_connected: false,
             chat: Arc::default(),
@@ -210,6 +254,8 @@ pub enum Command {
     StopStream,
     StartRecording,
     Countdown { source: live_scene::SourceId, action: CountdownAction },
+    /// Play, pause, stop or move in a playlist.
+    Media { source: live_scene::SourceId, action: crate::media::MediaAction },
     StopRecording,
     Shutdown,
 }
@@ -220,6 +266,8 @@ pub struct SourceStatus {
     pub source: live_scene::SourceId,
     /// Native size once the source is producing pixels.
     pub size: Option<(u32, u32)>,
+    /// It has a place on the canvas but no picture there now (captions while nobody speaks).
+    pub idle: bool,
     pub error: Option<String>,
     /// What a connected phone camera lets us change.
     pub camera: Option<std::sync::Arc<Vec<live_cam::Control>>>,

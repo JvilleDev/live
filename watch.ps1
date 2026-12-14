@@ -48,6 +48,7 @@ $script:build = @{
     Errors = @()
     Warnings = @()
     Note = ''
+    Low = $false
 }
 
 function Get-SourceStamp {
@@ -162,7 +163,8 @@ function Get-PanelLines([int]$width, [int]$height) {
     if ($b.State -eq 'running') {
         $seconds = [int]((Get-Date) - $b.Started).TotalSeconds
         $what = if ($b.Crate) { "$($b.Crate) ($($b.Crates) crates)" } else { 'preparando' }
-        [void]$lines.Add((New-Line " Compilación  $dot compilando $what · $seconds s" 'Cyan'))
+        $low = if ($b.Low) { ' · prioridad baja (Valorant)' } else { '' }
+        [void]$lines.Add((New-Line " Compilación  $dot compilando $what · $seconds s$low" 'Cyan'))
     }
     elseif ($b.State -eq 'ok') {
         $color = if ($b.Warnings.Count) { 'Yellow' } else { 'Green' }
@@ -353,8 +355,18 @@ function Update-App {
     $exe = @(Get-Command cargo -CommandType Application)[0].Source
     $arguments = @('build', '-p', 'live-app', '--color', 'never')
     if ($Release) { $arguments += '--release' }
-    $script:cargo = Start-Process $exe -ArgumentList $arguments `
-        -PassThru -NoNewWindow -RedirectStandardOutput $buildOut -RedirectStandardError $buildLog
+    # While Valorant is open, compile at low priority so the game comes first. Processes inherit it
+    # from their parent, so it is set here before cargo starts and put back right after: the app is
+    # launched from this script too and must run at the normal one.
+    $b.Low = [bool](Get-Process 'VALORANT-Win64-Shipping' -ErrorAction SilentlyContinue)
+    $self = [Diagnostics.Process]::GetCurrentProcess()
+    $priority = $self.PriorityClass
+    try {
+        if ($b.Low) { $self.PriorityClass = 'Idle' }
+        $script:cargo = Start-Process $exe -ArgumentList $arguments `
+            -PassThru -NoNewWindow -RedirectStandardOutput $buildOut -RedirectStandardError $buildLog
+    }
+    finally { $self.PriorityClass = $priority }
     $null = $script:cargo.Handle
 
     while (-not $script:cargo.HasExited) {

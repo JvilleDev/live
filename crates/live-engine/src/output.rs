@@ -6,11 +6,12 @@ use crate::snapshot::Recording;
 use live_encoder::{EncodedPacket, VideoEncoder};
 use live_stream::{Publisher, PublisherStats, Recorder};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread::JoinHandle,
     time::Instant,
 };
 
@@ -29,6 +30,9 @@ struct Record {
     since: Instant,
     path: PathBuf,
 }
+
+/// Recordings being turned into MP4, each on a thread of its own.
+pub type Conversions = Vec<JoinHandle<Result<(), String>>>;
 
 #[derive(Default)]
 struct Sinks {
@@ -87,11 +91,11 @@ impl Output {
         self.want_key.store(true, Ordering::Relaxed);
     }
 
-    pub fn start_recording(&self, folder: &str, reorder: u32, asc: [u8; 2]) -> Result<(), String> {
+    pub fn start_recording(&self, folder: &str, size: (u32, u32), asc: [u8; 2]) -> Result<(), String> {
         let dir = recording_dir(folder)?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("recording folder: {e}"))?;
-        let path = dir.join(format!("live-{}.flv", timestamp()));
-        let recorder = Recorder::create(&path, self.fps, reorder, asc).map_err(|e| format!("recording: {e}"))?;
+        let path = dir.join(format!("live-{}.mkv", timestamp()));
+        let recorder = Recorder::create(&path, size, self.fps, asc).map_err(|e| format!("recording: {e}"))?;
         self.sinks.lock().unwrap().record = Some(Record { recorder, base: None, since: Instant::now(), path });
         self.want_key.store(true, Ordering::Relaxed);
         Ok(())
@@ -183,10 +187,10 @@ fn flush(output: &Output, enc: &mut Option<VideoEncoder>) {
 
 /// Remove the chosen destinations. When none remain the encoder is flushed and dropped (a flushed
 /// encoder is not reused).
-fn detach(slot: &SessionSlot, enc: &mut Option<VideoEncoder>, stream: bool, record: bool) {
+fn detach(slot: &SessionSlot, enc: &mut Option<VideoEncoder>, stream: bool, record: bool) -> Option<Record> {
     let Some(output) = slot.lock().unwrap().clone() else {
         *enc = None;
-        return;
+        return None;
     };
     let last = {
         let s = output.sinks.lock().unwrap();
@@ -202,15 +206,69 @@ fn detach(slot: &SessionSlot, enc: &mut Option<VideoEncoder>, stream: bool, reco
         let mut sinks = output.sinks.lock().unwrap();
         (if stream { std::mem::take(&mut sinks.streams) } else { Vec::new() }, if record { sinks.record.take() } else { None })
     };
-    drop((s, r));
+    drop(s);
+    r
+}
+
+/// Close a recording and, if all of it reached the disk, turn it into an MP4.
+fn close(record: Option<Record>, conversions: &mut Conversions) {
+    let Some(Record { recorder, path, .. }) = record else { return };
+    let stats = recorder.stats.clone();
+    // Closing it writes what is still queued.
+    drop(recorder);
+    // A recording that failed is left as it is.
+    if stats.failed.get().is_some() {
+        return;
+    }
+    match std::thread::Builder::new().name("live-remux".into()).spawn(move || convert_to_mp4(&path)) {
+        Ok(thread) => conversions.push(thread),
+        Err(e) => tracing::warn!("could not convert the recording to MP4: {e}"),
+    }
+}
+
+/// Move the same video and sound into an MP4 next to the recording, without re-encoding, then
+/// delete the MKV. The MKV stays if anything goes wrong.
+fn convert_to_mp4(mkv: &Path) -> Result<(), String> {
+    let mp4 = mkv.with_extension("mp4");
+    let kept = |why: String| format!("Could not convert to MP4 ({why}). The recording is kept as {}", mkv.display());
+    if mp4.exists() {
+        return Err(kept("that file already exists".into()));
+    }
+    let status = crate::video::tool("ffmpeg").arg("-n").arg("-i").arg(mkv).args(["-map", "0", "-c", "copy", "-movflags", "+faststart"]).arg(&mp4).status();
+    match status {
+        Ok(s) if s.success() => std::fs::remove_file(mkv).map_err(|e| format!("The MP4 is ready, but the MKV could not be deleted: {e}")),
+        Ok(s) => {
+            // Half a file, not there before.
+            let _ = std::fs::remove_file(&mp4);
+            Err(kept(format!("FFmpeg {s}")))
+        }
+        Err(e) => Err(kept(format!("FFmpeg is needed: {e}"))),
+    }
+}
+
+/// The error of a conversion that ended badly since the last call.
+pub fn conversion_error(conversions: &mut Conversions) -> Option<String> {
+    let mut error = None;
+    let mut i = 0;
+    while i < conversions.len() {
+        if !conversions[i].is_finished() {
+            i += 1;
+            continue;
+        }
+        if let Ok(Err(e)) = conversions.swap_remove(i).join() {
+            tracing::warn!("{e}");
+            error = Some(e);
+        }
+    }
+    error
 }
 
 pub fn stop_stream(slot: &SessionSlot, enc: &mut Option<VideoEncoder>) {
     detach(slot, enc, true, false);
 }
 
-pub fn stop_recording(slot: &SessionSlot, enc: &mut Option<VideoEncoder>) {
-    detach(slot, enc, false, true);
+pub fn stop_recording(slot: &SessionSlot, enc: &mut Option<VideoEncoder>, conversions: &mut Conversions) {
+    close(detach(slot, enc, false, true), conversions);
 }
 
 /// Drop an encoder that was prepared for a connection that failed.
@@ -220,8 +278,8 @@ pub fn release_encoder(slot: &SessionSlot, enc: &mut Option<VideoEncoder>) {
     }
 }
 
-pub fn shutdown(slot: &SessionSlot, enc: &mut Option<VideoEncoder>) {
-    detach(slot, enc, true, true);
+pub fn shutdown(slot: &SessionSlot, enc: &mut Option<VideoEncoder>, conversions: &mut Conversions) {
+    close(detach(slot, enc, true, true), conversions);
 }
 
 #[cfg(test)]

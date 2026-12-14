@@ -1,5 +1,6 @@
 use crate::{
     audio::{self, AudioShared},
+    chat_commands::Responder,
     feed::{Feed, ProgramWatch},
     output::{self, Output, SessionSlot},
     snapshot::*,
@@ -33,6 +34,14 @@ fn preview_size(height: u32) -> (u32, u32) {
 fn remote_size(preview_height: u32, canvas: (u32, u32)) -> (u32, u32) {
     let height = preview_size(preview_height).1;
     (((height as u64 * canvas.0 as u64 / canvas.1 as u64) as u32).max(2) & !1, height)
+}
+
+/// Why a scene change is refused while the previous one is still on its way.
+pub const TRANSITION_RUNNING: &str = "Wait for the transition to end.";
+
+/// Whether going from `before` to `after` changes the scene on air, or sends one to it.
+fn changes_air(before: &Studio, after: &Studio) -> bool {
+    before.program_scene() != after.program_scene() || matches!((&before.program, &after.program), (Some(a), Some(b)) if a.take != b.take)
 }
 
 /// Apply a change the engine itself makes to the document.
@@ -170,6 +179,13 @@ impl Engine {
         let mut cur = self.studio.lock().unwrap();
         let mut next = cur.clone();
         let out = f(&mut next)?;
+        if changes_air(&cur, &next) {
+            if cur.transitioning {
+                return Err(TRANSITION_RUNNING.into());
+            }
+            // At once, so that a second change cannot slip in before the engine sees this one.
+            next.transitioning = true;
+        }
         next.revision += 1;
         next.save()?;
         // Folding a group alone leaves nothing to undo.
@@ -311,9 +327,11 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
     let mut hold = stage::Hold::default();
     let mut dirty = true;
     let mut record_error: Option<String> = None;
+    let mut conversions = output::Conversions::new();
     let mut chat: Option<ChatClient> = None;
     let mut chat_seen = u64::MAX;
     let mut chat_lines = Arc::new(Vec::new());
+    let mut responder = Responder::default();
     let mut shots = Vec::new();
     let mut alerts_seen = 0u64;
     let mut account: Option<String> = None;
@@ -326,6 +344,9 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
     let mut dropped_enc = 0u64;
     let mut sampler = ProcSampler::new();
     let mut metrics = Metrics::default();
+    // The stream going on, and the last one that ended.
+    let mut streaming: Option<StreamSummary> = None;
+    let mut last_stream: Option<StreamSummary> = None;
     let mut last_ptrs: Vec<usize> = Vec::new();
     let mut preview_seq = 0u64;
     // The items as last drawn for the preview, whose pixels are read back one picture later.
@@ -387,18 +408,19 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                     output::stop_stream(&slot, &mut enc);
                 }
                 Command::Countdown { source, action } => sources.control_countdown(source, action),
+                Command::Media { source, action } => sources.control_media(source, action),
                 Command::StartRecording => {
                     let recording = slot.lock().unwrap().as_ref().is_some_and(|o| o.recording().is_some());
                     if !recording {
                         record_error = ensure_encoder(&mut enc, &d3d, &cfg, &snap)
-                            .and_then(|reorder| Output::get_or_create(&slot, cfg.fps).start_recording(&doc.record_dir, reorder, audio_specific_config(SAMPLE_RATE, 2)))
+                            .and_then(|_| Output::get_or_create(&slot, cfg.fps).start_recording(&doc.record_dir, (cfg.output_width, cfg.output_height), audio_specific_config(SAMPLE_RATE, 2)))
                             .err();
                         if record_error.is_some() {
-                            output::stop_recording(&slot, &mut enc);
+                            output::stop_recording(&slot, &mut enc, &mut conversions);
                         }
                     }
                 }
-                Command::StopRecording => output::stop_recording(&slot, &mut enc),
+                Command::StopRecording => output::stop_recording(&slot, &mut enc, &mut conversions),
             }
         }
         // ---- connection results
@@ -430,7 +452,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
         }
         if let Some(e) = slot.lock().unwrap().as_ref().and_then(|o| o.record_failure()) {
             record_error = Some(e);
-            output::stop_recording(&slot, &mut enc);
+            output::stop_recording(&slot, &mut enc, &mut conversions);
         }
         let session = slot.lock().unwrap().clone();
 
@@ -443,8 +465,9 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 if let Some(old) = previous.program {
                     let sent = match &doc.program {
                         Some(new) => new.take != old.take,
-                        // Studio mode was turned off: what was held back goes out now.
-                        None => previous.collection.scenes != doc.collection.scenes,
+                        // Studio mode was turned off: what was held back goes out now, with a
+                        // transition only if the scene on air changes (it was removed).
+                        None => previous.active_scene != doc.active_scene,
                     };
                     if sent {
                         stage.send(previous.collection);
@@ -459,6 +482,13 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
         }
         let canvas = (doc.video.canvas_width, doc.video.canvas_height);
         dirty |= stage.follow(&doc.collection, &sources, doc.active_scene, doc.transition,doc.current_custom().map(|c| &c.effect), &audio);
+        {
+            let mut st = studio.lock().unwrap();
+            // Not while there is a change this thread has not read yet.
+            if st.revision == draft.revision {
+                st.transitioning = stage.busy(doc.active_scene);
+            }
+        }
 
         // ---- pacing: output fps while there is something to draw or stream, relaxed otherwise
         let frame_dt = Duration::from_nanos(1_000_000_000 / cfg.fps as u64);
@@ -479,8 +509,6 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             let mut wanted = stage.wanted(&doc.collection, doc.overlay_scene);
             sources.on_air = wanted.iter().map(|(id, _)| *id).collect();
             let sound = audio::plan(&doc, &sources.on_air);
-            // Alert sounds reach viewers through the desktop's sound or the web widgets' one.
-            sources.desktop_heard = sound.hears_this_app();
             audio.apply(&sound);
             // Web pages stay loaded while other scenes are on screen, so widgets keep their
             // connection and an alert is not lost by switching scenes. Avatars and images stay too:
@@ -518,6 +546,11 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 chat_seen = c.revision();
                 chat_lines = Arc::new(c.messages());
                 sources.set_chat(&chat_lines);
+                // Only in the connected account's own chat: that is where it writes.
+                let own = account.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&c.channel));
+                for reply in responder.replies(&doc.chat_commands, &chat_lines, own, Instant::now()) {
+                    twitch.send_chat(&reply);
+                }
             }
         }
         let mic_db = audio.mic_peak().map(|p| 20.0 * p.max(1e-5).log10());
@@ -661,7 +694,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             if session.as_ref().is_some_and(|s| s.recording().is_some()) {
                 record_error = Some(error);
             }
-            output::shutdown(&slot, &mut enc);
+            output::shutdown(&slot, &mut enc, &mut conversions);
         }
 
         // preview path: about 30 per second (every frame while something is being edited), and none while the window cannot be seen
@@ -708,8 +741,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
 
         // ---- pictures for remote viewers, only while somebody asks
         let wanted = feed.wanted();
-        // Read from the document every tick, so a viewer follows a change of the preview's quality.
-        let remote_size = wanted.map(|_| remote_size(doc.preview_height, canvas));
+        // Read every tick, so a change of quality, the viewer's or the PC's, is followed at once.
+        let remote_size = wanted.map(|w| remote_size(w.height.max(if w.as_preview { doc.preview_height } else { 0 }), canvas));
         // The edited scene has a picture of its own only in studio mode.
         let edit_size = remote_size.filter(|_| editing.is_some() && wanted.is_some_and(|w| w.edit));
         if editing.is_none() {
@@ -746,6 +779,9 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
         // ---- snapshot at 10 Hz
         if last_snap.elapsed() >= Duration::from_millis(100) {
             last_snap = Instant::now();
+            if let Some(e) = output::conversion_error(&mut conversions) {
+                record_error = Some(e);
+            }
             let el = win_start.elapsed().as_secs_f64();
             if el >= 1.0 {
                 let cap_frames = sources.captured_frames();
@@ -754,7 +790,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                     _ => Metric::Unavailable,
                 };
                 win_cap0 = cap_frames.unwrap_or(u64::MAX);
-                metrics.render_fps = Metric::Value(((tick - win_tick0) as f64 / el) as f32);
+                let render_fps = (tick - win_tick0) as f64 / el;
+                metrics.render_fps = Metric::Value(render_fps as f32);
                 win_tick0 = tick;
                 metrics.output_fps = if session.is_some() { Metric::Value((win_out as f64 / el) as f32) } else { Metric::Unavailable };
                 metrics.preview_fps = Metric::Value((win_prev as f64 / el) as f32);
@@ -770,6 +807,10 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                     Metric::Value(k as f32)
                 };
                 metrics.cpu_pct = sampler.cpu_pct().map(Metric::Value).unwrap_or(Metric::Unavailable);
+                // An output that cannot keep its frame rate leaves a trace of where the time went.
+                if let Some(s) = session.as_ref().filter(|_| render_fps < cfg.fps as f64 * 0.9) {
+                    tracing::warn!(render_fps, target_fps = cfg.fps, encode_ms = ?metrics.encode_cpu_ms, gpu_ms = ?comp.last_gpu_ms(), cpu_pct = ?metrics.cpu_pct, dropped_enc, recording = s.recording().is_some(), streaming = s.is_streaming(), "the output is running slow");
+                }
                 metrics.ram_mb = ProcSampler::working_set_mb().map(Metric::Value).unwrap_or(Metric::Unavailable);
                 (win_start, win_out, win_prev, enc_ms_acc) = (Instant::now(), 0, 0, (0.0, 0));
             }
@@ -792,7 +833,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 .into_iter()
                 .filter(|c| c.live)
                 .map(|c| {
-                    let level = doc.audio.level(&c.name);
+                    let level = doc.level(&c.name);
                     // The loudest of its captures speaks for the channel.
                     let h = c.handles.iter().max_by(|a, b| a.peak().total_cmp(&b.peak()));
                     AudioMeter {
@@ -801,13 +842,28 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                         clipped: h.is_some_and(|h| h.clipped()),
                         muted: level.muted,
                         gain: level.gain,
+                        monitor: level.monitor,
+                        monitor_error: audio.monitor_error().filter(|_| level.monitor),
                         underruns: h.map_or(0, |h| h.underruns()),
                         error: c.error,
                         name: c.name,
+                        source: c.source,
                     }
                 })
                 .collect();
+            if streams.is_empty() {
+                last_stream = streaming.take().or(last_stream);
+            } else {
+                streaming.get_or_insert_default().update(StreamSummary {
+                    secs: streams.iter().map(|(_, since)| since.elapsed().as_secs()).max().unwrap_or(0),
+                    peak_viewers: twitch.state().channel.and_then(|c| c.viewers),
+                    dropped_encoder: dropped_enc,
+                    dropped_network: metrics.dropped_network_video,
+                    reconnects: metrics.reconnects,
+                });
+            }
             let mut s = snap.lock().unwrap();
+            s.last_stream = last_stream.clone();
             let connections = session.as_ref().map(|x| x.connections()).unwrap_or_default();
             s.stream = if connections.iter().any(|c| c.1) {
                 StreamState::Live
@@ -833,7 +889,9 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             s.recording = session.as_ref().and_then(|x| x.recording());
             s.record_error = record_error.clone();
             s.mic_db = audio.mic_peak().map(|p| 20.0 * p.max(1e-5).log10());
+            s.talking_muted = audio.talking_muted.load(Ordering::Relaxed);
             s.countdowns = sources.countdowns();
+            s.players = sources.players();
             s.chat_channel = chat.as_ref().map(|c| c.channel.clone());
             s.chat_connected = chat.as_ref().is_some_and(|c| c.connected());
             s.chat = chat_lines.clone();
@@ -843,7 +901,11 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
         }
     }
 
-    output::shutdown(&slot, &mut enc);
+    output::shutdown(&slot, &mut enc, &mut conversions);
+    // Closing the app waits for the MP4 of the last recording.
+    for conversion in conversions {
+        let _ = conversion.join();
+    }
     stop_audio.store(true, Ordering::Relaxed);
     if let Some(t) = audio_thread {
         let _ = t.join();

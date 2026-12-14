@@ -1,7 +1,7 @@
 //! The preview picture, edited with the pointer as in OBS: click to select, drag to move, drag a
 //! handle to resize (Shift: free proportions, Alt: crop), Ctrl to stop snapping, arrows to nudge.
 
-use crate::components::{ACCENT, GREEN, MUTED, RAISED, muted_text, primary_button};
+use crate::components::{Help as _, ACCENT, GREEN,MUTED, RAISED, muted_text, primary_button};
 use crate::panels::{LivePanel, SelectedItem, selected};
 use gpui_kit::{
     AnyElement, Bounds, Context, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, Role, Window, canvas, div, img, prelude::*,
@@ -59,6 +59,32 @@ fn grip_point(r: [f32; 4], g: (i8, i8)) -> (f32, f32) {
 
 fn contains(r: [f32; 4], p: (f32, f32)) -> bool {
     p.0 >= r[0] && p.1 >= r[1] && p.0 <= r[0] + r[2] && p.1 <= r[1] + r[3]
+}
+
+/// The corners of `r` once turned as the item is, in the same coordinates.
+fn corners(r: [f32; 4], t: &Transform) -> [(f32, f32); 4] {
+    let (ox, oy) = (r[0] + t.origin.0 * r[2], r[1] + t.origin.1 * r[3]);
+    let (sin, cos) = t.rotation.to_radians().sin_cos();
+    [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(u, v)| {
+        let (dx, dy) = (r[0] + u * r[2] - ox, r[1] + v * r[3] - oy);
+        (ox + dx * cos - dy * sin, oy + dx * sin + dy * cos)
+    })
+}
+
+/// The upright box around the turned item.
+fn bounds_of(r: [f32; 4], t: &Transform) -> [f32; 4] {
+    let points = corners(r, t);
+    let (x0, y0) = points.iter().fold((f32::MAX, f32::MAX), |a, p| (a.0.min(p.0), a.1.min(p.1)));
+    let (x1, y1) = points.iter().fold((f32::MIN, f32::MIN), |a, p| (a.0.max(p.0), a.1.max(p.1)));
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+/// Whether the pointer is on the item, turned or not.
+fn on_item(r: [f32; 4], t: &Transform, p: (f32, f32)) -> bool {
+    let (ox, oy) = (r[0] + t.origin.0 * r[2], r[1] + t.origin.1 * r[3]);
+    let (sin, cos) = t.rotation.to_radians().sin_cos();
+    let (dx, dy) = (p.0 - ox, p.1 - oy);
+    contains(r, (ox + dx * cos + dy * sin, oy - dx * sin + dy * cos))
 }
 
 /// Turn the engine's newest picture into one GPUI can draw, releasing the previous one.
@@ -126,7 +152,8 @@ impl LivePanel {
         let current = selected(cx).and_then(|id| items.iter().find(|i| i.0 == id));
         // A handle of the selected item first, then the selected item itself (so it can be moved
         // from under others), then whatever is on top.
-        let handle = current.filter(|i| !i.2).and_then(|i| {
+        // A turned item has no handles: its size is changed in the Transform dialog.
+        let handle = current.filter(|i| !i.2 && i.4.rotation == 0.0).and_then(|i| {
             let r = view.place(i.1);
             GRIPS.into_iter().find(|g| {
                 let (x, y) = grip_point(r, *g);
@@ -136,8 +163,8 @@ impl LivePanel {
         });
         let hit = handle.or_else(|| {
             current
-                .filter(|i| !i.2 && contains(view.place(i.1), at))
-                .or_else(|| items.iter().rev().find(|i| !i.2 && contains(view.place(i.1), at)))
+                .filter(|i| !i.2 && on_item(view.place(i.1), &i.4, at))
+                .or_else(|| items.iter().rev().find(|i| !i.2 && on_item(view.place(i.1), &i.4, at)))
                 .map(|i| (i, Grip::MOVE))
         });
         cx.set_global(SelectedItem(hit.map(|(i, _)| i.0)));
@@ -164,7 +191,7 @@ impl LivePanel {
         let keys = GripKeys { free: e.modifiers.shift, crop: e.modifiers.alt };
         let studio = self.engine.studio();
         let canvas = (studio.video.canvas_width, studio.video.canvas_height);
-        let reach = if e.modifiers.control { 0.0 } else { SNAP / view.scale };
+        let reach = if e.modifiers.control || d.start.rotation != 0.0 { 0.0 } else { SNAP / view.scale };
         let t = drag(canvas, d.native, &d.start, d.grip, (delta.0 / view.scale, delta.1 / view.scale), keys, reach);
         self.engine.drag_item(d.item, t);
         cx.notify();
@@ -181,7 +208,7 @@ impl LivePanel {
     fn context(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
         let (view, at) = (self.view(), self.local(e.position));
         let items = self.placed_items();
-        let under = |i: &&(ItemId, [f32; 4], bool, (u32, u32), Transform)| contains(view.place(i.1), at);
+        let under = |i: &&(ItemId, [f32; 4], bool, (u32, u32), Transform)| on_item(view.place(i.1), &i.4, at);
         // The picked one if the pointer is on it, otherwise the top one.
         let hit = selected(cx).and_then(|id| items.iter().find(|i| i.0 == id)).filter(under).or_else(|| items.iter().rev().find(under)).map(|i| i.0);
         if let Some(id) = hit {
@@ -243,6 +270,14 @@ impl LivePanel {
             canvas_frame = canvas_frame.child(img(picture.clone()).size_full());
         }
         area = area.child(canvas_frame).child(at(full).border_1().border_color(rgb(0x666971)));
+        // Captions have no picture while nobody speaks: mark where they will appear. This is drawn
+        // over the preview only, never into what viewers see.
+        let silent = self.placed_items().into_iter().filter(|item| {
+            studio.active().items.iter().find(|i| i.id == item.0).is_some_and(|i| snap.sources.iter().any(|s| s.source == i.source && s.idle))
+        });
+        for (_, rect, _, _, t) in silent {
+            area = area.child(at(bounds_of(view.place(rect), &t)).flex().items_center().justify_center().overflow_hidden().border_1().border_dashed().border_color(rgb(MUTED)).child(muted_text("Live captions")));
+        }
         // Outline and handles of the selected item; cropped sides and their handles are green, as in OBS.
         if let Some((id, rect, locked, native, t)) = selected(cx).and_then(|id| self.placed_items().into_iter().find(|i| i.0 == id)) {
             // Where the picture on screen has it, so the box does not run ahead while dragging.
@@ -251,15 +286,16 @@ impl LivePanel {
             let (rect, t) = seen.and_then(|(_, then)| Some((item_rect(size, native, then)?, *then))).unwrap_or((rect, t));
             let r = view.place(rect);
             let color = rgb(if locked { MUTED } else { ACCENT });
-            area = area.child(at(r).border_1().border_color(color));
+            let upright = t.rotation == 0.0;
+            area = area.child(at(bounds_of(r, &t)).border_1().border_color(color));
             let c = t.crop;
             let [x, y, w, h] = r;
             for (cut, side) in [(c.left, [x - 1.0, y, 3.0, h]), (c.right, [x + w - 2.0, y, 3.0, h]), (c.top, [x, y - 1.0, w, 3.0]), (c.bottom, [x, y + h - 2.0, w, 3.0])] {
-                if cut > 0 {
+                if cut > 0 && upright {
                     area = area.child(at(side).bg(rgb(GREEN)));
                 }
             }
-            if !locked {
+            if !locked && upright {
                 for g in GRIPS {
                     let (x, y) = grip_point(r, g);
                     // A corner is green when either of its two sides is cropped.
@@ -276,11 +312,8 @@ impl LivePanel {
         if let Some((_, picture)) = &self.program_image {
             program = program.child(img(picture.clone()).size_full());
         }
-        let send = primary_button("studio-transition", "Transition").on_click(cx.listener(|this, _, _, cx| {
-            this.edit(cx, |s| {
-                s.publish();
-                Ok(())
-            })
+        let send = primary_button("studio-transition", "Transition").help("Send the Preview scene to viewers; the one they were seeing moves to Preview").on_click(cx.listener(|this, _, _, cx| {
+            this.edit(cx, |s| s.studio_transition())
         }));
         let halves = div().flex_1().min_h(px(0.)).w_full().flex()
             .child(half("Preview", area))

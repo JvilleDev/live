@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use live_engine::{Command, Engine, StreamState};
 use gpui_kit::component::TitleBar;
-use crate::components::{ACCENT, AMBER, HOVER, LINE, MUTED, RAISED, TEXT, chip, icon, muted_text};
+use crate::components::{Help as _, ACCENT, AMBER,HOVER, LINE, MUTED, RAISED, TEXT, chip, icon, muted_text};
 use gpui_kit::{Bounds, Div, Stateful, WindowControlArea, MouseButton, Image, ImageFormat, WindowBounds, WindowOptions, img, rgb, size};
 use std::time::Duration;
 use std::{path::PathBuf, sync::Arc};
@@ -157,6 +157,7 @@ impl Workspace {
         let names = button(chip("menu-studio", studio.collection.name.clone()).h(px(30.)).px(px(10.)).gap(px(8.)).rounded(px(6.)))
             .child(muted_text(studio.profile.clone()))
             .child(icon("chevron-down"))
+            .help("Scene collection and profile: switch, create or import from OBS")
             .on_click(|_, _, cx| crate::library::request(cx));
 
         let left = div()

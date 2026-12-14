@@ -1,7 +1,7 @@
 //! The one shape of every dialog: it eases in and out over a dimmed window, with a header, a close
 //! button, its content and an optional footer. Esc or a click outside closes it.
 
-use crate::components::{ACCENT, HOVER, LINE, MUTED, TEXT, heading, icon};
+use crate::components::{Help as _, ACCENT, HOVER,LINE, MUTED, TEXT, heading, icon};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, Context, Div, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Role, SharedString, Stateful, Window, div, ease_out_quint, prelude::*, px, rgb, rgba,
 };
@@ -186,7 +186,7 @@ fn header(glyph: &'static str, title: impl Into<SharedString>, subtitle: impl In
 }
 
 fn close_button() -> Stateful<Div> {
-    div().id("dialog-close").w(px(26.)).h(px(26.)).flex_shrink_0().rounded(px(6.)).flex().items_center().justify_center().cursor_pointer().text_color(rgb(MUTED)).hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT))).child(icon("x"))
+    div().id("dialog-close").w(px(26.)).h(px(26.)).flex_shrink_0().rounded(px(6.)).flex().items_center().justify_center().cursor_pointer().text_color(rgb(MUTED)).hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT))).child(icon("x")).help("Close (Esc)")
 }
 
 /// The bar of buttons at the bottom.

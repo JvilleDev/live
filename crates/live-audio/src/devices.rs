@@ -135,6 +135,20 @@ pub fn rest_of_system(all: &[Process], playing: &[u32], apart: &[u32]) -> Vec<u3
     roots.iter().copied().filter(|&r| !roots.iter().any(|&other| other != r && within(all, r, other))).collect()
 }
 
+/// `playing` without `hidden` or anything that started it, whose tree would include it. What
+/// `hidden` started stays.
+pub fn without_process(all: &[Process], playing: &[u32], hidden: u32) -> Vec<u32> {
+    playing.iter().copied().filter(|&p| !within(all, hidden, p)).collect()
+}
+
+/// The direct children of `parent`, except the programs named in `but`.
+pub fn child_processes(all: &[Process], parent: u32, but: &[&str]) -> Vec<u32> {
+    all.iter()
+        .filter(|c| c.parent == parent && c.pid != parent && !but.iter().any(|b| b.eq_ignore_ascii_case(&c.exe)))
+        .map(|c| c.pid)
+        .collect()
+}
+
 /// Ids of the processes that have an audio session on any output.
 pub fn playing_processes() -> Vec<u32> {
     let mut pids = with_com(|| {
@@ -182,6 +196,17 @@ mod tests {
         let all = [p(10, 1, "explorer.exe"), p(20, 10, "App.exe"), p(21, 20, "app.exe"), p(22, 20, "app.exe"), p(30, 10, "app.exe")];
         assert_eq!(root_process(&all, "app.exe"), Some(20));
         assert_eq!(root_process(&all, "missing.exe"), None);
+    }
+
+    #[test]
+    fn one_process_can_be_left_out_while_its_children_stay() {
+        let p = |pid, parent| Process { pid, parent, exe: String::new() };
+        // A shell (10) started the studio (20), which started a browser (30) that plays from 31.
+        let all = [p(10, 1), p(20, 10), p(30, 20), p(31, 30), p(32, 20), p(40, 1)];
+        let playing = without_process(&all, &[10, 20, 31, 40], 20);
+        assert_eq!(playing, [31, 40]);
+        assert_eq!(rest_of_system(&all, &playing, &[]), [31, 40]);
+        assert_eq!(child_processes(&all, 20, &[]), [30, 32]);
     }
 
     #[test]

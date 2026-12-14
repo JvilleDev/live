@@ -43,6 +43,9 @@ pub struct Studio {
     /// Where recordings go; empty means the Videos\Live folder.
     #[serde(default)]
     pub record_dir: String,
+    /// A change of what is on air is under way, so another one is not taken yet. Kept by the engine.
+    #[serde(skip)]
+    pub transitioning: bool,
     /// A scene drawn on top of whichever scene is active (OBS's "downstream keyer").
     #[serde(default)]
     pub overlay_scene: Option<SceneId>,
@@ -56,6 +59,8 @@ pub struct Studio {
     /// Where the stream goes besides Twitch. Their keys are kept apart, encrypted.
     #[serde(default)]
     pub destinations: Vec<crate::destinations::Destination>,
+    #[serde(default)]
+    pub chat_commands: Vec<crate::chat_commands::ChatCommand>,
     /// Leave Twitch out even while its account is connected.
     #[serde(default)]
     pub twitch_off: bool,
@@ -107,6 +112,14 @@ pub const DEVICE_OFF: &str = "off";
 /// The "application" that stands for the sound of web widgets.
 pub const WEB_AUDIO: &str = "web";
 
+/// Mixer channel of the sound of alerts.
+pub const ALERTS: &str = "Alerts";
+/// Mixer channel of the sound of the stinger transition.
+pub const STINGER: &str = "Stinger";
+/// The one channel every video, playlist, alert and stinger shared before each had its own. Its
+/// saved level is what theirs start from.
+const SHARED_MEDIA: &str = "Media";
+
 /// How loud each audio source is.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -127,11 +140,17 @@ pub struct Level {
     /// Linear; 1 is unchanged.
     pub gain: f32,
     pub muted: bool,
+    /// Goes down while somebody talks into a microphone.
+    #[serde(default)]
+    pub duck: bool,
+    /// The streamer also hears it on the default output. It does not change what goes out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub monitor: bool,
 }
 
 impl Default for Level {
     fn default() -> Self {
-        Self { gain: 1.0, muted: false }
+        Self { gain: 1.0, muted: false, duck: false, monitor: false }
     }
 }
 
@@ -158,6 +177,8 @@ pub struct ItemPatch {
     pub width: Option<f32>,
     pub height: Option<f32>,
     pub opacity: Option<f32>,
+    /// Degrees clockwise.
+    pub rotation: Option<f32>,
     pub visible: Option<bool>,
     /// A locked item cannot be moved with the pointer.
     pub locked: Option<bool>,
@@ -210,12 +231,14 @@ impl Default for Studio {
             sound_as_sources: true,
             hotkeys: BTreeMap::new(),
             twitch_channel: String::new(),
+            transitioning: false,
             overlay_scene: None,
             profile: default_profile(),
             record_dir: String::new(),
             preview_height: default_preview(),
             program: None,
             destinations: Vec::new(),
+            chat_commands: Vec::new(),
             twitch_off: false,
             revision: 0,
         }
@@ -297,9 +320,34 @@ impl Studio {
         }
     }
 
+    /// The level of a mixer channel.
+    pub fn level(&self, channel: &str) -> Level {
+        if let Some(level) = self.audio.levels.get(channel) {
+            return *level;
+        }
+        let alerts = channel == ALERTS;
+        let player = alerts || channel == STINGER || self.collection.sources.values().any(|s| s.kind.plays_file() && s.name == channel);
+        if !player {
+            return Level::default();
+        }
+        let mut level = self.audio.level(SHARED_MEDIA);
+        // Alerts were always heard by the streamer.
+        level.monitor |= alerts;
+        level
+    }
+
+    /// Every channel the mixer can have, whether or not it is on screen.
+    pub fn channel_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.collection.sources.values().filter(|s| s.kind.has_sound() || s.kind.plays_file()).map(|s| s.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        names.extend([ALERTS.to_string(), STINGER.to_string()]);
+        names
+    }
+
     /// A name no other audio source has: volumes and shortcuts go by name.
     fn free_sound_name(&self, wanted: &str, except: Option<live_scene::SourceId>) -> String {
-        let taken = |n: &str| n == "Media" || self.collection.sources.values().any(|s| s.kind.is_audio() && Some(s.id) != except && s.name == n);
+        let taken = |n: &str| [SHARED_MEDIA, ALERTS, STINGER].contains(&n) || self.collection.sources.values().any(|s| (s.kind.has_sound() || s.kind.plays_file()) && Some(s.id) != except && s.name == n);
         std::iter::once(wanted.to_string()).chain((2..).map(|i| format!("{wanted} {i}"))).find(|n| !taken(n)).unwrap_or_else(|| wanted.to_string())
     }
 
@@ -328,8 +376,8 @@ impl Studio {
         air
     }
 
-    /// Send what is being edited to the stream (studio mode's "Transition").
-    pub fn publish(&mut self) {
+    /// Send what is being edited to the stream.
+    fn publish(&mut self) {
         let take = self.program.as_ref().map_or(0, |p| p.take + 1);
         self.program = Some(Program { collection: self.collection.clone(), active_scene: self.active_scene, overlay_scene: self.overlay_scene, take });
     }
@@ -342,12 +390,15 @@ impl Studio {
         self.set_active(scene)
     }
 
-    /// `publish`, only where there is something held back.
+    /// Studio mode's "Transition": send what is being edited to the stream, and leave the scene
+    /// that was on air in the preview. With the same scene on both sides only the edits go out.
     pub fn studio_transition(&mut self) -> Result<(), String> {
-        if self.program.is_none() {
-            return Err("studio mode is off".into());
-        }
+        let was_on_air = self.program.as_ref().ok_or("studio mode is off")?.active_scene;
         self.publish();
+        // It may have been removed from the scenes being edited.
+        if self.collection.scenes.iter().any(|s| s.id == was_on_air) {
+            self.active_scene = was_on_air;
+        }
         Ok(())
     }
 
@@ -493,12 +544,13 @@ impl Studio {
     pub fn rename_source(&mut self, source: live_scene::SourceId, name: &str) -> Result<(), String> {
         let name = valid_name(name)?;
         let found = self.collection.sources.get(&source).ok_or("unknown source")?;
-        let (before, sound) = (found.name.clone(), found.kind.is_audio());
+        let (before, sound) = (found.name.clone(), found.kind.has_sound() || found.kind.plays_file());
         if sound && name != before {
             if self.free_sound_name(&name, Some(source)) != name {
                 return Err("another audio source has that name".into());
             }
-            if let Some(level) = self.audio.levels.remove(&before) {
+            let level = self.level(&before);
+            if self.audio.levels.remove(&before).is_some() || level != Level::default() {
                 self.audio.levels.insert(name.clone(), level);
             }
             if let Some(keys) = self.hotkeys.remove(&format!("mute:{before}")) {
@@ -538,6 +590,8 @@ impl Studio {
                 }
                 return self.add_existing(Some(scene), source);
             }
+        }
+        if kind.has_sound() || kind.plays_file() {
             name = self.free_sound_name(&name, None);
         }
         let source = self.collection.add_source(name, kind);
@@ -551,7 +605,14 @@ impl Studio {
         if std::mem::discriminant(&s.kind) != std::mem::discriminant(&kind) || matches!(kind, SourceKind::NestedScene { .. }) {
             return Err("the type of a source cannot change".into());
         }
+        let gains_sound = !s.kind.has_sound() && kind.has_sound();
         s.kind = kind;
+        // A window that starts to be heard needs a channel name of its own.
+        if gains_sound {
+            let name = s.name.clone();
+            let free = self.free_sound_name(&name, Some(source));
+            self.collection.sources.get_mut(&source).ok_or("unknown source")?.name = free;
+        }
         Ok(())
     }
 
@@ -655,8 +716,9 @@ impl Studio {
 
     /// Put a filter at the end of a source's chain.
     pub fn add_filter(&mut self, source: live_scene::SourceId, kind: FilterKind) -> Result<(), String> {
-        let sound = self.collection.sources.get(&source).ok_or("unknown source")?.kind.is_audio();
-        if kind.is_audio() != sound {
+        let of = &self.collection.sources.get(&source).ok_or("unknown source")?.kind;
+        let fits = if kind.is_audio() { of.has_sound() } else { !of.is_audio() };
+        if !fits {
             return Err(format!("{} does not fit this source", kind.label()));
         }
         self.filtered(source)?.push(Filter { id: uuid::Uuid::new_v4(), enabled: true, kind: kind.clamped() });
@@ -684,12 +746,26 @@ impl Studio {
         Ok(())
     }
 
+    /// Whether a mixer channel goes down while somebody talks.
+    pub fn set_duck(&mut self, channel: &str, duck: bool) -> Result<(), String> {
+        let level = self.level(channel);
+        self.audio.levels.insert(channel.to_string(), Level { duck, ..level });
+        Ok(())
+    }
+
+    /// Whether the streamer hears a mixer channel on their own output.
+    pub fn set_monitor(&mut self, channel: &str, monitor: bool) -> Result<(), String> {
+        let level = self.level(channel);
+        self.audio.levels.insert(channel.to_string(), Level { monitor, ..level });
+        Ok(())
+    }
+
     /// Change a mixer channel; `None` leaves a value as it is.
     pub fn set_level(&mut self, channel: &str, gain: Option<f32>, muted: Option<bool>) -> Result<(), String> {
         if gain.is_some_and(|g| !g.is_finite()) {
             return Err("gain must be a number".into());
         }
-        let mut level = self.audio.level(channel);
+        let mut level = self.level(channel);
         level.gain = gain.map_or(level.gain, |g| g.clamp(0.0, 4.0));
         level.muted = muted.unwrap_or(level.muted);
         self.audio.levels.insert(channel.to_string(), level);
@@ -729,7 +805,7 @@ impl Studio {
 
     pub fn update_item(&mut self, item: ItemId, p: &ItemPatch) -> Result<(), String> {
         let (s, i) = self.locate(item)?;
-        let all = [p.x, p.y, p.width, p.height, p.opacity];
+        let all = [p.x, p.y, p.width, p.height, p.opacity, p.rotation];
         if all.iter().flatten().any(|v| !v.is_finite()) {
             return Err("values must be finite numbers".into());
         }
@@ -754,6 +830,13 @@ impl Studio {
         if let Some(o) = p.opacity {
             it.transform.opacity = o.clamp(0.0, 1.0);
         }
+        if let Some(r) = p.rotation {
+            // An item not turned yet turns around its middle; an imported one keeps its own point.
+            if it.transform.rotation == 0.0 {
+                it.transform.origin = (0.5, 0.5);
+            }
+            it.transform.rotation = r.rem_euclid(360.0);
+        }
         if let Some(v) = p.visible {
             it.visible = v;
         }
@@ -772,7 +855,7 @@ impl Studio {
     /// Replace an item's whole placement.
     pub fn set_transform(&mut self, item: ItemId, t: live_scene::Transform) -> Result<(), String> {
         let (s, i) = self.locate(item)?;
-        let finite = [t.x, t.y, t.scale_x, t.scale_y, t.opacity].iter().chain(t.size.iter().flat_map(|(w, h)| [w, h])).all(|v| v.is_finite());
+        let finite = [t.x, t.y, t.scale_x, t.scale_y, t.opacity, t.rotation].iter().chain(t.size.iter().flat_map(|(w, h)| [w, h])).all(|v| v.is_finite());
         if !finite || self.collection.scenes[s].items[i].locked {
             return Err("the item is locked or the values are not numbers".into());
         }
@@ -984,8 +1067,27 @@ mod tests {
         assert!(s.add_source(None, "x", discord("C:\\x\\a.exe")).is_err());
         s.set_level("Mic", Some(9.0), None).unwrap();
         s.set_level("Mic", None, Some(true)).unwrap();
-        assert_eq!(s.audio.level("Mic"), Level { gain: 4.0, muted: true });
+        assert_eq!(s.audio.level("Mic"), Level { gain: 4.0, muted: true, duck: false, monitor: false });
         assert_eq!(s.audio.level("Desktop"), Level::default());
+    }
+
+    #[test]
+    fn a_window_with_sound_is_a_channel() {
+        let window = |audio| SourceKind::WindowCapture { title: "t".into(), class: "c".into(), exe: "game.exe".into(), audio };
+        let mut s = Studio::default();
+        s.add_source(None, "Mic", SourceKind::AudioInput { device: String::new() }).unwrap();
+        s.add_source(None, "Mic", window(false)).unwrap();
+        let id = s.collection.sources.values().find(|x| !x.kind.is_audio()).unwrap().id;
+        assert!(s.add_filter(id, FilterKind::Limiter { threshold_db: -3.0 }).is_err());
+        s.update_source(id, window(true)).unwrap();
+        assert_eq!(s.collection.sources[&id].name, "Mic 2");
+        // Both its picture and its sound can be filtered.
+        s.add_filter(id, FilterKind::Limiter { threshold_db: -3.0 }).unwrap();
+        s.add_filter(id, FilterKind::VIDEO[0]).unwrap();
+        s.set_level("Mic 2", Some(0.5), None).unwrap();
+        assert!(s.rename_source(id, "Mic").is_err());
+        s.rename_source(id, "Game").unwrap();
+        assert_eq!(s.audio.level("Game").gain, 0.5);
     }
 
     #[test]
@@ -1011,7 +1113,35 @@ mod tests {
         s.select_preview(second).unwrap();
         assert_eq!((s.program_scene(), s.active_scene), (first, second));
         s.studio_transition().unwrap();
-        assert_eq!(s.program_scene(), second);
+        assert_eq!((s.program_scene(), s.active_scene), (second, first));
+        s.studio_transition().unwrap();
+        assert_eq!((s.program_scene(), s.active_scene), (first, second));
+    }
+
+    #[test]
+    fn transition_sends_edits_and_swaps_only_different_scenes() {
+        let mut s = Studio::default();
+        let first = s.active_scene;
+        let item = s.add_source(None, "red", SourceKind::Color { rgba: vec![255, 0, 0, 255] }).unwrap();
+        let second = s.add_scene("two").unwrap();
+        s.set_studio_mode(true);
+        // The same scene on both sides: the edit goes out and the preview stays.
+        s.update_item(item, &ItemPatch { x: Some(50.0), ..Default::default() }).unwrap();
+        s.studio_transition().unwrap();
+        assert_eq!((s.program_scene(), s.active_scene), (first, first));
+        assert_eq!(s.on_air().active().items[0].transform.x, 50.0);
+        // Edits of the scene that leaves the air go out too, and it comes to the preview with them.
+        s.update_item(item, &ItemPatch { x: Some(80.0), ..Default::default() }).unwrap();
+        s.select_preview(second).unwrap();
+        s.studio_transition().unwrap();
+        assert_eq!((s.program_scene(), s.active_scene), (second, first));
+        assert_eq!(s.active().items[0].transform.x, 80.0);
+        assert_eq!(s.program.as_ref().unwrap().collection, s.collection);
+        // A removed scene cannot come back to the preview.
+        s.select_preview(first).unwrap();
+        s.remove_scene(second).unwrap();
+        s.studio_transition().unwrap();
+        assert_eq!((s.program_scene(), s.active_scene), (first, first));
     }
 
     #[test]

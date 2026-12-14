@@ -1,7 +1,7 @@
-//! The audio filters: gain, noise gate, compressor and limiter for interleaved stereo, with linked
-//! channels. A chain runs them in order, each with its own memory.
+//! The audio filters: gain, noise suppression, noise gate, compressor and limiter for interleaved
+//! stereo, with linked channels. A chain runs them in order, each with its own memory.
 
-use crate::SAMPLE_RATE;
+use crate::{SAMPLE_RATE, denoise::Denoise};
 
 const GATE_HOLD_SECS: f32 = 0.15;
 
@@ -9,6 +9,8 @@ const GATE_HOLD_SECS: f32 = 0.15;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AudioFilter {
     Gain { db: f32 },
+    /// Takes the noise out from under a voice.
+    Denoise,
     /// Silences what is below the threshold.
     Gate { threshold_db: f32 },
     Compressor { threshold_db: f32, ratio: f32 },
@@ -20,13 +22,14 @@ fn coef(seconds: f32) -> f32 {
     (-1.0 / (seconds * SAMPLE_RATE as f32)).exp()
 }
 
-/// What one gate or compressor remembers from the samples before.
-#[derive(Debug, Default, Clone, Copy)]
+/// What one step remembers from the samples before.
+#[derive(Default)]
 struct Dynamics {
     gate_env: f32,
     gate_gain: f32,
     gate_hold: u32,
     comp_env: f32,
+    denoise: Option<Box<Denoise>>,
 }
 
 impl Dynamics {
@@ -65,7 +68,7 @@ impl Dynamics {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Chain {
     steps: Vec<(AudioFilter, Dynamics)>,
 }
@@ -76,12 +79,13 @@ impl Chain {
         if self.steps.len() == filters.len() && self.steps.iter().zip(filters).all(|(s, f)| s.0 == *f) {
             return;
         }
+        let mut old = std::mem::take(&mut self.steps);
         self.steps = filters
             .iter()
             .enumerate()
             .map(|(i, f)| {
-                let kept = self.steps.get(i).filter(|s| std::mem::discriminant(&s.0) == std::mem::discriminant(f));
-                (*f, kept.map_or_else(Dynamics::default, |s| s.1))
+                let kept = old.get_mut(i).filter(|s| std::mem::discriminant(&s.0) == std::mem::discriminant(f));
+                (*f, kept.map_or_else(Dynamics::default, |s| std::mem::take(&mut s.1)))
             })
             .collect();
     }
@@ -93,6 +97,7 @@ impl Chain {
                     let gain = 10f32.powf(db / 20.0);
                     buf.iter_mut().for_each(|v| *v *= gain);
                 }
+                AudioFilter::Denoise => state.denoise.get_or_insert_with(Default::default).process(buf),
                 AudioFilter::Gate { threshold_db } => state.gate(buf, threshold_db),
                 AudioFilter::Compressor { threshold_db, ratio } => state.compress(buf, threshold_db, ratio, 0.006),
                 AudioFilter::Limiter { threshold_db } => state.compress(buf, threshold_db, f32::INFINITY, 0.001),
@@ -120,6 +125,28 @@ mod tests {
     fn gate_silences_noise_and_passes_voice() {
         assert!(settle(0.003, Some(-40.0), false) < 1e-4);
         assert!((settle(0.1, Some(-40.0), false) - 0.1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn denoise_turns_down_steady_noise() {
+        let mut chain = Chain::default();
+        chain.follow(&[AudioFilter::Denoise]);
+        // Two seconds of low rumble like a fan's, the same on both channels. (RNNoise takes white noise
+        // for speech, so that one would test nothing.)
+        let (mut seed, mut low) = (1u32, 0.0f32);
+        let mut buf: Vec<f32> = (0..SAMPLE_RATE * 2)
+            .flat_map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                low = low * 0.9 + ((seed >> 16) as f32 / 65536.0 * 0.2 - 0.1) * 0.1;
+                [low; 2]
+            })
+            .collect();
+        let power = |b: &[f32]| b.iter().map(|v| v * v).sum::<f32>() / b.len() as f32;
+        let before = power(&buf);
+        // In chunks of the mixer's size, which is not a whole number of frames.
+        buf.chunks_mut(2048).for_each(|chunk| chain.process(chunk));
+        let settled = buf.len() / 2;
+        assert!(power(&buf[settled..]) < before / 4.0);
     }
 
     #[test]

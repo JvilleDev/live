@@ -190,6 +190,12 @@ pub fn rasterize_alert(text: &str, style: &TextStyle, width: u32, height: u32) -
 
 /// `text` broken into lines no wider than `room`; the bitmap is as wide as the longest line.
 pub fn rasterize_wrapped(text: &str, style: &TextStyle, room: u32) -> Result<Bitmap, String> {
+    rasterize_wrapped_hiding(text, style, room, &[])
+}
+
+/// Like [`rasterize_wrapped`], leaving blank the words whose index is set in `hidden`. They keep
+/// their room, so the other words are exactly where they are with every word drawn.
+pub fn rasterize_wrapped_hiding(text: &str, style: &TextStyle, room: u32, hidden: &[bool]) -> Result<Bitmap, String> {
     let canvas = Canvas::new(style);
     let room = room.clamp(32, 4096) as i32;
     let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
@@ -217,7 +223,26 @@ pub fn rasterize_wrapped(text: &str, style: &TextStyle, room: u32) -> Result<Bit
         })
         .collect();
     let width = runs.iter().map(|r| r.w).max().unwrap_or(0) + canvas.line_height / 4;
-    canvas.paint(&runs, width, runs.len() as i32 * canvas.line_height)
+    let (width, height, mut px) = canvas.paint(&runs, width, runs.len() as i32 * canvas.line_height)?;
+    let mut index = 0;
+    for (row, line) in lines.iter().enumerate() {
+        let mut start = 0;
+        for word in line.split(' ').filter(|word| !word.is_empty()) {
+            if hidden.get(index) == Some(&true) {
+                let left = canvas.width(&units(&line[..start])).max(0) as u32;
+                let right = (canvas.width(&units(&line[..start + word.len()])).max(0) as u32).min(width);
+                let top = row as u32 * canvas.line_height as u32;
+                for y in top..(top + canvas.line_height as u32).min(height) {
+                    for x in left..right {
+                        px[((y * width + x) * 4 + 3) as usize] = 0;
+                    }
+                }
+            }
+            start += word.len() + 1;
+            index += 1;
+        }
+    }
+    Ok((width, height, px))
 }
 
 /// Installed and bundled font family names, sorted.

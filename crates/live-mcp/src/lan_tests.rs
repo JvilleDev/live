@@ -72,7 +72,7 @@ impl ws::Source for Still {
 }
 
 impl ws::Session for Still {
-    fn preview(&mut self, _: u32, _: bool) {}
+    fn preview(&mut self, _: u32, _: bool, _: Option<u32>) {}
 
     fn frame(&mut self) -> Option<Arc<PreviewFrame>> {
         Some(Arc::new(PreviewFrame { width: 4, height: 4, bgra: vec![0; 64], seq: 1, items: Vec::new() }))
@@ -92,6 +92,26 @@ impl ws::Session for Still {
 
     fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>) {
         (true, Arc::new(vec![ChatMessage { id: 1, user: "Ann".into(), text: "hi".into(), ..Default::default() }]))
+    }
+
+    fn can_moderate(&mut self) -> bool {
+        false
+    }
+
+    fn moderate(&mut self, _: live_engine::twitch::Action) {}
+
+    fn can_send(&mut self) -> bool {
+        false
+    }
+
+    fn send_chat(&mut self, _: &str) {}
+
+    fn chat_sent(&mut self) -> Option<Value> {
+        None
+    }
+
+    fn outcome(&mut self) -> Option<Value> {
+        None
     }
 }
 

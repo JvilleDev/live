@@ -6,6 +6,8 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+# RNNoise in Rust; the default features are only for its command-line tool.
+nnnoiseless = { version = "0.5.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

@@ -3,7 +3,7 @@
 
 use crate::studio::{MicFilters, Studio, Transition};
 use crate::transitions::{Custom, Direction, Effect, Shape};
-use live_scene::{Countdown, Crop, SceneId, SourceId, SourceKind, TextStyle, Transform};
+use live_scene::{Countdown, Crop, Filter, FilterKind, SceneId, SourceId, SourceKind, TextStyle, Transform};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -41,7 +41,7 @@ fn file_list(s: &Value, key: &str) -> Vec<String> {
 fn window(spec: &str) -> Option<SourceKind> {
     let mut parts = spec.split(':').map(|p| p.replace("#3A", ":").replace("#22", "#"));
     let (title, class, exe) = (parts.next()?, parts.next()?, parts.next()?);
-    (!exe.is_empty()).then_some(SourceKind::WindowCapture { title, class, exe })
+    (!exe.is_empty()).then_some(SourceKind::WindowCapture { title, class, exe, audio: false })
 }
 
 /// OBS colors are 0xAABBGGRR.
@@ -203,8 +203,10 @@ fn transform(item: &Value, name: &str, report: &mut ImportReport) -> Transform {
     } else if align != 5 {
         report.note(format!("\"{name}\": its position is anchored differently in OBS, check it"));
     }
-    if number(item, &["rot"], 0.0) != 0.0 {
-        report.note(format!("\"{name}\": rotation is not supported"));
+    // OBS turns an item around the point its position is given for, here its top left corner.
+    t.rotation = (number(item, &["rot"], 0.0) as f32).rem_euclid(360.0);
+    if t.rotation != 0.0 && align != 5 {
+        report.note(format!("\"{name}\": it is rotated around a different point in OBS, check it"));
     }
     t
 }
@@ -325,6 +327,7 @@ pub fn import_obs(studio: &mut Studio, json: &str) -> Result<ImportReport, Strin
     studio.add_sound_everywhere(&sounds);
     // Microphone filters live on the global mic device or on an input capture source.
     let mics = list.iter().filter(|s| text(s, "id") == "wasapi_input_capture").chain(root.get("AuxAudioDevice1"));
+    let mut suppress = false;
     for filter in mics.flat_map(|s| s.get("filters").and_then(Value::as_array).into_iter().flatten()) {
         match text(filter, "id") {
             "compressor_filter" => studio.mic_filters = MicFilters { compressor: true, ..studio.mic_filters },
@@ -332,11 +335,19 @@ pub fn import_obs(studio: &mut Studio, json: &str) -> Result<ImportReport, Strin
                 let open = number(filter, &["settings", "open_threshold"], -26.0).clamp(-90.0, 0.0) as f32;
                 studio.mic_filters = MicFilters { gate_db: Some(open), ..studio.mic_filters };
             }
-            "noise_suppress_filter" | "noise_suppress_filter_v2" => report.note("microphone noise suppression is not supported (a noise gate is available)".into()),
+            "noise_suppress_filter" | "noise_suppress_filter_v2" => suppress = true,
             _ => {}
         }
     }
     studio.migrate_mic_filters();
+    if suppress {
+        for source in studio.collection.sources.values_mut().filter(|s| matches!(s.kind, SourceKind::AudioInput { .. })) {
+            if !source.filters.iter().any(|f| f.kind == FilterKind::NoiseSuppression) {
+                // First, so that the gate hears the voice without the noise.
+                source.filters.insert(0, Filter { id: uuid::Uuid::new_v4(), enabled: true, kind: FilterKind::NoiseSuppression });
+            }
+        }
+    }
     Ok(report)
 }
 
@@ -428,7 +439,7 @@ mod tests {
         let first = drawn[0];
         assert_eq!((first.transform.x, first.transform.scale_x, first.transform.crop.left), (10.0, 0.5, 4));
         assert!(first.transform.native_scale);
-        assert_eq!(s.collection.sources[&first.source].kind, SourceKind::WindowCapture { title: "A:B".into(), class: "Cls".into(), exe: "game.exe".into() });
+        assert_eq!(s.collection.sources[&first.source].kind, SourceKind::WindowCapture { title: "A:B".into(), class: "Cls".into(), exe: "game.exe".into(), audio: false });
         assert!(matches!(s.collection.sources[&drawn[1].source].kind, SourceKind::NestedScene { .. }));
         assert!(!drawn[1].visible);
         assert!(s.collection.sources.values().any(|x| x.kind == SourceKind::Color { rgba: vec![0x1e, 0x1f, 0x24, 0xff] }));

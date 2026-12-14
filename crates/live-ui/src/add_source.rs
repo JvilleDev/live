@@ -2,15 +2,15 @@
 //! right. The same dialog is the "Properties" of an existing source.
 
 use crate::modal::{self, Frame, Modal, Motion};
-use crate::components::{self, LINE, chip, icon, list_row, primary_button};
+use crate::components::{self, Help as _, LINE,chip, icon, list_row, primary_button};
 use crate::panels::source_icon;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::{AnyElement, App, Context,Div, Entity, Global, IntoElement, PathPromptOptions, Render, RenderImage, SharedString, Subscription, Window, div, img, prelude::*, px, rgb};
 use live_engine::{
-    CameraControl, Command, CountdownAction, Engine, WEB_AUDIO, channel_name,
+    CameraControl, Command, CountdownAction, Engine, SpeechModel, WEB_AUDIO, channel_name,
     scene::{AlertLook, CameraTune, Countdown, SceneId, SourceId, SourceKind, TextStyle},
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 /// Bumped by whoever wants the dialog open; `edit` names the source to change.
 #[derive(Default)]
@@ -117,6 +117,34 @@ impl Type {
         }
     }
 
+    /// What a source of this type puts in the scene.
+    fn about(self) -> &'static str {
+        match self {
+            Self::Window => "The picture of one open window or game",
+            Self::Camera => "A webcam connected to this computer",
+            Self::Phone => "A phone's camera, sent over your Wi-Fi",
+            Self::Slideshow => "Several pictures shown one after another",
+            Self::Music => "Songs from your files, played in order and repeated",
+            Self::Mic => "The sound of a microphone",
+            Self::Desktop => "Everything that plays on one of your audio devices",
+            Self::App => "The sound of one program only",
+            Self::Display => "Everything on one of your monitors",
+            Self::Image => "A picture from a file",
+            Self::Video => "A video file",
+            Self::Text => "Words you write, in the font and color you choose",
+            Self::Countdown => "A timer counting down to zero",
+            Self::Avatar => "A character that moves its mouth when you talk",
+            Self::Captions => "What you say, written on screen as you speak",
+            Self::Chat => "Your Twitch chat, drawn on the stream",
+            Self::Alerts => "Notices for follows, subscriptions, bits and raids",
+            Self::Viewers => "How many people are watching on Twitch",
+            Self::Voice => "Who is in your Discord voice channel and who is speaking",
+            Self::Browser => "A web page, such as a widget's address",
+            Self::Color => "A rectangle of one solid color",
+            Self::Scene => "Another of your scenes, placed inside this one",
+        }
+    }
+
     fn matches(self, kind: &SourceKind) -> bool {
         self.icon() == source_icon(kind)
     }
@@ -157,6 +185,30 @@ enum Many {
     MouthBlinks,
 }
 
+/// The box of a window's picture in the chooser.
+const THUMB: (f32, f32) = (212., 119.);
+
+/// Width, height and picture of a window; `None` when it has nothing to show.
+type Thumb = Option<(f32, f32, Arc<RenderImage>)>;
+
+/// `size` shrunk to fit in `into`, keeping its shape; never enlarged.
+fn fit(size: (u32, u32), into: (u32, u32)) -> (u32, u32) {
+    let scale = (into.0 as f32 / size.0 as f32).min(into.1 as f32 / size.1 as f32).min(1.0);
+    let side = |v: u32| ((v as f32 * scale).round() as u32).max(1);
+    (side(size.0), side(size.1))
+}
+
+/// A window's picture, at twice the size it is shown so that it stays sharp on scaled displays.
+fn thumbnail(d3d: Arc<live_capture::D3dContext>, hwnd: isize) -> Option<image::RgbaImage> {
+    let (w, h, bgra) = live_capture::snapshot(d3d, hwnd, std::time::Duration::from_millis(500))?;
+    let full = image::RgbaImage::from_raw(w, h, bgra)?;
+    let (w, h) = fit((w, h), (THUMB.0 as u32 * 2, THUMB.1 as u32 * 2));
+    let mut small = image::imageops::thumbnail(&full, w, h);
+    // Rounded corners arrive see-through.
+    small.pixels_mut().for_each(|p| p[3] = 255);
+    Some(small)
+}
+
 pub struct AddSourceDialog {
     engine: Arc<Engine>,
     fade: Motion,
@@ -175,6 +227,12 @@ pub struct AddSourceDialog {
     /// Web address, hidden as typed because widget addresses carry a secret token.
     address: Option<Entity<InputState>>,
     windows: Vec<live_capture::WindowInfo>,
+    /// Still pictures of those windows by handle, filled in one by one.
+    thumbs: HashMap<isize, Thumb>,
+    /// The windows were listed again: their pictures have to be taken.
+    shoot: bool,
+    /// Which listing is being pictured, so that an older one stops.
+    shooting: u64,
     monitors: Vec<live_capture::MonitorInfo>,
     /// Selected row in the window, display or scene list.
     selected: Option<usize>,
@@ -246,7 +304,7 @@ impl AddSourceDialog {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
                 let next = this.update(cx, |this, cx| {
-                    if this.fade.visible() && matches!(this.kind, Type::Avatar | Type::Countdown | Type::Phone) {
+                    if this.fade.visible() && matches!(this.kind, Type::Avatar | Type::Captions | Type::Countdown | Type::Phone) {
                         cx.notify();
                     }
                     // A camera preview needs to be redrawn much more often.
@@ -271,6 +329,9 @@ impl AddSourceDialog {
             value: None,
             address: None,
             windows: vec![],
+            thumbs: HashMap::new(),
+            shoot: false,
+            shooting: 0,
             monitors: vec![],
             selected: None,
             path: None,
@@ -363,7 +424,10 @@ impl AddSourceDialog {
                     self.token = token;
                 }
             }
-            Type::Window => self.windows = live_capture::enumerate_windows().into_iter().filter(|w| !live_capture::is_noise(w)).collect(),
+            Type::Window => {
+                self.windows = live_capture::enumerate_windows().into_iter().filter(|w| !live_capture::is_noise(w)).collect();
+                self.shoot = true;
+            }
             Type::Display => {
                 self.monitors = live_capture::enumerate_monitors();
                 self.selected = (!self.monitors.is_empty()).then_some(0);
@@ -388,7 +452,10 @@ impl AddSourceDialog {
             self.style = style.clone();
         }
         match found.kind {
-            SourceKind::WindowCapture { title, exe, .. } => self.selected = self.windows.iter().position(|w| w.exe == exe && w.title == title),
+            SourceKind::WindowCapture { title, exe, audio, .. } => {
+                self.selected = self.windows.iter().position(|w| w.exe == exe && w.title == title);
+                self.own_audio = audio;
+            }
             SourceKind::MonitorCapture { index } => self.selected = Some(index as usize),
             SourceKind::Camera { device } => self.selected = self.cameras.iter().position(|c| *c == device),
             SourceKind::ExternalCam { token, tune } => (self.token, self.original) = (token, Some(tune)),
@@ -460,11 +527,17 @@ impl AddSourceDialog {
 
     fn build(&self, value: &str, address: &str, page: Option<(u32, u32)>) -> Result<SourceKind, &'static str> {
         Ok(match self.kind {
-            Type::Window => match self.selected.and_then(|i| self.windows.get(i)) {
-                Some(w) => SourceKind::WindowCapture { title: w.title.clone(), class: w.class.clone(), exe: w.exe.clone() },
-                // Editing a source whose window is closed keeps it.
-                None => self.current().ok_or("Choose a window.")?,
-            },
+            Type::Window => {
+                let mut kind = match self.selected.and_then(|i| self.windows.get(i)) {
+                    Some(w) => SourceKind::WindowCapture { title: w.title.clone(), class: w.class.clone(), exe: w.exe.clone(), audio: false },
+                    // Editing a source whose window is closed keeps it.
+                    None => self.current().ok_or("Choose a window.")?,
+                };
+                if let SourceKind::WindowCapture { audio, .. } = &mut kind {
+                    *audio = self.own_audio;
+                }
+                kind
+            }
             Type::Display => SourceKind::MonitorCapture { index: self.selected.ok_or("Choose a display.")? as u32 },
             Type::Image => SourceKind::Image { path: self.path.clone().ok_or("Choose an image file.")? },
             Type::Video => SourceKind::Video { path: self.path.clone().ok_or("Choose a video file.")?, looping: self.looping },
@@ -607,7 +680,6 @@ impl AddSourceDialog {
         }
         let chat = self.kind == Type::Chat;
         let editing = self.editing;
-        let own_audio = self.own_audio;
         let built = self.build(&value, &address, page).map(|mut kind| {
             if let SourceKind::Browser { css: own, .. } = &mut kind {
                 *own = css;
@@ -629,23 +701,16 @@ impl AddSourceDialog {
                 if chat {
                     s.set_twitch_channel(&value)?;
                 }
-                let sound = match &kind {
-                    SourceKind::WindowCapture { exe, .. } if own_audio && editing.is_none() => Some(exe.clone()),
-                    _ => None,
-                };
                 // A program's sound is named after it unless a name was written.
                 let name = match &kind {
                     SourceKind::AppAudio { exe } if editing.is_none() && name.starts_with(Type::App.title()) => channel_name(exe),
                     _ => name.clone(),
                 };
-                if let Some(exe) = sound {
-                    // Already there is fine.
-                    let _ = s.add_source(None, &channel_name(&exe), SourceKind::AppAudio { exe });
-                }
                 match editing {
+                    // Renamed first: turning a window's sound on may have to adjust the name.
                     Some(id) => {
-                        s.update_source(id, kind)?;
-                        s.rename_source(id, &name)
+                        s.rename_source(id, &name)?;
+                        s.update_source(id, kind)
                     }
                     None => s.add_source(None, &name, kind).map(|_| ()),
                 }
@@ -736,7 +801,7 @@ impl AddSourceDialog {
             let mut line = div().flex().items_center().gap(px(8.)).child(components::stepper(minus, shown, plus));
             if chosen.is_some() {
                 let name = control.name.clone();
-                line = line.child(chip(("cam-auto", i), "Auto").on_click(cx.listener(move |this, _, _, cx| {
+                line = line.child(chip(("cam-auto", i), "Auto").help("Let the phone set this by itself again").on_click(cx.listener(move |this, _, _, cx| {
                     this.tune_phone(
                         |t| {
                             t.settings.remove(&name);
@@ -793,6 +858,89 @@ impl AddSourceDialog {
         }
     }
 
+    /// Take the windows' pictures after they are listed, and free them once the dialog is gone.
+    fn update_thumbs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.fade.visible() && self.kind == Type::Window;
+        if shown && !self.shoot {
+            return;
+        }
+        for (_, _, old) in std::mem::take(&mut self.thumbs).into_values().flatten() {
+            cx.drop_image(old, Some(window));
+        }
+        self.shooting += 1;
+        if !std::mem::take(&mut self.shoot) || !shown {
+            return;
+        }
+        let shooting = self.shooting;
+        let handles: Vec<isize> = self.windows.iter().map(|w| w.hwnd).collect();
+        cx.spawn(async move |this, cx| {
+            // A device of its own: the pictures do not wait on the one that draws the stream.
+            let Some(d3d) = cx.background_executor().spawn(async { live_capture::D3dContext::new_preferring_nvidia().ok().map(Arc::new) }).await else { return };
+            for hwnd in handles {
+                let device = d3d.clone();
+                let taken = cx.background_executor().spawn(async move { thumbnail(device, hwnd) }).await;
+                let current = this.update(cx, |this, cx| {
+                    let current = this.shooting == shooting;
+                    if current {
+                        let thumb = taken.map(|pixels| {
+                            let (w, h) = pixels.dimensions();
+                            (w as f32 / 2.0, h as f32 / 2.0, Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+                        });
+                        this.thumbs.insert(hwnd, thumb);
+                        cx.notify();
+                    }
+                    current
+                });
+                if !matches!(current, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The open windows as cards with a picture of each.
+    fn window_grid(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut grid = div().id("dlg-windows").h(px(330.)).overflow_y_scroll().flex().flex_wrap().content_start().gap(px(8.));
+        if self.windows.is_empty() {
+            grid = grid.child(div().p(px(10.)).text_color(rgb(components::MUTED)).child("No capturable windows are open."));
+        }
+        for (i, found) in self.windows.iter().enumerate() {
+            let chosen = self.selected == Some(i);
+            let mut picture = div().w(px(THUMB.0)).h(px(THUMB.1)).flex().items_center().justify_center().bg(rgb(0x000000));
+            picture = match self.thumbs.get(&found.hwnd) {
+                Some(Some((w, h, taken))) => picture.child(img(taken.clone()).w(px(*w)).h(px(*h))),
+                Some(None) => picture.child(components::note("No preview")),
+                None => picture.child(components::note("Loading\u{2026}")),
+            };
+            let line = |text: String| div().w_full().overflow_hidden().whitespace_nowrap().child(text);
+            grid = grid.child(
+                div()
+                    .id(("dlg-window", i))
+                    .w(px(THUMB.0 + 12.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .p(px(4.))
+                    .rounded(px(8.))
+                    .border_2()
+                    .border_color(rgb(if chosen { components::ACCENT } else { LINE }))
+                    .bg(rgb(0x17181a))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = Some(i);
+                        this.error = None;
+                        cx.notify();
+                    }))
+                    .child(picture)
+                    .child(line(found.title.clone()).text_size(px(12.)))
+                    .child(line(found.exe.clone()).text_size(px(11.)).text_color(rgb(components::MUTED))),
+            );
+        }
+        grid.into_any_element()
+    }
+
     /// The picture beside the camera's controls: the dialog covers the canvas.
     fn preview_pane(&self) -> Div {
         const BOX: (f32, f32) = (416., 480.);
@@ -812,7 +960,7 @@ impl AddSourceDialog {
         // The picker's row, with "Copy" in place of its "Browse" button.
         let (mut row, _) = self.picker("dlg-link-box", link.clone(), "Connect this computer to a network");
         if let Some(link) = link {
-            row = row.child(chip("dlg-link-copy", "Copy").h(px(28.)).rounded(px(6.)).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(link.clone())))));
+            row = row.child(chip("dlg-link-copy", "Copy").h(px(28.)).rounded(px(6.)).help("Copy the link, to send it to the phone").on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(link.clone())))));
         }
         let mut section = components::section("Link").child(row);
         if let Some(link) = live_engine::external_cam_link(&self.token) {
@@ -1040,6 +1188,33 @@ impl AddSourceDialog {
         placement
     }
 
+    /// What transcribes the captions, with the button that downloads it while it is missing.
+    fn speech_model(&self, cx: &mut Context<Self>) -> Div {
+        let section = components::section("Speech model")
+            .child(components::note("Parakeet transcribes on this PC and detects the language. This microphone is not added to the audio mix."));
+        let download = |label: &'static str| {
+            div().flex().child(chip("dlg-model", label).gap(px(6.)).child(icon("download")).on_click(cx.listener(|_, _, _, cx| {
+                live_engine::download_speech_model();
+                cx.notify();
+            })))
+        };
+        match live_engine::speech_model() {
+            SpeechModel::Installed => section.child(components::note("The model is installed.")),
+            SpeechModel::Missing => section
+                .child(components::note("Captions do not appear until the model is downloaded (about 670 MB, once)."))
+                .child(download("Download model")),
+            SpeechModel::Downloading { done, total } => section.child(components::note(format!(
+                "Downloading\u{2026} {}% ({} of {} MB). You can close this window.",
+                done * 100 / total.max(1),
+                done / 1_000_000,
+                total / 1_000_000
+            ))),
+            SpeechModel::Failed(error) => section
+                .child(components::note(error).text_color(rgb(components::ACCENT)))
+                .child(download("Try again")),
+        }
+    }
+
     /// Pause, reset and adjust a countdown that is already running.
     fn countdown_running(&self, cx: &mut Context<Self>) -> Option<Div> {
         let source = self.editing?;
@@ -1054,7 +1229,7 @@ impl AddSourceDialog {
         let left = format_duration(c.seconds_left as u32);
         let mut row = div().flex().items_center().gap(px(4.)).child(components::heading(left).flex_1().text_size(px(22.)));
         for (i, (label, action)) in actions.into_iter().enumerate() {
-            row = row.child(chip(("dlg-count", i), label).h(px(26.)).rounded(px(6.)).on_click(cx.listener(move |this, _, _, _| this.engine.send(Command::Countdown { source, action }))));
+            row = row.child(chip(("dlg-count", i), label).h(px(26.)).rounded(px(6.)).when(matches!(action, CountdownAction::Reset), |b| b.help("Start the countdown over")).on_click(cx.listener(move |this, _, _, _| this.engine.send(Command::Countdown { source, action }))));
         }
         Some(components::section("Left right now").child(row))
     }
@@ -1205,19 +1380,16 @@ impl AddSourceDialog {
     fn settings(&self, value: &Entity<InputState>, filter: &Entity<InputState>, cx: &mut Context<Self>) -> Vec<Div> {
         match self.kind {
             Type::Window => {
-                let rows = self.windows.iter().map(|w| (w.title.clone(), w.exe.clone())).collect();
                 let own_audio = components::switch("dlg-own-audio", self.own_audio).on_click(cx.listener(|this, _, _, cx| {
                     this.own_audio = !this.own_audio;
                     cx.notify();
                 }));
-                let mut blocks = vec![components::section("Window").child(self.choices(rows, "No capturable windows are open.", cx))];
-                if self.editing.is_none() {
-                    blocks.push(
-                        components::section("Sound")
-                            .child(components::row("Add its sound", div().flex().child(own_audio)))
-                            .child(components::note("Also adds an Application Audio source for this program to the scene.")),
-                    );
-                }
+                let mut blocks = vec![components::section("Window").child(self.window_grid(cx))];
+                blocks.push(
+                    components::section("Sound")
+                        .child(components::row("Capture its sound", div().flex().child(own_audio)))
+                        .child(components::note("The program's sound appears in the mixer under this source's name, and changes along with the window.")),
+                );
                 blocks
             }
             Type::Mic | Type::Desktop => {
@@ -1293,7 +1465,7 @@ impl AddSourceDialog {
             Type::Captions => vec![
                 self.microphone_picker(cx),
                 self.caption_placement(cx),
-                components::section("").child(components::note("Parakeet transcribes on this PC and detects the language. This microphone is not added to the audio mix.")),
+                self.speech_model(cx),
             ],
             Type::Chat => {
                 let mut times = components::segments();
@@ -1390,8 +1562,8 @@ impl AddSourceDialog {
             }
             Type::Color => {
                 let mut colors = div().flex().items_center().gap(px(8.));
-                for (i, (_, hex)) in COLORS.into_iter().enumerate() {
-                    colors = colors.child(components::swatch(("dlg-color", i), hex, self.preset == i).on_click(cx.listener(move |this, _, _, cx| {
+                for (i, (name, hex)) in COLORS.into_iter().enumerate() {
+                    colors = colors.child(components::swatch(("dlg-color", i), hex, self.preset == i).help(name).on_click(cx.listener(move |this, _, _, cx| {
                         this.preset = i;
                         cx.notify();
                     })));
@@ -1472,6 +1644,7 @@ impl Modal for AddSourceDialog {
 impl Render for AddSourceDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_preview(window, cx);
+        self.update_thumbs(window, cx);
         if !self.fade.visible() {
             return div().into_any_element();
         }
@@ -1540,7 +1713,8 @@ impl Render for AddSourceDialog {
                         }
                     }))
                     .child(icon(kind.icon()))
-                    .child(kind.title()),
+                    .child(kind.title())
+                    .help(kind.about()),
             );
         }
 
@@ -1563,7 +1737,7 @@ impl Render for AddSourceDialog {
         if !existing.is_empty() {
             let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
             for (i, (id, label, type_icon)) in existing.into_iter().enumerate() {
-                row = row.child(chip(("dlg-existing", i), label).gap(px(6.)).child(icon(type_icon)).on_click(cx.listener(move |this, _, _, cx| this.add_existing(id, cx))));
+                row = row.child(chip(("dlg-existing", i), label).gap(px(6.)).child(icon(type_icon)).help("Add this same source here: changing it changes it in every scene").on_click(cx.listener(move |this, _, _, cx| this.add_existing(id, cx))));
             }
             right = right.child(components::section("Or reuse one from another scene").child(row));
         }
@@ -1608,6 +1782,14 @@ impl Render for AddSourceDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_fit_their_box_without_growing() {
+        assert_eq!(fit((1920, 1080), (424, 238)), (423, 238));
+        assert_eq!(fit((600, 1200), (424, 238)), (119, 238));
+        assert_eq!(fit((200, 100), (424, 238)), (200, 100));
+        assert_eq!(fit((10_000, 1), (424, 238)), (424, 1));
+    }
 
     #[test]
     fn countdown_times_read_back() {

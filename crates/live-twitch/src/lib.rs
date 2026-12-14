@@ -57,6 +57,10 @@ pub struct State {
     pub moderation: Option<Moderation>,
     /// What the last moderation action did.
     pub notice: Option<String>,
+    /// How each moderation request ended, numbered so that a repeat is told apart.
+    pub moderated: Option<(u64, Result<String, String>)>,
+    /// How each chat message sent from here ended, numbered the same way.
+    pub chat_sent: Option<(u64, Result<(), String>)>,
     next_alert: u64,
 }
 
@@ -151,6 +155,10 @@ impl Twitch {
     pub fn test_alert(&self) {
         self.shared.push_alert(Alert { kind: AlertKind::Test, user: "Live".into() });
     }
+}
+
+fn next_outcome(state: &State, result: Result<String, String>) -> Option<(u64, Result<String, String>)> {
+    Some((state.moderated.as_ref().map_or(0, |m| m.0) + 1, result))
 }
 
 /// A signed-in session and its alert listener.
@@ -290,7 +298,10 @@ fn worker(rx: Receiver<Request>, shared: Arc<Shared>, store: Arc<dyn TokenStore>
             }
             Ok(Request::SendChat(message)) => {
                 if let Some(a) = &active {
-                    match a.session.send_chat(&a.user, &message) {
+                    let result = a.session.send_chat(&a.user, &message);
+                    let outcome = result.as_ref().map(|_| ()).map_err(|e| e.message.clone());
+                    shared.update(|s| s.chat_sent = Some((s.chat_sent.as_ref().map_or(0, |m| m.0) + 1, outcome)));
+                    match result {
                         Ok(()) => shared.update(|s| s.error = None),
                         Err(e) => failed = Some(e),
                     }
@@ -301,11 +312,13 @@ fn worker(rx: Receiver<Request>, shared: Arc<Shared>, store: Arc<dyn TokenStore>
                     match a.session.moderate(&a.user, &action) {
                         Ok(()) => {
                             shared.update(|s| (s.error, s.notice) = (None, Some(action.done().into())));
+                            shared.update(|s| s.moderated = next_outcome(s, Ok(action.done().into())));
                             let now = a.session.moderation(&a.user);
                             shared.update(|s| s.moderation = Some(now));
                         }
                         Err(e) => {
                             shared.update(|s| s.notice = None);
+                            shared.update(|s| s.moderated = next_outcome(s, Err(e.message.clone())));
                             failed = Some(e);
                         }
                     }

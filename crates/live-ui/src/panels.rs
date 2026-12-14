@@ -1,8 +1,9 @@
-use crate::components::{self, ACCENT, AMBER, GREEN, HOVER, LINE, MUTED, PANEL, RAISED, TEXT, chip, control_button, icon, icon_button, list_row, muted_text, primary_button};
+use crate::components::{self, Help as _, ACCENT, AMBER,GREEN, HOVER, LINE, MUTED, PANEL, RAISED, TEXT, chip, control_button, icon, icon_button, list_row, muted_text, primary_button};
 use futures::StreamExt;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, Context, Div, MouseButton, MouseDownEvent, Pixels, Entity, EventEmitter, FocusHandle, FontWeight, ease_out_quint, Focusable, IntoElement, Render, RenderImage, Stateful, Subscription, Window, div,
     prelude::*, px, relative, rgb, rgba,
@@ -132,6 +133,9 @@ pub struct LivePanel {
     levels: Vec<f32>,
     levels_at: Instant,
     faders: HashMap<String, (Entity<SliderState>, Subscription)>,
+    /// The progress bar of each playlist, and the one being dragged.
+    seekers: HashMap<live_engine::scene::SourceId, (Entity<SliderState>, Subscription)>,
+    seeking: Option<live_engine::scene::SourceId>,
     channel_input: Option<Entity<InputState>>,
     message_input: Option<Entity<InputState>>,
     title_input: Option<Entity<InputState>>,
@@ -184,6 +188,8 @@ impl LivePanel {
             levels: vec![],
             levels_at: Instant::now(),
             faders: HashMap::new(),
+            seekers: HashMap::new(),
+            seeking: None,
             channel_input: None,
             message_input: None,
             title_input: None,
@@ -228,7 +234,8 @@ impl LivePanel {
 
     /// Apply a document change; show the reason if it is rejected.
     pub(crate) fn edit<T>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut live_engine::Studio) -> Result<T, String>) {
-        self.message = self.engine.edit(f).err();
+        // A click during a transition is ignored, without a message that would stay on screen.
+        self.message = self.engine.edit(f).err().filter(|e| e != live_engine::TRANSITION_RUNNING);
         cx.notify();
     }
 }
@@ -245,6 +252,30 @@ impl Panel for LivePanel {
         // name saved in layouts stays.
         let studio_mode = self.kind == PanelKind::Preview && self.engine.studio().program.is_some();
         components::heading(if studio_mode { "Studio" } else { self.kind.title() }).font_weight(FontWeight::MEDIUM)
+    }
+
+    /// On the preview, how sharp its picture is, one click away. The same setting as in Settings.
+    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.kind != PanelKind::Preview {
+            return None;
+        }
+        let current = self.engine.studio().preview_height;
+        let chips = [360u32, 720, 1080].map(|height| {
+            chip(("preview-height", height as usize), format!("{height}p"))
+                .h(px(18.))
+                .px(px(6.))
+                .text_size(px(11.))
+                // The chosen one by its text: a chip has its own background under the pointer.
+                .when(height == current, |c| c.text_color(rgb(0xffffff)).border_1().border_color(rgb(ACCENT)))
+                .help("Resolution of the preview inside the app; it does not affect the stream or recordings")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.edit(cx, |s| {
+                        s.preview_height = height;
+                        Ok(())
+                    })
+                }))
+        });
+        Some(div().flex().items_center().gap(px(4.)).children(chips))
     }
 }
 
@@ -353,6 +384,12 @@ pub(crate) fn source_icon(kind: &SourceKind) -> &'static str {
         SourceKind::NestedScene { .. } => "clapperboard",
         _ => "layers",
     }
+}
+
+/// Minutes and seconds, with hours once there are any.
+fn clock(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
 /// The meter's zones: where each starts, ends, and its color.
@@ -467,16 +504,16 @@ impl LivePanel {
             .p(px(4.))
             .flex()
             .gap(px(2.))
-            .child(icon_button("scene-add", "plus").on_click(cx.listener(move |this, _, _, cx| {
+            .child(icon_button("scene-add", "plus").help("Add a new scene and select it").on_click(cx.listener(move |this, _, _, cx| {
                 this.edit(cx, |s| {
                     let id = s.add_scene(&format!("Scene {next}"))?;
                     s.set_active(id)
                 })
             })))
-            .child(icon_button("scene-group-add", "folder-plus").on_click(cx.listener(move |this, _, window, cx| this.new_group(next_group, None, window, cx))))
-            .child(icon_button("scene-del", "trash").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.remove_scene(active)))))
-            .child(icon_button("scene-up", "chevron-up").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.step_scene(active, true)))))
-            .child(icon_button("scene-down", "chevron-down").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.step_scene(active, false)))));
+            .child(icon_button("scene-group-add", "folder-plus").help("New group: a folder to keep scenes together").on_click(cx.listener(move |this, _, window, cx| this.new_group(next_group, None, window, cx))))
+            .child(icon_button("scene-del", "trash").help("Remove the selected scene").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.remove_scene(active)))))
+            .child(icon_button("scene-up", "chevron-up").help("Move the selected scene up").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.step_scene(active, true)))))
+            .child(icon_button("scene-down", "chevron-down").help("Move the selected scene down").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.step_scene(active, false)))));
         let mut col = div().size_full().flex().flex_col().child(list);
         if let Some(m) = &self.message {
             col = col.child(div().px(px(8.)).text_size(px(11.)).text_color(rgb(ACCENT)).child(m.clone()));
@@ -674,12 +711,17 @@ impl LivePanel {
                     }))
                     .child(icon(type_icon).text_color(rgb(if visible { TEXT } else { MUTED })))
                     .child(label)
-                    .child(icon_button(("eye", i), if visible { "eye" } else { "eye-off" }).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(icon_button(("eye", i), if visible { "eye" } else { "eye-off" }).help(if visible { "Hide this source in this scene" } else { "Show this source in this scene" }).on_click(cx.listener(move |this, _, _, cx| {
                         this.edit(cx, |s| s.update_item(id, &ItemPatch { visible: Some(!visible), ..Default::default() }))
                     })))
-                    .child(icon_button(("lock", i), if locked { "lock" } else { "lock-open" }).on_click(cx.listener(move |this, _, _, cx| {
-                        this.edit(cx, |s| s.update_item(id, &ItemPatch { locked: Some(!locked), ..Default::default() }))
-                    }))),
+                    .child(
+                        icon_button(("lock", i), if locked { "lock" } else { "lock-open" })
+                            .when(locked, |b| b.text_color(rgb(AMBER)))
+                            .help(if locked { "Unlock: allow moving and resizing it in the preview" } else { "Lock: keep it from being moved or resized in the preview" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.edit(cx, |s| s.update_item(id, &ItemPatch { locked: Some(!locked), ..Default::default() }))
+                            })),
+                    ),
             );
         }
         // The buttons act on the picked source.
@@ -689,23 +731,23 @@ impl LivePanel {
             .p(px(4.))
             .flex()
             .gap(px(2.))
-            .child(icon_button("source-add", "plus").on_click(|_, _, cx| crate::add_source::request(cx)))
-            .child(dim(icon_button("source-del", "trash")).on_click(cx.listener(move |this, _, _, cx| {
+            .child(icon_button("source-add", "plus").help("Add a source to this scene").on_click(|_, _, cx| crate::add_source::request(cx)))
+            .child(dim(icon_button("source-del", "trash").help("Remove the selected source from this scene")).on_click(cx.listener(move |this, _, _, cx| {
                 if let Some((id, ..)) = picked {
                     this.edit(cx, |s| s.remove_item(id));
                 }
             })))
-            .child(dim(icon_button("source-props", "settings")).on_click(move |_, _, cx| {
+            .child(dim(icon_button("source-props", "settings").help("Properties of the selected source")).on_click(move |_, _, cx| {
                 if let Some((_, source, _)) = picked {
                     crate::add_source::edit(source, cx);
                 }
             }))
-            .child(dim(icon_button("source-up", "chevron-up")).on_click(cx.listener(move |this, _, _, cx| {
+            .child(dim(icon_button("source-up", "chevron-up").help("Bring the selected source forward, over the others")).on_click(cx.listener(move |this, _, _, cx| {
                 if let Some((id, _, at)) = picked {
                     this.edit(cx, |s| s.reorder_item(id, at + 1));
                 }
             })))
-            .child(dim(icon_button("source-down", "chevron-down")).on_click(cx.listener(move |this, _, _, cx| {
+            .child(dim(icon_button("source-down", "chevron-down").help("Send the selected source back, behind the others")).on_click(cx.listener(move |this, _, _, cx| {
                 if let Some((id, _, at)) = picked {
                     this.edit(cx, |s| s.reorder_item(id, at.saturating_sub(1)));
                 }
@@ -740,7 +782,8 @@ impl LivePanel {
             .cursor_pointer()
             .hover(|s| s.bg(rgb(HOVER)))
             .child(current)
-            .child(icon("chevron-down"));
+            .child(icon("chevron-down"))
+            .help("How one scene gives way to the next");
         let select = crate::menu::dropdown(select, move |_| {
             let mark = |name: &str| if name == shown { format!("\u{2713} {name}") } else { name.to_string() };
             let mut entries = vec![
@@ -761,18 +804,18 @@ impl LivePanel {
             .flex()
             .justify_end()
             .gap(px(4.))
-            .child(icon_button("tr-add", "plus").bg(rgb(RAISED)).on_click(|e: &ClickEvent, _, cx| {
+            .child(icon_button("tr-add", "plus").bg(rgb(RAISED)).help("Add a transition: swipe, slide, fade to color, wipe or stinger").on_click(|e: &ClickEvent, _, cx| {
                 let entries = Effect::kinds().into_iter().map(|kind| {
                     crate::menu::item(format!("{}\u{2026}", kind.label()), move |_, cx| crate::dialogs::new_transition(kind.clone(), cx))
                 });
                 crate::menu::open(e.position(), entries.collect(), cx);
             }))
-            .child(dim(icon_button("tr-remove", "trash").bg(rgb(RAISED))).on_click(cx.listener(move |this, _, _, cx| {
+            .child(dim(icon_button("tr-remove", "trash").bg(rgb(RAISED)).help(if chosen.is_some() { "Remove this transition" } else { "Cut and Fade are built in: they cannot be removed" })).on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(name) = &removed {
                     this.edit(cx, |s| s.remove_custom(name));
                 }
             })))
-            .child(dim(icon_button("tr-props", "ellipsis-vertical").bg(rgb(RAISED))).on_click(move |_, _, cx| {
+            .child(dim(icon_button("tr-props", "ellipsis-vertical").bg(rgb(RAISED)).help(if chosen.is_some() { "Properties of this transition" } else { "Cut and Fade have no properties" })).on_click(move |_, _, cx| {
                 if let Some(name) = &edited {
                     crate::dialogs::edit_transition(name.clone(), cx);
                 }
@@ -821,7 +864,7 @@ impl LivePanel {
         input
     }
 
-    /// Vertical channel strips: smoothed meter, volume fader and mute.
+    /// Vertical channel strips: smoothed meter, volume fader, monitor and mute.
     fn mixer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.engine.snapshot();
         let studio = self.engine.studio();
@@ -835,20 +878,24 @@ impl LivePanel {
         }
         for (i, a) in snap.audio.iter().enumerate() {
             // The document is what the engine follows, so the controls show it at once.
-            let level = studio.audio.level(&a.name);
+            let level = studio.level(&a.name);
             let muted = level.muted;
             let target = if muted { FLOOR_DB } else { a.peak_db.value().copied().unwrap_or(FLOOR_DB).max(FLOOR_DB) };
             self.levels[i] = smooth(self.levels[i], target, dt);
             let db = self.levels[i];
             let fader = self.fader(&a.name, gain_to_db(level.gain), window, cx);
+            // Alerts and the stinger belong to no source.
+            let source = a.source.and_then(|id| studio.collection.sources.get(&id));
+            let microphone = source.is_some_and(|s| matches!(s.kind, SourceKind::AudioInput { .. }));
+            let talking = microphone && muted && snap.talking_muted;
             let reading = match (&a.error, muted, db <= FLOOR_DB) {
                 (Some(e), ..) => e.clone(),
+                (None, true, _) if talking => "TALKING MUTED".to_string(),
                 (None, true, _) => "muted".to_string(),
                 (None, false, true) => "-\u{221e} dB".to_string(),
                 _ => format!("{db:.0} dB"),
             };
-            let source = studio.collection.sources.values().find(|s| s.kind.is_audio() && s.name == a.name);
-            let glyph = source.map_or("film", |s| source_icon(&s.kind));
+            let glyph = source.map_or(if a.name == live_engine::ALERTS { "bell" } else { "film" }, |s| source_icon(&s.kind));
             let name = a.name.clone();
             let volume = gain_to_db(level.gain);
             let volume = if volume <= FLOOR_DB { "off".to_string() } else { format!("{volume:+.0} dB") };
@@ -860,7 +907,7 @@ impl LivePanel {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_size(px(11.))
-                .text_color(rgb(if a.error.is_some() { AMBER } else if db > -9.0 { ACCENT } else { MUTED }))
+                .text_color(rgb(if a.error.is_some() || talking { AMBER } else if db > -9.0 { ACCENT } else { MUTED }))
                 .child(reading);
             // Grey, so the volume control is not mistaken for a level.
             let slider = div().h_full().py(px(METER_PAD)).flex().child(Slider::new(&fader).vertical().h_full().bg(rgb(0x8d8f96)).text_color(rgb(0xf2f3f5)));
@@ -868,36 +915,91 @@ impl LivePanel {
                 .bg(rgb(if muted { ACCENT } else { RAISED }))
                 .text_color(rgb(if muted { 0xffffff } else { TEXT }))
                 .w(px(28.))
+                .tooltip(move |window, cx| Tooltip::new(if muted { "Unmute" } else { "Mute: silence it on the stream and recording" }).build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.set_level(&name, None, Some(!muted)))));
-            let filtered = studio.collection.sources.values().find(|s| s.kind.is_audio() && s.name == a.name).map(|s| s.id);
-            strips = strips.child(
-                div()
-                    .w(px(108.))
+            // Heard by the streamer alone; what goes out does not change.
+            let (monitor, monitor_note) = {
+                let (name, on) = (a.name.clone(), level.monitor);
+                // Programs already play on the streamer's device, so this is a second copy.
+                let twice = !microphone && source.is_some_and(|s| s.kind.has_sound());
+                let tip = if twice {
+                    "Monitor: you already hear this, so it will sound twice"
+                } else if microphone {
+                    "Monitor. Use headphones, or the microphone picks it up again"
+                } else {
+                    "Monitor: hear it on your default output. The stream does not change"
+                };
+                let note = match &a.monitor_error {
+                    Some(e) => Some(e.clone()),
+                    None => (on && twice).then(|| "heard twice".to_string()),
+                };
+                let button = icon_button(("monitor", i), "headphones")
+                    .w(px(24.))
+                    .bg(rgb(if on { ACCENT } else { RAISED }))
+                    .text_color(rgb(if on { 0xffffff } else { TEXT }))
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.set_monitor(&name, !on))));
+                (button, note)
+            };
+            let filtered = source.filter(|s| s.kind.has_sound()).map(|s| s.id);
+            // Ducking: a microphone is what the others make room for.
+            let duck = (!microphone).then(|| {
+                let (name, on) = (a.name.clone(), level.duck);
+                icon_button(("duck", i), "arrow-down")
+                    .w(px(24.))
+                    .bg(rgb(if on { ACCENT } else { RAISED }))
+                    .text_color(rgb(if on { 0xffffff } else { TEXT }))
+                    .tooltip(|window, cx| Tooltip::new("Ducking: lower this channel while you talk into the microphone").build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.set_duck(&name, !on))))
+            });
+            let player = a.source.and_then(|id| snap.players.iter().find(|p| p.source == id));
+            let channel_buttons = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(3.))
+                // Only captured sound has filters.
+                .children(filtered.map(|source| {
+                    icon_button(("filters", i), "sliders-horizontal")
+                        .w(px(24.))
+                        .tooltip(|window, cx| Tooltip::new("Audio filters").build(window, cx))
+                        .on_click(move |_, _, cx| crate::filters::request(source, cx))
+                }))
+                .children(duck)
+                .child(monitor)
+                .child(mute);
+            // Beside a player the strip is only meter and volume: its buttons go under the player's.
+            let (below, player) = match player {
+                Some(p) => (None, Some(self.transport(i, p, channel_buttons, window, cx))),
+                None => (Some(channel_buttons), None),
+            };
+            let strip = div()
+                    .w(px(if player.is_some() { 64. } else { 116. }))
                     .flex_shrink_0()
                     .h_full()
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap(px(4.))
+                    .child(now_db)
+                    .children(monitor_note.map(|note| div().w_full().flex().justify_center().overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(rgb(AMBER)).child(note)))
+                    .child(div().flex_1().min_h(px(60.)).flex().justify_center().gap(px(4.)).child(db_scale()).child(db_meter(db)).child(slider))
+                    .child(div().text_size(px(10.)).text_color(rgb(MUTED)).whitespace_nowrap().child(volume))
+                    .children(below);
+            // One card per channel; a playlist's widens to hold its player under the same title.
+            strips = strips.child(
+                div()
+                    .flex_shrink_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
                     .p(px(6.))
                     .rounded(px(8.))
                     .bg(rgb(0x25262a))
                     .child(title)
-                    .child(now_db)
-                    .child(div().flex_1().min_h(px(60.)).flex().justify_center().gap(px(4.)).child(db_scale()).child(db_meter(db)).child(slider))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_size(px(10.)).text_color(rgb(MUTED)).whitespace_nowrap().child(volume))
-                            // The "Media" channel is several players mixed: it is no source.
-                            .children(filtered.map(|source| {
-                                icon_button(("filters", i), "sliders-horizontal").w(px(24.)).on_click(move |_, _, cx| crate::filters::request(source, cx))
-                            }))
-                            .child(mute),
-                    ),
+                    .child(div().flex_1().min_h(px(0.)).flex().gap(px(8.)).child(strip).children(player)),
             );
         }
         let gear = icon_button("mixer-options", "settings").on_click(move |e: &ClickEvent, _, cx| {
@@ -910,6 +1012,95 @@ impl LivePanel {
             .child(div().flex_1().min_w(px(0.)).child(strips))
             .child(div().flex_shrink_0().flex().items_end().pr(px(6.)).pb(px(4.)).child(gear))
             .into_any_element()
+    }
+
+    /// The player of a playlist, the right half of its channel's card.
+    fn transport(&mut self, i: usize, p: &live_engine::PlayerStatus, channel_buttons: Div, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        use live_engine::{MediaAction, PlayState};
+        let (source, progress) = (p.source, &p.progress);
+        let playing = progress.state == PlayState::Playing;
+        let bar = self.seeker(source, progress, window, cx);
+        let position = clock(progress.position_secs);
+        let left = progress.duration_secs.map(|d| format!("-{}", clock(d - progress.position_secs))).unwrap_or_else(|| "--:--".into());
+        let button = |id: &'static str, glyph: &'static str, tip: &'static str, action: MediaAction| {
+            icon_button((id, i), glyph)
+                .w(px(44.))
+                .h(px(32.))
+                .bg(rgb(RAISED))
+                .text_color(rgb(TEXT))
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.engine.send(live_engine::Command::Media { source, action });
+                    cx.notify();
+                }))
+        };
+        let buttons = div()
+            .flex()
+            .justify_center()
+            .gap(px(6.))
+            .child(button("previous", "skip-back", "Previous track", MediaAction::Previous))
+            .child(button("play", if playing { "pause" } else { "play" }, if playing { "Pause" } else { "Play" }, MediaAction::PlayPause).w(px(56.)).bg(rgb(ACCENT)).text_color(rgb(0xffffff)))
+            .child(button("stop", "square", "Stop and go back to the start of the track", MediaAction::Stop))
+            .child(button("next", "skip-forward", "Next track", MediaAction::Next));
+        let small = |text: String| div().text_size(px(10.)).text_color(rgb(MUTED)).whitespace_nowrap().child(text);
+        let state = match progress.state {
+            PlayState::Playing => "",
+            PlayState::Paused => " \u{00b7} paused",
+            PlayState::Stopped => " \u{00b7} stopped",
+        };
+        let track = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(div().w_full().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(15.)).text_color(rgb(TEXT)).child(progress.title.clone()))
+            .child(small(format!("Track {} of {}{state}", progress.track + 1, progress.tracks)));
+        let timeline = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(Slider::new(&bar).horizontal().w_full().bg(rgb(ACCENT)).text_color(rgb(0xf2f3f5)))
+            .child(div().flex().justify_between().child(small(position)).child(small(left)));
+        // The last row is level with the buttons of the other channels.
+        div()
+            .w(px(250.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .pl(px(10.))
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .child(track)
+            .child(timeline)
+            .child(buttons)
+            .child(channel_buttons)
+    }
+
+    /// The progress bar of a playlist, in thousandths of the track. It follows the player except
+    /// while it is being dragged; letting go jumps there.
+    fn seeker(&mut self, source: live_engine::scene::SourceId, progress: &live_engine::Progress, window: &mut Window, cx: &mut Context<Self>) -> Entity<SliderState> {
+        if !self.seekers.contains_key(&source) {
+            let state = cx.new(|_| SliderState::new().min(0.0).max(1000.0).step(1.0).default_value(0.0));
+            let watch = cx.subscribe(&state, move |this, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(_) => this.seeking = Some(source),
+                SliderEvent::Release(v) => {
+                    this.seeking = None;
+                    let length = this.engine.snapshot().players.iter().find(|p| p.source == source).and_then(|p| p.progress.duration_secs);
+                    if let Some(length) = length {
+                        let to = length * f64::from(v.end()) / 1000.0;
+                        this.engine.send(live_engine::Command::Media { source, action: live_engine::MediaAction::Seek(to) });
+                        cx.notify();
+                    }
+                }
+            });
+            self.seekers.insert(source, (state, watch));
+        }
+        let state = self.seekers[&source].0.clone();
+        let at = progress.duration_secs.map_or(0.0, |d| (progress.position_secs / d * 1000.0) as f32);
+        if self.seeking != Some(source) && (state.read(cx).value().end() - at).abs() >= 1.0 {
+            state.update(cx, |s, cx| s.set_value(at, window, cx));
+        }
+        state
     }
 
     /// The volume slider of a channel, kept in step with the document.
@@ -978,6 +1169,12 @@ impl LivePanel {
         let mut c = div().id("stream-panel").flex().flex_col().gap(px(8.)).p(px(10.)).size_full().overflow_y_scroll().children(account).child(self.stream_to(&snap)).child(main).child(
             div().flex().items_center().gap(px(8.)).child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(color))).child(div().child(label)).child(muted_text(up.unwrap_or_default())),
         );
+        if let Some(done) = snap.last_stream.as_ref().filter(|_| matches!(snap.stream, Idle)) {
+            let time = format!("{:02}:{:02}:{:02}", done.secs / 3600, done.secs / 60 % 60, done.secs % 60);
+            let viewers = done.peak_viewers.map(|v| format!(" \u{00b7} peak {v} viewers")).unwrap_or_default();
+            let lost = format!("Dropped frames: {} encoder, {} network \u{00b7} {} reconnects", done.dropped_encoder, done.dropped_network, done.reconnects);
+            c = c.child(muted_text(format!("Last stream: {time}{viewers}")).text_size(px(11.))).child(muted_text(lost).text_size(px(11.)));
+        }
         c = c.child(output.read(cx).record_button(&snap));
         if let Some(r) = &snap.recording {
             c = c.child(muted_text(format!("{:.1} MB \u{00b7} {}", r.bytes as f64 / 1e6, r.path)).text_size(px(11.)));
@@ -1000,7 +1197,7 @@ impl LivePanel {
             c = c.child(div().text_color(rgb(ACCENT)).text_size(px(11.)).child(m.clone()));
         }
         let studio_mode = self.engine.studio().program.is_some();
-        c = c.child(control_button("studio-mode", "Studio Mode", false, studio_mode).flex_row_reverse().gap(px(8.)).child(icon("columns-2")).on_click(cx.listener(move |this, _, _, cx| {
+        c = c.child(control_button("studio-mode", "Studio Mode", false, studio_mode).flex_row_reverse().gap(px(8.)).child(icon("columns-2")).help(if studio_mode { "Back to one view, where every change goes straight to viewers" } else { "Edit a scene while viewers keep seeing another, then send it with Transition" }).on_click(cx.listener(move |this, _, _, cx| {
             this.edit(cx, |s| {
                 s.set_studio_mode(!studio_mode);
                 Ok(())
@@ -1148,7 +1345,7 @@ impl LivePanel {
                 }
                 list
             });
-            let update = primary_button("tw-update", "Update stream info").on_click(cx.listener(move |this, _, _, cx| {
+            let update = primary_button("tw-update", "Update stream info").help("Send this title and category to your connected accounts").on_click(cx.listener(move |this, _, _, cx| {
                 let filled = |i: &Entity<InputState>, cx: &App| Some(i.read(cx).value().trim().to_string()).filter(|s| !s.is_empty());
                 let (title, category) = (filled(&t, cx), filled(&c, cx));
                 if matches!(this.engine.twitch().state().login, Login::SignedIn(_)) {
@@ -1248,7 +1445,7 @@ impl LivePanel {
             let read = input.clone();
             let mut col = empty_state("message-square", "Twitch chat", "Read any channel's chat. No sign-in needed.")
                 .child(div().w(px(220.)).child(Input::new(&input)))
-                .child(primary_button("chat-connect", "Connect").on_click(cx.listener(move |this, _, _, cx| {
+                .child(primary_button("chat-connect", "Connect").help("Show this channel's chat here").on_click(cx.listener(move |this, _, _, cx| {
                     let name = read.read(cx).value().to_string();
                     this.edit(cx, |s| s.set_twitch_channel(&name));
                 })));
@@ -1275,17 +1472,17 @@ impl LivePanel {
             header = header.child(match twitch.moderation.clone() {
                 Some(state) => {
                     let engine = self.engine.clone();
-                    chip("chat-mod", "Moderate").on_click(move |_, window, cx| crate::menu::open(window.mouse_position(), crate::moderation::channel_entries(&engine, &state), cx))
+                    chip("chat-mod", "Moderate").help("Chat modes, Shield Mode, clear the chat and bans").on_click(move |_, window, cx| crate::menu::open(window.mouse_position(), crate::moderation::channel_entries(&engine, &state), cx))
                 }
                 // A sign-in made before moderation existed did not grant it.
-                None => chip("chat-mod-enable", "Enable moderation").on_click(cx.listener(|this, _, _, cx| {
+                None => chip("chat-mod-enable", "Enable moderation").help("Sign in to Twitch again, this time allowing moderation").on_click(cx.listener(|this, _, _, cx| {
                     this.engine.twitch().sign_out();
                     this.engine.twitch().sign_in();
                     crate::settings::request_connections(cx);
                 })),
             });
         }
-        let header = header.child(chip("chat-leave", "Disconnect").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |s| s.set_twitch_channel("")))));
+        let header = header.child(chip("chat-leave", "Disconnect").help("Stop reading this chat. Your Twitch sign-in stays").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |s| s.set_twitch_channel("")))));
         // Newest at the bottom, like a chat window; older lines scroll off the top.
         let mut lines = div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col().justify_end().px(px(8.)).pb(px(6.)).gap(px(5.));
         if snap.chat.is_empty() {
@@ -1346,7 +1543,8 @@ fn chat_message(m: &live_engine::ChatMessage, moderate: Option<Arc<Engine>>) -> 
                 None => name,
             }
         })
-        .child(div().child(m.text.clone()));
+        .child(div().when(m.deleted, |d| d.line_through().text_color(rgb(MUTED))).child(m.text.clone()))
+        .when(m.deleted, |d| d.child(div().text_size(px(10.)).text_color(rgb(MUTED)).child("Message deleted")));
     let mut row = div()
         .id(("chat-row", m.id as usize))
         .flex_shrink_0()

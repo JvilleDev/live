@@ -1,6 +1,6 @@
 //! The filters of one source, as in OBS: added from a list, applied from the top down.
 
-use crate::components::{self, LINE, MUTED, icon_button, primary_button, switch};
+use crate::components::{self, Help as _, LINE,MUTED, icon_button, primary_button, switch};
 use crate::modal::{self, Frame, Modal, Motion};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::{App, ClickEvent, Context, Div, Entity, Global, IntoElement, Render, SharedString, Subscription, Window, div, prelude::*, px, rgb};
@@ -41,6 +41,7 @@ fn params(kind: FilterKind) -> Vec<Param> {
                 *db = v;
             }
         })],
+        FilterKind::NoiseSuppression => vec![],
         FilterKind::NoiseGate { threshold_db } => vec![p("Threshold", (-90.0, 0.0, 1.0), threshold_db, db(threshold_db), |k, v| {
             if let FilterKind::NoiseGate { threshold_db } = k {
                 *threshold_db = v;
@@ -151,11 +152,12 @@ impl FiltersDialog {
 
     fn filter(&mut self, source: SourceId, at: usize, filter: Filter, cx: &mut Context<Self>) -> Div {
         let id = filter.id;
-        let on = switch(("filter-on", at), filter.enabled).on_click(cx.listener(move |this, _, _, cx| {
+        let on = switch(("filter-on", at), filter.enabled).help(if filter.enabled { "Turn this filter off" } else { "Turn this filter on" }).on_click(cx.listener(move |this, _, _, cx| {
             this.apply(cx, |s| s.set_filter(source, Filter { enabled: !filter.enabled, ..filter }));
         }));
         let step = |name: &'static str, glyph: &'static str, up: bool, cx: &mut Context<Self>| {
-            icon_button((name, at), glyph).on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.move_filter(source, id, up))))
+            let tip = if up { "Move up: apply this filter earlier" } else { "Move down: apply this filter later" };
+            icon_button((name, at), glyph).help(tip).on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.move_filter(source, id, up))))
         };
         let header = div()
             .flex()
@@ -165,7 +167,7 @@ impl FiltersDialog {
             .child(div().flex_1().min_w(px(0.)).child(filter.kind.label()))
             .child(step("filter-up", "chevron-up", true, cx))
             .child(step("filter-down", "chevron-down", false, cx))
-            .child(icon_button(("filter-remove", at), "trash").on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.remove_filter(source, id)))));
+            .child(icon_button(("filter-remove", at), "trash").help("Remove this filter").on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.remove_filter(source, id)))));
         let mut card = div().flex_shrink_0().flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(8.)).bg(rgb(0x25262a)).border_1().border_color(rgb(LINE)).child(header);
         if let FilterKind::ChromaKey { color, similarity, smoothness } = filter.kind {
             let mut colors = components::segments();
@@ -204,8 +206,8 @@ impl Render for FiltersDialog {
         if !self.motion.visible() {
             return div().into_any_element();
         }
-        let found = self.source.and_then(|id| self.engine.studio().collection.sources.get(&id).map(|s| (id, s.name.clone(), s.kind.is_audio(), s.filters.clone())));
-        let Some((source, name, sound, filters)) = found else {
+        let found = self.source.and_then(|id| self.engine.studio().collection.sources.get(&id).map(|s| (id, s.name.clone(), (!s.kind.is_audio(), s.kind.has_sound()), s.filters.clone())));
+        let Some((source, name, (seen, heard), filters)) = found else {
             // The source was removed while its filters were open.
             self.dismiss(cx);
             return div().into_any_element();
@@ -222,8 +224,9 @@ impl Render for FiltersDialog {
         }
         let engine = self.engine.clone();
         let add = primary_button("filter-add", "Add filter\u{2026}").on_click(move |e: &ClickEvent, _, cx| {
-            let kinds: &[FilterKind] = if sound { &FilterKind::AUDIO } else { &FilterKind::VIDEO };
-            let entries = kinds.iter().map(|&kind| crate::menu::change(kind.label(), &engine, move |s| s.add_filter(source, kind))).collect();
+            let video = FilterKind::VIDEO.iter().filter(|_| seen);
+            let audio = FilterKind::AUDIO.iter().filter(|_| heard);
+            let entries = video.chain(audio).map(|&kind| crate::menu::change(kind.label(), &engine, move |s| s.add_filter(source, kind))).collect();
             crate::menu::open(e.position(), entries, cx);
         });
         let frame = Frame {

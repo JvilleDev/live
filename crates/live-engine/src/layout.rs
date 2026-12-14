@@ -10,6 +10,9 @@ pub struct Placed {
     /// u0, v0, width, height in 0..1.
     pub uv: [f32; 4],
     pub opacity: f32,
+    /// Degrees clockwise around `origin`, a point of `rect` given as fractions of its size.
+    pub rotation: f32,
+    pub origin: [f32; 2],
 }
 
 /// Place a source of `native` pixels according to its item transform. `None` if cropped away.
@@ -31,7 +34,7 @@ pub fn place(native: (u32, u32), canvas: (u32, u32), t: &Transform) -> Option<Pl
             Rect { x: f.x + t.x, y: f.y + t.y, w: f.w * t.scale_x, h: f.h * t.scale_y }
         }
     };
-    Some(Placed { rect, uv, opacity: t.opacity })
+    Some(Placed { rect, uv, opacity: t.opacity, rotation: t.rotation, origin: [t.origin.0, t.origin.1] })
 }
 
 /// Map an item of a nested scene (placed on that scene's canvas) through the placement of the
@@ -53,7 +56,18 @@ pub fn nest(inner: Placed, outer: Placed, canvas: (u32, u32)) -> Option<Placed> 
     ];
     let (sx, sy) = (outer.rect.w / rw, outer.rect.h / rh);
     let rect = Rect { x: outer.rect.x + (x0 - rx) * sx, y: outer.rect.y + (y0 - ry) * sy, w: (x1 - x0) * sx, h: (y1 - y0) * sy };
-    Some(Placed { rect, uv, opacity: inner.opacity * outer.opacity })
+    let mut placed = Placed { rect, uv, opacity: inner.opacity * outer.opacity, rotation: inner.rotation, origin: inner.origin };
+    if outer.rotation != 0.0 {
+        // The inner item goes around with the nested scene: its pivot moves and it turns as much.
+        let at = |p: &Placed| (p.rect.x + p.origin[0] * p.rect.w, p.rect.y + p.origin[1] * p.rect.h);
+        let ((px, py), (ox, oy)) = (at(&placed), at(&outer));
+        let (sin, cos) = outer.rotation.to_radians().sin_cos();
+        let (dx, dy) = (px - ox, py - oy);
+        placed.rect.x += ox + dx * cos - dy * sin - px;
+        placed.rect.y += oy + dx * sin + dy * cos - py;
+        placed.rotation += outer.rotation;
+    }
+    Some(placed)
 }
 
 #[cfg(test)]
@@ -69,6 +83,14 @@ mod tests {
         let p = place((1400, 880), C, &t).unwrap();
         assert_eq!(p.rect, Rect { x: 100.0, y: 50.0, w: 500.0, h: 400.0 });
         assert!((p.uv[0] - 200.0 / 1400.0).abs() < 1e-6 && (p.uv[2] - 1000.0 / 1400.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_turned_nested_scene_takes_its_items_around() {
+        let inner = place((10, 10), C, &Transform { x: 100.0, native_scale: true, ..Default::default() }).unwrap();
+        let outer = place(C, C, &Transform { rotation: 90.0, native_scale: true, ..Default::default() }).unwrap();
+        let p = nest(inner, outer, C).unwrap();
+        assert!(p.rect.x.abs() < 0.01 && (p.rect.y - 100.0).abs() < 0.01 && p.rotation == 90.0);
     }
 
     #[test]

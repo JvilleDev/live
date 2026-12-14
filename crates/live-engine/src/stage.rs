@@ -63,10 +63,10 @@ impl Picture {
         let (sx, sy) = (target.0 as f32 / canvas.0 as f32, target.1 as f32 / canvas.1 as f32);
         let layer = |d: &'_ Draw| {
             let r = d.placed.rect;
-            (Rect { x: r.x * sx, y: r.y * sy, w: r.w * sx, h: r.h * sy }, d.placed.opacity, d.placed.uv, d.opaque)
+            (Rect { x: r.x * sx, y: r.y * sy, w: r.w * sx, h: r.h * sy }, d.placed.opacity, d.placed.uv, d.opaque, d.placed.rotation, d.placed.origin)
         };
-        fn build<'a>(d: &'a Draw, (dest, opacity, uv, opaque): (Rect, f32, [f32; 4], bool)) -> Layer<'a> {
-            Layer { texture: &d.tex, dest, opacity, uv, opaque, wipe: d.wipe, look: d.look }
+        fn build<'a>(d: &'a Draw, (dest, opacity, uv, opaque, rotation, origin): (Rect, f32, [f32; 4], bool, f32, [f32; 2])) -> Layer<'a> {
+            Layer { texture: &d.tex, dest, opacity, uv, opaque, wipe: d.wipe, look: d.look, rotation, origin }
         }
         let mut out: Vec<Layer> = self.draws.iter().map(|d| build(d, layer(d))).collect();
         out.extend(self.top.iter().map(|d| build(d, layer(d))));
@@ -241,6 +241,11 @@ impl Stage {
         self.sent = true;
     }
 
+    /// Whether a change to `active` is still under way: loading, mixing or playing its stinger.
+    pub fn busy(&self, active: SceneId) -> bool {
+        self.shown != active || self.sent || self.loading.is_some() || self.running.is_some() || self.held.is_some() || self.stinger.playing()
+    }
+
     /// Start a transition if the active scene changed. Returns true if the set of sources changed.
     pub fn follow(&mut self, c: &SceneCollection, sources: &Sources, active: SceneId, t: Transition, effect: Option<&Effect>, audio: &AudioShared) -> bool {
         let mut changed = false;
@@ -397,7 +402,7 @@ impl Stage {
             unsafe { d3d.context.UpdateSubresource(tex, 0, None, px.as_ptr() as *const _, w * 4, 0) };
         }
         let rect = Rect { x: 0.0, y: 0.0, w: canvas.0 as f32, h: canvas.1 as f32 };
-        Ok(Some(Draw { tex: tex.clone(), placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: 1.0 }, opaque: false, wipe: None, look: Look::default() }))
+        Ok(Some(Draw { tex: tex.clone(), placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: 1.0, rotation: 0.0, origin: [0.0; 2] }, opaque: false, wipe: None, look: Look::default() }))
     }
 
     pub fn picture(&mut self, d3d: &D3dContext, comp: &mut Compositor, c: &SceneCollection, sources: &Sources, canvas: (u32, u32), top: Option<SceneId>) -> Result<Picture, RenderError> {
@@ -430,7 +435,7 @@ impl Stage {
             };
             let rect = Rect { x: part.offset.0 * w, y: part.offset.1 * h, w, h };
             let wipe = part.wipe.map(|(shape, softness, invert)| Wipe { shape, progress: t, softness, invert });
-            draws.push(Draw { tex, placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: part.opacity }, opaque: true, wipe, look: Look::default() });
+            draws.push(Draw { tex, placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: part.opacity, rotation: 0.0, origin: [0.0; 2] }, opaque: true, wipe, look: Look::default() });
         }
         Ok(Picture { draws, top })
     }

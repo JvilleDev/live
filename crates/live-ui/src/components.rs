@@ -1,8 +1,17 @@
 //! The widgets and colors every panel and dialog is built from. Change them here.
 
-use gpui_kit::component::Icon;
-use gpui_kit::{Div, ElementId, FontWeight, IntoElement, SharedString, Stateful, div, prelude::*, px, rgb, rgba};
+use gpui_kit::component::{Icon, tooltip::Tooltip};
+use gpui_kit::{Div, ElementId, FontWeight, IntoElement, SharedString, Stateful, StatefulInteractiveElement, div, prelude::*, px, rgb, rgba};
 use live_engine::fonts;
+
+/// A text shown while the pointer rests on a control, saying what it does. Once per element.
+pub(crate) trait Help: StatefulInteractiveElement + Sized {
+    fn help(self, tip: impl Into<SharedString>) -> Self {
+        let tip: SharedString = tip.into();
+        self.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+    }
+}
+impl<E: StatefulInteractiveElement> Help for E {}
 
 // ---- palette (mirrors docs/ui-mockup.html)
 pub(crate) const PANEL: u32 = 0x1e1f22;

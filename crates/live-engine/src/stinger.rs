@@ -178,7 +178,7 @@ impl Player {
             if clip.sound {
                 match AudioPlayer::start(vec![play.path.clone()], false) {
                     Ok((player, feed)) => {
-                        audio.play(feed);
+                        audio.play(crate::audio::PlayerKey::Stinger, feed);
                         self.sound = Some(player);
                     }
                     Err(e) => tracing::warn!("stinger sound: {e}"),

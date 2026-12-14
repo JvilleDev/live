@@ -1,5 +1,5 @@
 //! Audio engine: WASAPI capture (microphone, system loopback), lock-free hand-off to a mixer that
-//! runs on its own sample clock, peak/RMS metering and a limiter.
+//! runs on its own sample clock, peak/RMS metering, a limiter and playback of monitored sources.
 //!
 //! Real-time rule: the capture callback thread only touches atomics and a lock-free ring. It never
 //! allocates or takes locks after setup.
@@ -10,13 +10,18 @@ mod ring;
 mod capture;
 #[cfg(windows)]
 mod devices;
+#[cfg(windows)]
+mod playback;
 mod mixer;
+mod denoise;
 mod dynamics;
 
 #[cfg(windows)]
 pub use capture::{AudioCapture, CaptureKind, CaptureStats};
 #[cfg(windows)]
-pub use devices::{AudioDevice, Process, default_device, devices, playing_applications, playing_processes, processes, rest_of_system, root_process};
+pub use devices::{AudioDevice, Process, child_processes, default_device, devices, playing_applications, playing_processes, processes, rest_of_system, root_process, without_process};
+#[cfg(windows)]
+pub use playback::AudioPlayback;
 pub use mixer::{MixedChunk, Mixer, SourceHandle};
 pub use dynamics::AudioFilter;
 pub use ring::{Consumer, Producer, ring};

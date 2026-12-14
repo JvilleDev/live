@@ -1,4 +1,4 @@
-use crate::components::{AMBER, LINE, TEXT, chip, icon, muted_text};
+use crate::components::{Help as _, AMBER,LINE, TEXT, chip, icon, muted_text};
 use gpui_kit::{
     App, Context, Div, Entity, MouseButton, PathBuilder, Window, canvas, div, point, prelude::*,
     px, rgb,
@@ -261,9 +261,11 @@ impl Updates {
                 } else {
                     format!("Download v{}", update.version)
                 };
+                let tip = format!("Download Live v{}. Nothing is installed yet", update.version);
                 row.child(
                     action("update-download", label)
                         .child(icon("download"))
+                        .help(tip)
                         .on_click(move |_, _, cx| {
                             target.update(cx, |this, cx| this.download(update.clone(), cx))
                         }),
@@ -283,9 +285,11 @@ impl Updates {
                 } else {
                     format!("Install v{}", update.version)
                 };
+                let tip = format!("Close Live and install v{}", update.version);
                 row.child(
                     action("update-install", label)
                         .child(icon("circle-arrow-up"))
+                        .help(tip)
                         .on_click(move |_, _, cx| {
                             target.update(cx, |this, cx| {
                                 this.install(update.clone(), path.clone(), cx)

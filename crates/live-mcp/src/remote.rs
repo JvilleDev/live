@@ -1,15 +1,17 @@
 //! What `/ws` shows, taken from the running engine.
 
 use crate::ws::{self, Session, Source};
-use live_engine::{ChatMessage, Engine, PcSampler, PreviewFrame, ProgramWatch};
-use serde_json::Value;
+use live_engine::{ChatMessage, Engine, PcSampler, PreviewFrame, ProgramWatch, twitch::{Action, Login}};
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub struct EngineSource(pub Arc<Engine>);
 
 impl Source for EngineSource {
     fn session(&self) -> Box<dyn Session> {
-        Box::new(EngineSession { engine: self.0.clone(), watch: self.0.watch_program(), seen: 0, seen_edit: 0, pc: PcSampler::default() })
+        let seen_moderation = self.0.twitch().state().moderated.map_or(0, |m| m.0);
+        let seen_sent = self.0.twitch().state().chat_sent.map_or(0, |m| m.0);
+        Box::new(EngineSession { engine: self.0.clone(), watch: self.0.watch_program(), seen: 0, seen_edit: 0, pc: PcSampler::default(), seen_moderation, seen_sent })
     }
 }
 
@@ -19,11 +21,13 @@ struct EngineSession {
     seen: u64,
     seen_edit: u64,
     pc: PcSampler,
+    seen_moderation: u64,
+    seen_sent: u64,
 }
 
 impl Session for EngineSession {
-    fn preview(&mut self, fps: u32, edit: bool) {
-        self.watch.set(fps, edit);
+    fn preview(&mut self, fps: u32, edit: bool, height: Option<u32>) {
+        self.watch.set(fps, edit, height);
     }
 
     fn frame(&mut self) -> Option<Arc<PreviewFrame>> {
@@ -45,11 +49,58 @@ impl Session for EngineSession {
     }
 
     fn audio(&mut self) -> Value {
-        ws::audio_message(&self.engine.snapshot().audio)
+        let snapshot = self.engine.snapshot();
+        let mut message = ws::audio_message(&snapshot.audio);
+        if snapshot.talking_muted {
+            message["talking_muted"] = true.into();
+        }
+        message
     }
 
     fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>) {
         let snapshot = self.engine.snapshot();
         (snapshot.chat_connected, snapshot.chat)
+    }
+
+    fn can_moderate(&mut self) -> bool {
+        self.engine.twitch().state().moderation.is_some() && self.can_send()
+    }
+
+    fn moderate(&mut self, action: Action) {
+        self.engine.twitch().moderate(action);
+    }
+
+    fn can_send(&mut self) -> bool {
+        let channel = self.engine.snapshot().chat_channel;
+        matches!(&self.engine.twitch().state().login, Login::SignedIn(u) if Some(&u.login) == channel.as_ref())
+    }
+
+    fn send_chat(&mut self, text: &str) {
+        self.engine.twitch().send_chat(text);
+    }
+
+    fn chat_sent(&mut self) -> Option<Value> {
+        let (number, result) = self.engine.twitch().state().chat_sent?;
+        if number <= self.seen_sent {
+            return None;
+        }
+        self.seen_sent = number;
+        Some(match result {
+            Ok(()) => json!({ "type": "chat_sent", "ok": true }),
+            Err(text) => json!({ "type": "chat_sent", "ok": false, "text": text }),
+        })
+    }
+
+    fn outcome(&mut self) -> Option<Value> {
+        let (number, result) = self.engine.twitch().state().moderated?;
+        if number <= self.seen_moderation {
+            return None;
+        }
+        self.seen_moderation = number;
+        let (ok, text) = match result {
+            Ok(text) => (true, text),
+            Err(text) => (false, text),
+        };
+        Some(json!({ "type": "moderation", "ok": ok, "text": text }))
     }
 }

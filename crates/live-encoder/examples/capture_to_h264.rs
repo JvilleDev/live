@@ -69,7 +69,7 @@ fn main() {
             Err(e) => panic!("{e}"),
         };
         let dest = fit_rect(info.width, info.height, cfg.canvas_width, cfg.canvas_height);
-        comp.render(enc.slot_texture(slot), [0.0, 0.0, 0.0, 1.0], &[Layer { texture: &tex, uv: [0.0, 0.0, 1.0, 1.0], dest, opacity: 1.0, opaque: true, wipe: None, look: Default::default() }]).expect("render");
+        comp.render(enc.slot_texture(slot), [0.0, 0.0, 0.0, 1.0], &[Layer { texture: &tex, uv: [0.0, 0.0, 1.0, 1.0], dest, opacity: 1.0, opaque: true, wipe: None, look: Default::default(), rotation: 0.0, origin: [0.0; 2] }]).expect("render");
         let t = Instant::now();
         let pts = ticks - 1;
         let pkts = enc.submit(slot, pts, ticks == 1).expect("submit");

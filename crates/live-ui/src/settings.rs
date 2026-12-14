@@ -1,7 +1,7 @@
 //! OBS-style Settings: sections on the left, their options on the right. Changes apply at once.
 //! Only settings the engine really honors are listed.
 
-use crate::components::{ACCENT, LINE, MUTED, chip, code_text, error_text, heading, icon, primary_button, select, switch, wrap_row};
+use crate::components::{Help as _, ACCENT, LINE,MUTED, chip, code_text, error_text, heading, icon, primary_button, select, switch, wrap_row};
 use crate::menu::{Entry, dropdown, item};
 use crate::modal::{self, Frame, Modal, Motion};
 use crate::panels::{LAN, MCP_URL};
@@ -58,6 +58,8 @@ pub struct SettingsDialog {
     updates: Entity<Updates>,
     motion: Motion,
     section: Section,
+    /// Name and reply of the chat command being written.
+    command_inputs: Option<(Entity<InputState>, Entity<InputState>)>,
     /// Application ID and client secret.
     discord_inputs: Option<(Entity<InputState>, Entity<InputState>)>,
     /// The same for Kick and YouTube.
@@ -173,6 +175,7 @@ impl SettingsDialog {
             updates,
             motion: Motion::default(),
             section: Section::General,
+            command_inputs: None,
             discord_inputs: None,
             account_inputs: HashMap::new(),
             title_input: None,
@@ -337,7 +340,7 @@ impl SettingsDialog {
             ],
         );
         let folder = if studio.record_dir.is_empty() { "Videos\\Live (default)".to_string() } else { studio.record_dir.clone() };
-        let choose = button("rec-dir", "Choose\u{2026}").on_click(cx.listener(|_, _, _, cx| {
+        let choose = button("rec-dir", "Choose\u{2026}").help("Pick the folder where recordings are saved").on_click(cx.listener(|_, _, _, cx| {
             let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
             cx.spawn(async move |this, cx| {
                 let Ok(Ok(Some(paths))) = picked.await else { return };
@@ -353,14 +356,17 @@ impl SettingsDialog {
             .detach();
         }));
         let reset = (!studio.record_dir.is_empty()).then(|| {
-            button("rec-default", "Use default").on_click(cx.listener(|this, _, _, cx| {
+            button("rec-default", "Use default").help("Save recordings in Videos\\Live again").on_click(cx.listener(|this, _, _, cx| {
                 this.apply(cx, |s| {
                     s.record_dir.clear();
                     Ok(())
                 })
             }))
         });
-        let recording = card("Recording", vec![setting("Folder for FLV files", folder, div().flex().gap(px(8.)).children(reset).child(choose))]);
+        let recording = card(
+            "Recording",
+            vec![setting("Folder for recordings", folder, div().flex().gap(px(8.)).children(reset).child(choose))],
+        );
         let profile = hint(format!("These belong to the profile \"{}\".", studio.profile));
         let snap = self.engine.snapshot();
         let gpu = snap.gpu_name.clone().unwrap_or_else(|| "unknown GPU".into());
@@ -374,6 +380,7 @@ impl SettingsDialog {
         cards.extend(self.destinations(studio, window, cx));
         cards.push(heading("Twitch"));
         cards.extend(self.twitch(studio, window, cx));
+        cards.extend(self.chat_commands(studio, window, cx));
         for service in platforms::PLATFORMS {
             cards.push(heading(service.label()));
             cards.extend(self.account(service, window, cx));
@@ -394,14 +401,14 @@ impl SettingsDialog {
             ("kick-id", "kick-secret", "kick-connect", "kick-off", "kick-portal")
         };
         let mut cards = vec![hint(format!("Lets Stream Info change what {name} shows. To send video there, add it above with its stream key."))];
-        let forget = |label: &'static str, cx: &mut Context<Self>| button(off_key, label).on_click(cx.listener(move |this, _, _, cx| {
+        let forget = |label: &'static str, cx: &mut Context<Self>| button(off_key, label).help("Forget the sign-in and your application's ID and secret").on_click(cx.listener(move |this, _, _, cx| {
             this.engine.accounts().disconnect(service);
             cx.notify();
         }));
         match account.link {
             platforms::Link::Connected { name } => cards.push(card("Account", vec![setting(name, "Connected", forget("Disconnect", cx))])),
             platforms::Link::Waiting { url } => {
-                let open = button(connect_key, "Open again").on_click(move |_, _, cx| cx.open_url(&url));
+                let open = button(connect_key, "Open again").help("Open the sign-in page in your browser again").on_click(move |_, _, cx| cx.open_url(&url));
                 cards.push(card("Account", vec![setting("Waiting", "Accept in the browser window that opened.", div().flex().gap(px(8.)).child(open).child(forget("Cancel", cx)))]));
             }
             platforms::Link::Off => {
@@ -502,8 +509,8 @@ impl SettingsDialog {
                 DestinationInputs { server, key, _watch: [watch_server, watch_key] }
             });
             let (server, key) = (inputs.server.clone(), inputs.key.clone());
-            let toggle = switch(("dest-on", i), on).on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.set_destination_enabled(id, !on))));
-            let remove = button(("dest-remove", i), "Remove").on_click(cx.listener(move |this, _, _, cx| {
+            let toggle = switch(("dest-on", i), on).help(if on { "On: the stream is sent here. Click to leave it out" } else { "Off. Click to send the stream here too" }).on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.set_destination_enabled(id, !on))));
+            let remove = button(("dest-remove", i), "Remove").help("Delete this destination and its saved stream key").on_click(cx.listener(move |this, _, _, cx| {
                 this.apply(cx, |s| s.remove_destination(id));
                 if this.error.is_none() {
                     secrets::delete_destination_key(id);
@@ -522,7 +529,7 @@ impl SettingsDialog {
         }
         let mut add = wrap_row();
         for (i, service) in Service::ALL.into_iter().enumerate() {
-            add = add.child(button(("dest-add", i), format!("+ {}", service.label())).on_click(cx.listener(move |this, _, _, cx| {
+            add = add.child(button(("dest-add", i), format!("+ {}", service.label())).help(format!("Add a {} destination to stream to", service.label())).on_click(cx.listener(move |this, _, _, cx| {
                 this.apply(cx, |s| {
                     s.add_destination(service);
                     Ok(())
@@ -531,6 +538,46 @@ impl SettingsDialog {
         }
         cards.push(add);
         cards
+    }
+
+    /// Replies the connected account writes when a viewer asks with `!name`.
+    fn chat_commands(&mut self, studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
+        let (name, reply) = self
+            .command_inputs
+            .get_or_insert_with(|| {
+                let name = cx.new(|cx| InputState::new(window, cx).placeholder("discord"));
+                let reply = cx.new(|cx| InputState::new(window, cx).placeholder("What Live answers"));
+                (name, reply)
+            })
+            .clone();
+        let mut rows = Vec::new();
+        for (i, command) in studio.chat_commands.iter().enumerate() {
+            let gone = command.name.clone();
+            let remove = button(("command-remove", i), "Remove").help("Delete this chat command").on_click(cx.listener(move |this, _, _, cx| {
+                this.apply(cx, |s| {
+                    s.remove_chat_command(&gone);
+                    Ok(())
+                })
+            }));
+            rows.push(setting(format!("!{}", command.name), command.reply.clone(), remove));
+        }
+        let add = button("command-add", "Save command").on_click(cx.listener(|this, _, window, cx| {
+            let Some((name, reply)) = this.command_inputs.clone() else { return };
+            let (typed_name, typed_reply) = (name.read(cx).value().to_string(), reply.read(cx).value().to_string());
+            this.apply(cx, |s| s.set_chat_command(&typed_name, &typed_reply));
+            if this.error.is_none() {
+                name.update(cx, |s, cx| s.set_value("", window, cx));
+                reply.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        }));
+        rows.push(
+            block()
+                .child(about("New command", "Answered in your own chat, at most once every 10 s. A name that exists is replaced."))
+                .child(Input::new(&name))
+                .child(Input::new(&reply))
+                .child(div().flex().justify_end().child(add)),
+        );
+        vec![card("Chat commands", rows)]
     }
 
     fn twitch(&mut self, _studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
@@ -598,7 +645,7 @@ impl SettingsDialog {
             })
             .clone();
         let mut cards = vec![hint("Shows who is in your voice channel and who is speaking, straight from the Discord app on this PC.")];
-        let forget = |label: &'static str, cx: &mut Context<Self>| button("dc-off", label).on_click(cx.listener(|this, _, _, _| this.engine.discord().disconnect()));
+        let forget = |label: &'static str, cx: &mut Context<Self>| button("dc-off", label).help("Forget the sign-in and your Discord application").on_click(cx.listener(|this, _, _, _| this.engine.discord().disconnect()));
         match &state.link {
             Link::Connected(user) => {
                 cards.push(card("Account", vec![setting(user.clone(), "Connected", forget("Disconnect", cx))]));
@@ -667,6 +714,7 @@ impl SettingsDialog {
             .text_color(rgb(if current.is_some() || waiting { 0xe3e4e7 } else { MUTED }))
             .cursor_pointer()
             .child(shown)
+            .help("Click, then press the new keys (Esc cancels)")
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.capturing = Some(set.clone());
                 this.error = None;
@@ -674,14 +722,13 @@ impl SettingsDialog {
                 cx.notify();
             }));
         // Keeps its place when there is nothing to clear, so the boxes line up.
-        let remove = div().w(px(40.)).flex_shrink_0().children(current.is_some().then(|| button(("hotkey-clear", i), "\u{00d7}").on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.set_hotkey(&clear, ""))))));
+        let remove = div().w(px(40.)).flex_shrink_0().children(current.is_some().then(|| button(("hotkey-clear", i), "\u{00d7}").help("Clear this shortcut").on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.set_hotkey(&clear, ""))))));
         setting(label, "", div().w_full().flex().gap(px(8.)).child(keys).child(remove))
     }
 
     fn hotkeys(&mut self, studio: &Studio, cx: &mut Context<Self>) -> Vec<Div> {
         let output = vec![(hotkeys::STREAM.to_string(), "Start / stop streaming".to_string()), (hotkeys::RECORD.to_string(), "Start / stop recording".to_string())];
-        let mut sounds: Vec<&str> = studio.collection.sources.values().filter(|s| s.kind.is_audio()).map(|s| s.name.as_str()).collect();
-        sounds.sort();
+        let sounds = studio.channel_names();
         let sounds: Vec<_> = sounds.into_iter().map(|n| (format!("mute:{n}"), format!("Mute / unmute {n}"))).collect();
         let scenes: Vec<_> = studio.collection.scenes.iter().map(|s| (format!("scene:{}", s.id), format!("Show scene {}", s.name))).collect();
         let mut cards = vec![hint("They work while a game has focus. Click a box, then press the keys (Esc cancels).")];
@@ -761,7 +808,7 @@ impl SettingsDialog {
                 Ok(())
             })
         }));
-        let copy = button("set-copy-url", "Copy").on_click(|_, _, cx| {
+        let copy = button("set-copy-url", "Copy").help("Copy the address, to give it to an AI agent (MCP)").on_click(|_, _, cx| {
             if let Some(url) = MCP_URL.get() {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url.clone()));
             }
@@ -807,7 +854,7 @@ impl SettingsDialog {
             rows.push(setting("Address", problem.unwrap_or_else(|| "Encrypted. The phone finds it by itself.".into()), hint(address)));
         }
         for (i, (id, name)) in status.devices.into_iter().enumerate() {
-            let remove = button(("lan-remove", i), "Remove").on_click(cx.listener(move |this, _, _, cx| {
+            let remove = button(("lan-remove", i), "Remove").help("Unpair this device: it has to ask to connect again").on_click(cx.listener(move |this, _, _, cx| {
                 this.error = lan.revoke(&id).err();
                 cx.notify();
             }));
