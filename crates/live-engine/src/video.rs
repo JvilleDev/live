@@ -69,6 +69,20 @@ pub(crate) fn probe(input: &[&str]) -> Result<Probe, String> {
     }
 }
 
+/// The first picture of a video file, as `VideoDecoder` would deliver it: width, height, pixels.
+pub(crate) fn first_frame(path: &str) -> Result<(u32, u32, Vec<u8>), String> {
+    let p = probe(&[path])?;
+    let mut cmd = tool("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin"]);
+    alpha_decoder(&mut cmd, &p.codec);
+    cmd.arg("-i").arg(path).args(["-an", "-sn", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"]);
+    let out = cmd.output().map_err(|e| format!("could not start FFmpeg ({e})"))?;
+    if out.stdout.len() != p.width as usize * p.height as usize * 4 {
+        return Err("not a readable video".into());
+    }
+    Ok((p.width, p.height, out.stdout))
+}
+
 #[derive(Default)]
 struct Latest {
     pixels: Mutex<Vec<u8>>,

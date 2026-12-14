@@ -489,6 +489,11 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             if draft.program.is_some() {
                 stage::wanted_still(&draft.collection, draft.active_scene, draft.overlay_scene, &mut wanted);
             }
+            let videos: Vec<&str> = draft.program.iter().flat_map(|_| draft.collection.sources.values()).filter_map(|s| match &s.kind {
+                live_scene::SourceKind::Video { path, .. } => Some(path.as_str()),
+                _ => None,
+            }).collect();
+            sources.read_posters(&d3d, &videos);
             live_capture::set_capture_rate(cfg.fps);
             if sources.sync(&d3d, &wanted) {
                 comp.clear_caches();

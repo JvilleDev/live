@@ -22,6 +22,9 @@ const MAX_NESTING: u32 = 8;
 /// The longest the old scene stays while the new one loads, e.g. a minimized window that sends
 /// no picture.
 const LOAD_LIMIT: Duration = Duration::from_secs(2);
+/// The same for the preview of studio mode, where a slow change is worse than a source that shows
+/// up late. A minimized window never sends a picture, for one.
+const EDIT_LIMIT: Duration = Duration::from_millis(250);
 
 struct Draw {
     tex: ID3D11Texture2D,
@@ -189,7 +192,8 @@ pub fn wanted_still(c: &SceneCollection, scene: SceneId, top: Option<SceneId>, o
 }
 
 /// Holds back the picture of the scene edited in studio mode while its sources load, as `Stage`
-/// does before changing what is on air. Whoever watches keeps the last picture meanwhile.
+/// does before changing what is on air, but briefly. Whoever watches keeps the last picture
+/// meanwhile.
 #[derive(Default)]
 pub struct Hold {
     scene: Option<SceneId>,
@@ -208,7 +212,7 @@ impl Hold {
             return true;
         }
         // One that never sends a picture does not hold the rest back for ever.
-        now.duration_since(*self.since.get_or_insert(now)) >= LOAD_LIMIT
+        now.duration_since(*self.since.get_or_insert(now)) >= EDIT_LIMIT
     }
 }
 
@@ -440,7 +444,7 @@ mod tests {
     fn edited_scene_waits_for_its_sources() {
         let (a, b) = (SceneId::new_v4(), SceneId::new_v4());
         let start = Instant::now();
-        let soon = start + LOAD_LIMIT / 2;
+        let soon = start + EDIT_LIMIT / 2;
         let mut hold = Hold::default();
         assert!(hold.ready(a, false, start));
         assert!(!hold.ready(b, true, start));
@@ -448,7 +452,7 @@ mod tests {
         assert!(hold.ready(b, false, soon), "loaded");
         // A source started again, e.g. a video sent to air, holds it again.
         assert!(!hold.ready(b, true, soon));
-        assert!(hold.ready(b, true, soon + LOAD_LIMIT), "it is not waited for without end");
-        assert!(!hold.ready(a, true, soon + LOAD_LIMIT), "another scene starts its own wait");
+        assert!(hold.ready(b, true, soon + EDIT_LIMIT), "it is not waited for without end");
+        assert!(!hold.ready(a, true, soon + EDIT_LIMIT), "another scene starts its own wait");
     }
 }

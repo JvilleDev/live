@@ -8,7 +8,7 @@ use crate::{
     snapshot::{CountdownAction, CountdownStatus, SourceStatus},
     speech,
     text,
-    video::VideoDecoder,
+    video::{VideoDecoder, first_frame},
     voice,
     chatbox,
     widgets,
@@ -342,6 +342,13 @@ fn load_avatar(device: &ID3D11Device, spec: &SourceKind) -> Result<Kind, String>
     })))
 }
 
+/// The first picture of a video file, kept for the preview of studio mode.
+enum Poster {
+    Reading(Receiver<Result<(u32, u32, Vec<u8>), String>>),
+    Ready(Still),
+    Failed,
+}
+
 struct Runtime {
     kind: Kind,
     spec: SourceKind,
@@ -390,6 +397,8 @@ pub struct Sources {
     viewers: Option<u32>,
     viewers_version: u64,
     voice: Vec<voice::Person>,
+    /// By video file.
+    posters: HashMap<String, Poster>,
 }
 
 fn still(device: &ID3D11Device, w: u32, h: u32, bgra: &[u8], opaque: bool) -> Result<Still, String> {
@@ -587,7 +596,7 @@ fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, spec: &So
 impl Sources {
     /// `browser_profile` is where the hidden browser keeps its data.
     pub fn new(browser_profile: std::path::PathBuf, audio: Arc<AudioShared>) -> Self {
-        Self { audio, web: Arc::new(Host::new(browser_profile)), live: HashMap::new(), microphones: HashMap::new(), chat: Vec::new(), waiting: Default::default(), alert: None, alert_version: 0, alert_time: Duration::from_secs(6), alert_sound: None, desktop_heard: true, on_air: Vec::new(), viewers: None, viewers_version: 0, voice: Vec::new() }
+        Self { audio, web: Arc::new(Host::new(browser_profile)), live: HashMap::new(), microphones: HashMap::new(), chat: Vec::new(), waiting: Default::default(), alert: None, alert_version: 0, alert_time: Duration::from_secs(6), alert_sound: None, desktop_heard: true, on_air: Vec::new(), viewers: None, viewers_version: 0, voice: Vec::new(), posters: HashMap::new() }
     }
 
     /// Start sources that are needed, stop the rest, and retry failed ones every 2 s.
@@ -642,6 +651,42 @@ impl Sources {
             }
         }
         changed
+    }
+
+    /// Keep the first picture of these video files, shown until their decoders deliver one, so
+    /// that choosing a scene in studio mode changes the preview at once. One file is read at a time.
+    pub fn read_posters(&mut self, d3d: &D3dContext, paths: &[&str]) {
+        self.posters.retain(|path, _| paths.contains(&path.as_str()));
+        for poster in self.posters.values_mut() {
+            let Poster::Reading(read) = poster else { continue };
+            let result = match read.try_recv() {
+                Err(TryRecvError::Empty) => continue,
+                other => other.map_err(|_| "could not read the video".to_string()).and_then(|r| r),
+            };
+            *poster = result.and_then(|(w, h, px)| still(&d3d.device, w, h, &px, false)).map(Poster::Ready).unwrap_or(Poster::Failed);
+        }
+        if self.posters.values().any(|p| matches!(p, Poster::Reading(_))) {
+            return;
+        }
+        let Some(path) = paths.iter().find(|p| !self.posters.contains_key(**p)) else { return };
+        let (tx, read) = sync_channel(1);
+        let file = path.to_string();
+        let spawned = std::thread::Builder::new().name("live-poster".into()).spawn(move || {
+            let _ = tx.send(first_frame(&file));
+        });
+        self.posters.insert(path.to_string(), if spawned.is_ok() { Poster::Reading(read) } else { Poster::Failed });
+    }
+
+    /// What stands in for a video that has not delivered a picture yet.
+    fn poster(&self, r: &Runtime) -> Option<&Still> {
+        let SourceKind::Video { path, .. } = &r.spec else { return None };
+        if !matches!(r.kind, Kind::Opening { .. } | Kind::Video { seen: 0, .. }) {
+            return None;
+        }
+        match self.posters.get(path)? {
+            Poster::Ready(still) => Some(still),
+            _ => None,
+        }
     }
 
     /// Newest chat messages, for the on-screen chat source.
@@ -817,7 +862,11 @@ impl Sources {
     }
 
     pub fn image(&self, id: SourceId) -> Option<Image> {
-        match &self.live.get(&id)?.kind {
+        let r = self.live.get(&id)?;
+        if let Some(poster) = self.poster(r) {
+            return Some(poster.into());
+        }
+        match &r.kind {
             Kind::Capture(c) => c.latest().map(|(tex, i)| Image { tex, w: i.width, h: i.height, opaque: true }),
             Kind::Still(s) => Some(s.into()),
             Kind::Countdown { image, .. } => Some(image.into()),
@@ -861,9 +910,9 @@ impl Sources {
     /// to show (an empty chat, no alert) is not waited for.
     pub fn loading(&self, id: SourceId) -> bool {
         self.live.get(&id).is_some_and(|r| match &r.kind {
-            Kind::Opening { .. } => true,
+            Kind::Opening { .. } => self.poster(r).is_none(),
             Kind::Capture(c) => c.latest().is_none(),
-            Kind::Video { decoder, seen, .. } => *seen == 0 && !decoder.ended(),
+            Kind::Video { decoder, seen, .. } => *seen == 0 && !decoder.ended() && self.poster(r).is_none(),
             Kind::Web { seen, .. } => *seen == 0,
             Kind::Viewers(v) => v.shown.is_none(),
             _ => false,
