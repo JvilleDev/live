@@ -1,0 +1,17 @@
+[package]
+name = "live-bot"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+live-twitch.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+toml = "0.8"
+unicode-normalization = "0.1"
+ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
+native-tls = "0.2"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }

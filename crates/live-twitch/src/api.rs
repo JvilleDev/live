@@ -78,7 +78,12 @@ pub struct DeviceCode {
 
 /// Step one of signing in.
 pub fn request_device_code() -> Result<DeviceCode, Error> {
-    let v = parse(agent()?.post(&format!("{AUTH}/device")).send_form(&[("client_id", &client_id()), ("scopes", &scopes())]))?;
+    request_device_code_with(&scopes())
+}
+
+/// The same for a program that asks for its own permissions (the moderation bot).
+pub fn request_device_code_with(scopes: &str) -> Result<DeviceCode, Error> {
+    let v = parse(agent()?.post(&format!("{AUTH}/device")).send_form(&[("client_id", &client_id()), ("scopes", scopes)]))?;
     let text = |k: &str| v[k].as_str().map(str::to_string).ok_or_else(|| Error { status: 0, message: format!("unexpected answer from Twitch (no {k})") });
     // The app opens this address in the browser, so it must really be Twitch's.
     if !text("verification_uri")?.starts_with("https://www.twitch.tv/") {
@@ -108,9 +113,13 @@ fn tokens(v: &Value) -> Result<Tokens, Error> {
 
 /// `Ok(None)` while the user has not approved yet.
 pub fn poll_device_code(code: &DeviceCode) -> Result<Option<Tokens>, Error> {
+    poll_device_code_with(&scopes(), code)
+}
+
+pub fn poll_device_code_with(scopes: &str, code: &DeviceCode) -> Result<Option<Tokens>, Error> {
     let result = parse(agent()?.post(&format!("{AUTH}/token")).send_form(&[
         ("client_id", &client_id()),
-        ("scopes", &scopes()),
+        ("scopes", scopes),
         ("device_code", &code.device_code),
         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
     ]));
@@ -200,7 +209,8 @@ impl Session {
         }
     }
 
-    pub(crate) fn helix(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value, Error> {
+    /// One Helix call with this session's token, renewing it if needed.
+    pub fn helix(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value, Error> {
         self.authorized(|agent, token| {
             let mut r = agent.request(method, &format!("{HELIX}{path}")).set("Client-Id", &client_id()).set("Authorization", &format!("Bearer {token}"));
             for (k, v) in query {

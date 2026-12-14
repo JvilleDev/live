@@ -6,11 +6,10 @@ mod api;
 mod events;
 mod moderation;
 
-pub use api::{ChannelStatus, User};
-pub use events::{Alert, AlertKind};
+pub use api::{ChannelStatus, DeviceCode, Error as ApiError, Session, Tokens, User, poll_device_code_with, request_device_code_with};
+pub use events::{Alert, AlertKind, Socket, connect as connect_eventsub};
 pub use moderation::{Action, Banned, ChatModes, Moderation};
 
-use api::{Session, Tokens};
 use std::{
     sync::{
         Arc, Mutex,

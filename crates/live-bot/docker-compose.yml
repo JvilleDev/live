@@ -1,0 +1,16 @@
+services:
+  bot:
+    build:
+      context: ../..
+      dockerfile: crates/live-bot/Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      CHANNEL: ${CHANNEL}
+      DISCORD_WEBHOOK: ${DISCORD_WEBHOOK:-}
+    volumes:
+      - data:/data
+    mem_limit: 128m
+
+volumes:
+  data:

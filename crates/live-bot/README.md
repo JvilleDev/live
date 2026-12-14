@@ -1,0 +1,39 @@
+# live-bot
+
+Chat moderation bot for one Twitch channel. It only makes outgoing connections.
+
+## Set up
+
+1. Make the bot's account a moderator of the channel: `/mod <bot account>`.
+2. Deploy `crates/live-bot/docker-compose.yml` with the variables:
+   - `CHANNEL`: login of the channel to moderate.
+   - `DISCORD_WEBHOOK` (optional): bans and raid protection are announced there.
+3. The log prints `SIGN IN NEEDED` with an address and a code. Open it **signed in as the
+   bot's account** and confirm. There are no keys or secrets to configure.
+4. It starts in observe mode: it logs what it would do. Write `!bot on` in the chat once
+   you trust it.
+
+## Commands (broadcaster and moderators)
+
+| Command | What it does |
+|---|---|
+| `!bot on` / `!bot observe` / `!bot off` | Change mode |
+| `!permit user` | Allow one link for 2 minutes |
+| `!pardon user` | Lift the ban or timeout and forget the strikes |
+| `!strikes user` | Show the strikes |
+
+## Rules
+
+- Advertising viewers or followers, with a link or as a first message: ban at once.
+- Links, floods, repeats, banned phrases, capitals, symbols, emotes: warning, 1 minute,
+  10 minutes, ban. Strikes are forgotten after 7 days.
+- Broadcaster, moderators and VIPs are exempt. Subscribers may flood a bit more and use
+  capitals, symbols and emotes freely.
+- Several newcomers posting the same message: they are timed out and slow and
+  followers-only mode go on until 5 quiet minutes.
+
+Edit `/data/config.toml` to change the limits, allowed domains and `banned_phrases` (empty
+by default). Changes apply within seconds.
+
+`/data` also holds `actions.log` (every action with its message), `state.json` and
+`session.json`. The last one is the bot's sign-in in plain text: keep the volume private.

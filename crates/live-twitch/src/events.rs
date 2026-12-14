@@ -68,9 +68,10 @@ pub(crate) fn parse(kind: &str, event: &Value) -> Option<Alert> {
     Some(Alert { kind, user })
 }
 
-type Socket = WebSocket<native_tls::TlsStream<TcpStream>>;
+pub type Socket = WebSocket<native_tls::TlsStream<TcpStream>>;
 
-fn connect(url: &str) -> Result<Socket, String> {
+/// Open an EventSub WebSocket. Reads time out after a second.
+pub fn connect(url: &str) -> Result<Socket, String> {
     let host = url.strip_prefix("wss://").and_then(|r| r.split(['/', '?', ':']).next()).ok_or("unexpected address")?;
     // Only ever talk to Twitch, even if told to reconnect elsewhere.
     if host != "twitch.tv" && !host.ends_with(".twitch.tv") {
