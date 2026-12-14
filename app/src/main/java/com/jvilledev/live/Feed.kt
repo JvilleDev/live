@@ -44,7 +44,21 @@ data class ChatLine(
     val userId: String? = null,
     val messageId: String? = null,
     val broadcaster: Boolean = false,
+    val moderator: Boolean = false,
+    val vip: Boolean = false,
 )
+
+/** What restricts the whole chat, by the name the PC knows it by. */
+enum class ChatMode(val wire: String, val title: String) {
+    Slow("slow", "Slow mode (30 s)"),
+    Followers("followers", "Followers only (10 min)"),
+    Subscribers("subscribers", "Subscribers only"),
+    Emotes("emotes", "Emotes only"),
+    Unique("unique", "Unique messages only"),
+}
+
+/** Someone who cannot write: banned, or timed out. */
+data class Banned(val userId: String, val name: String, val timedOut: Boolean)
 
 sealed interface FeedMessage {
     data class Numbers(val stats: Stats) : FeedMessage
@@ -55,6 +69,8 @@ sealed interface FeedMessage {
         val canModerate: Boolean = false,
         val deleted: Set<String> = emptySet(),
     ) : FeedMessage
+    /** How the chat is restricted and who cannot write; `null` where Twitch has not answered. */
+    data class Channel(val modes: Set<ChatMode>?, val shield: Boolean?, val banned: List<Banned>?) : FeedMessage
     /** How a message written here, or a moderation asked from here, ended. */
     data class Result(val moderation: Boolean, val ok: Boolean, val text: String?) : FeedMessage
     /** The peak of each channel in dBFS; a muted or silent one is left out. */
@@ -110,11 +126,25 @@ fun parseFeed(json: String): FeedMessage? = try {
                         userId = line.id("user_id"),
                         messageId = line.id("message_id"),
                         broadcaster = line.optBoolean("broadcaster"),
+                        moderator = line.optBoolean("moderator"),
+                        vip = line.optBoolean("vip"),
                     )
                 },
                 canSend = root.optBoolean("can_send"),
                 canModerate = root.optBoolean("can_moderate"),
                 deleted = deleted?.let { ids -> (0 until ids.length()).map(ids::getString).toSet() }.orEmpty(),
+            )
+        }
+        "channel" -> {
+            val modes = root.optJSONObject("modes")
+            val banned = root.optJSONArray("banned")
+            FeedMessage.Channel(
+                modes = modes?.let { on -> ChatMode.entries.filter { on.optBoolean(it.wire) }.toSet() },
+                shield = if (root.isNull("shield")) null else root.getBoolean("shield"),
+                banned = banned?.let { list ->
+                    (0 until list.length()).map { list.getJSONObject(it) }
+                        .map { Banned(it.getString("user_id"), it.getString("name"), it.getBoolean("timed_out")) }
+                },
             )
         }
         "chat_sent", "moderation" -> FeedMessage.Result(
@@ -140,20 +170,24 @@ const val CHAT_MAX = 500
 
 internal fun chatRequest(text: String) = JSONObject().put("type", "chat_send").put("text", text).toString()
 
-/** What can be done to who wrote a line; [wire] is what the PC calls it. */
-enum class Moderation(val wire: String, val seconds: Int? = null) {
-    Delete("delete"),
-    Timeout("timeout", 600),
-    Ban("ban"),
-    Shoutout("shoutout"),
-}
+/** One thing asked of Twitch; [action] is what the PC calls it. */
+data class Moderation(
+    val action: String,
+    val userId: String? = null,
+    val messageId: String? = null,
+    val seconds: Int? = null,
+    val reason: String? = null,
+    val on: Boolean? = null,
+)
 
-internal fun moderationRequest(action: Moderation, line: ChatLine) = JSONObject()
+internal fun moderationRequest(request: Moderation) = JSONObject()
     .put("type", "moderate")
-    .put("action", action.wire)
-    .putOpt("user_id", line.userId)
-    .putOpt("message_id", line.messageId)
-    .putOpt("seconds", action.seconds)
+    .put("action", request.action)
+    .putOpt("user_id", request.userId)
+    .putOpt("message_id", request.messageId)
+    .putOpt("seconds", request.seconds)
+    .putOpt("reason", request.reason)
+    .putOpt("on", request.on)
     .toString()
 
 /** What Live pushes while the screen is on: the picture, the numbers and the chat. */
@@ -177,12 +211,16 @@ class Feed(height: Int? = null) {
     var canModerate by mutableStateOf(false)
         private set
 
+    /** `null` until the PC says, and with a Live too old to. */
+    var channel by mutableStateOf<FeedMessage.Channel?>(null)
+        private set
+
     var onResult: (FeedMessage.Result) -> Unit = {}
 
     /** Writes in the chat; `false` when there is no connection to send it on. */
     fun say(text: String) = socket?.send(chatRequest(text)) == true
 
-    fun moderate(action: Moderation, line: ChatLine) = socket?.send(moderationRequest(action, line)) == true
+    fun moderate(request: Moderation) = socket?.send(moderationRequest(request)) == true
 
     var frame by mutableStateOf<ImageBitmap?>(null)
         private set
@@ -231,6 +269,7 @@ class Feed(height: Int? = null) {
                 chatConnected = false
                 canSend = false
                 canModerate = false
+                channel = null
                 delay(3_000)
             }
         } finally {
@@ -242,6 +281,7 @@ class Feed(height: Int? = null) {
             chatConnected = false
             canSend = false
             canModerate = false
+            channel = null
             socket = null
             client.dispatcher.executorService.shutdown()
         }
@@ -276,10 +316,12 @@ class Feed(height: Int? = null) {
                             chatConnected = message.connected
                             canSend = message.canSend
                             canModerate = message.canModerate
+                            if (!message.canModerate) channel = null
                             chat = (chat + message.lines).distinctBy { it.id }
                                 .filterNot { it.id in message.deleted }
                                 .takeLast(CHAT_KEPT)
                         }
+                        is FeedMessage.Channel -> channel = message
                         is FeedMessage.Result -> onResult(message)
                         null -> {}
                     }

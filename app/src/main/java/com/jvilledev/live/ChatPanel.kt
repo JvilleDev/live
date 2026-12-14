@@ -9,20 +9,27 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,19 +57,24 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 
-/** The stream's chat: reading it, writing in it, and acting on a line by tapping it. */
+/** The stream's chat: reading it, writing in it, and moderating a line by tapping it. */
 @Composable
 internal fun ChatPanel(model: RemoteViewModel, inset: Dp = 20.dp) {
     val feed = model.feed
     val focus = remember { FocusRequester() }
     var replying by remember { mutableStateOf(0) }
-    var banning by remember { mutableStateOf<ChatLine?>(null) }
+    var asking by remember { mutableStateOf<Sure?>(null) }
+    var channelOpen by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize()) {
+        val channel = feed.channel
+        if (channel != null) ChannelBar(channel, inset) { channelOpen = true }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             Lines(
                 model,
@@ -72,7 +84,7 @@ internal fun ChatPanel(model: RemoteViewModel, inset: Dp = 20.dp) {
                     model.draft = "@${line.author} $rest"
                     replying++
                 },
-                onBan = { banning = it },
+                ask = { asking = it },
             )
         }
         if (feed.canSend) {
@@ -90,25 +102,31 @@ internal fun ChatPanel(model: RemoteViewModel, inset: Dp = 20.dp) {
             )
         }
     }
-    banning?.let { line ->
+    val channel = feed.channel
+    if (channelOpen && channel != null) ChannelDialog(model, channel, ask = { asking = it }) { channelOpen = false }
+    // Last, so that it opens over the dialog that asked.
+    asking?.let { sure ->
         AlertDialog(
-            onDismissRequest = { banning = null },
+            onDismissRequest = { asking = null },
             containerColor = Raised,
-            title = { Text("Ban ${line.author}?", color = Bright) },
-            text = { Text("They will not be able to write in your chat until you unban them on Twitch.") },
+            title = { Text(sure.title, color = Bright) },
+            text = { Text(sure.text) },
             confirmButton = {
                 TextButton(onClick = {
-                    model.moderate(Moderation.Ban, line)
-                    banning = null
-                }) { Text("Ban", color = Accent) }
+                    model.moderate(sure.request)
+                    asking = null
+                }) { Text(sure.confirm, color = Accent) }
             },
-            dismissButton = { TextButton(onClick = { banning = null }) { Text("Cancel", color = Bright) } },
+            dismissButton = { TextButton(onClick = { asking = null }) { Text("Cancel", color = Bright) } },
         )
     }
 }
 
+/** Something asked once more before doing it. */
+private data class Sure(val title: String, val text: String, val confirm: String, val request: Moderation)
+
 @Composable
-private fun Lines(model: RemoteViewModel, inset: Dp, onReply: (ChatLine) -> Unit, onBan: (ChatLine) -> Unit) {
+private fun Lines(model: RemoteViewModel, inset: Dp, onReply: (ChatLine) -> Unit, ask: (Sure) -> Unit) {
     val feed = model.feed
     val lines = feed.chat
     if (lines.isEmpty()) {
@@ -136,18 +154,24 @@ private fun Lines(model: RemoteViewModel, inset: Dp, onReply: (ChatLine) -> Unit
         reverseLayout = true,
         contentPadding = PaddingValues(vertical = 6.dp),
     ) {
-        items(lines.asReversed(), key = { it.id }) { line -> Line(model, line, inset, onReply, onBan) }
+        items(lines.asReversed(), key = { it.id }) { line -> Line(model, line, inset, onReply, ask) }
     }
 }
 
+/** Sent to the viewer who is warned, so in the language of the channel. The same as on the PC. */
+private val Warnings = listOf("Sin spam, por favor", "Respeta a los dem\u00e1s", "Sigue las reglas del chat")
+
+private val Timeouts = listOf("1m" to 60, "10m" to 600, "1h" to 3_600, "24h" to 86_400)
+
 @Composable
-private fun Line(model: RemoteViewModel, line: ChatLine, inset: Dp, onReply: (ChatLine) -> Unit, onBan: (ChatLine) -> Unit) {
+private fun Line(model: RemoteViewModel, line: ChatLine, inset: Dp, onReply: (ChatLine) -> Unit, ask: (Sure) -> Unit) {
     val feed = model.feed
     var open by remember { mutableStateOf(false) }
+    var warning by remember { mutableStateOf(false) }
     // Nobody moderates the channel's owner.
     val moderable = feed.canModerate && !line.broadcaster
     val delete = moderable && line.messageId != null
-    val user = moderable && line.userId != null
+    val user = line.userId.takeIf { moderable }
     Box {
         Text(
             buildAnnotatedString {
@@ -159,10 +183,13 @@ private fun Line(model: RemoteViewModel, line: ChatLine, inset: Dp, onReply: (Ch
             fontSize = 15.sp,
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(enabled = feed.canSend || delete || user, onClickLabel = "Message options") { open = true }
+                .clickable(enabled = feed.canSend || delete || user != null, onClickLabel = "Message options") {
+                    warning = false
+                    open = true
+                }
                 .padding(horizontal = inset, vertical = 6.dp),
         )
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = Raised) {
             @Composable
             fun Choice(text: String, onClick: () -> Unit) = DropdownMenuItem(
                 text = { Text(text) },
@@ -171,14 +198,125 @@ private fun Line(model: RemoteViewModel, line: ChatLine, inset: Dp, onReply: (Ch
                     onClick()
                 },
             )
-            if (feed.canSend) Choice("Reply to ${line.author}") { onReply(line) }
-            if (delete) Choice("Delete message") { model.moderate(Moderation.Delete, line) }
-            if (user) {
-                Choice("Time out for 10 minutes") { model.moderate(Moderation.Timeout, line) }
-                Choice("Ban…") { onBan(line) }
-                Choice("Shoutout") { model.moderate(Moderation.Shoutout, line) }
+            if (warning && user != null) {
+                Heading("Warn ${line.author}")
+                Warnings.forEach { reason -> Choice(reason) { model.moderate(Moderation("warn", userId = user, reason = reason)) } }
+                return@DropdownMenu
             }
+            Heading(line.author)
+            if (feed.canSend) Choice("Reply") { onReply(line) }
+            if (delete) Choice("Delete message") { model.moderate(Moderation("delete", messageId = line.messageId)) }
+            if (user == null) return@DropdownMenu
+            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Time out", color = Body, fontSize = 14.sp, modifier = Modifier.padding(end = 4.dp))
+                Timeouts.forEach { (label, seconds) ->
+                    TextButton(
+                        onClick = {
+                            open = false
+                            model.moderate(Moderation("timeout", userId = user, seconds = seconds))
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp),
+                        modifier = Modifier.widthIn(min = 44.dp),
+                    ) { Text(label, color = Bright, fontSize = 14.sp) }
+                }
+            }
+            Choice("Ban\u2026") {
+                ask(Sure("Ban ${line.author}?", "They will not be able to write in your chat until you unban them.", "Ban", Moderation("ban", userId = user)))
+            }
+            // Stays open, to show the reasons.
+            DropdownMenuItem(text = { Text("Warn\u2026") }, onClick = { warning = true })
+            HorizontalDivider(color = Track)
+            if (line.moderator) {
+                Choice("Remove moderator\u2026") {
+                    ask(Sure("Remove moderator?", "${line.author} will no longer moderate your chat.", "Remove", Moderation("unmod", userId = user)))
+                }
+            } else {
+                Choice("Make moderator\u2026") {
+                    ask(Sure("Make moderator?", "${line.author} will be able to moderate your chat.", "Make moderator", Moderation("mod", userId = user)))
+                }
+            }
+            Choice(if (line.vip) "Remove VIP" else "Add VIP") { model.moderate(Moderation(if (line.vip) "unvip" else "vip", userId = user)) }
+            Choice("Shoutout") { model.moderate(Moderation("shoutout", userId = user)) }
         }
+    }
+}
+
+@Composable
+private fun Heading(text: String) {
+    Text(text, color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+}
+
+/** How the chat is restricted now, and the way to what moderates all of it. */
+@Composable
+private fun ChannelBar(channel: FeedMessage.Channel, inset: Dp, onOpen: () -> Unit) {
+    val on = listOfNotNull("Shield Mode".takeIf { channel.shield == true }) + channel.modes.orEmpty().sorted().map { it.title }
+    Row(
+        Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Moderate the chat", onClick = onOpen)
+            .padding(horizontal = inset, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            on.joinToString(" \u00b7 ").ifEmpty { "Anyone can chat" },
+            color = if (on.isEmpty()) Muted else Warning,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text("Moderate", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** Over everything, so that it fits with the phone either way up. */
+@Composable
+private fun ChannelDialog(model: RemoteViewModel, channel: FeedMessage.Channel, ask: (Sure) -> Unit, onClose: () -> Unit) {
+    Dialog(onDismissRequest = onClose) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(Raised, RoundedCornerShape(28.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(24.dp),
+        ) {
+            Text("Moderate chat", color = Bright, fontSize = 22.sp, fontWeight = FontWeight.Medium)
+            // Each switch shows what Twitch says, so it moves once Twitch has done it.
+            channel.modes?.let { modes ->
+                ChatMode.entries.forEach { mode ->
+                    Toggle(mode.title, mode in modes) { model.moderate(Moderation(mode.wire, on = it)) }
+                }
+            }
+            channel.shield?.let { shield -> Toggle("Shield Mode", shield) { model.moderate(Moderation("shield", on = it)) } }
+            TextButton(
+                onClick = { ask(Sure("Clear the chat?", "Every message is removed for everyone.", "Clear", Moderation("clear"))) },
+                modifier = Modifier.padding(top = 8.dp),
+            ) { Text("Clear chat\u2026", color = Accent) }
+            channel.banned?.let { banned ->
+                Text("Banned and timed out (${banned.size})", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 12.dp))
+                if (banned.isEmpty()) Text("Nobody is banned.", fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp))
+                banned.forEach { person ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(person.name, color = Bright, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { model.moderate(Moderation("unban", userId = person.userId)) }) {
+                            Text(if (person.timedOut) "End timeout" else "Unban", color = Accent)
+                        }
+                    }
+                }
+            }
+            TextButton(onClick = onClose, modifier = Modifier.align(Alignment.End).padding(top = 8.dp)) { Text("Done", color = Bright) }
+        }
+    }
+}
+
+@Composable
+private fun Toggle(title: String, on: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, color = Bright, fontSize = 15.sp, modifier = Modifier.weight(1f))
+        Switch(
+            checked = on,
+            onCheckedChange = onChange,
+            colors = SwitchDefaults.colors(checkedTrackColor = AccentStrong, checkedThumbColor = Color.White),
+            modifier = Modifier.semantics { contentDescription = title },
+        )
     }
 }
 

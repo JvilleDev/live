@@ -45,11 +45,21 @@ class FeedTest {
     @Test
     fun writesWhatThePcReads() {
         assertEquals("say \"hi\"", org.json.JSONObject(chatRequest("say \"hi\"")).getString("text"))
-        val timeout = org.json.JSONObject(moderationRequest(Moderation.Timeout, ChatLine("1", "a", null, "x", userId = "42")))
+        val timeout = org.json.JSONObject(moderationRequest(Moderation("timeout", userId = "42", seconds = 600)))
         assertEquals("timeout", timeout.getString("action"))
         assertEquals("42", timeout.getString("user_id"))
         assertEquals(600, timeout.getInt("seconds"))
         assertEquals(false, timeout.has("message_id"))
+    }
+
+    @Test
+    fun readsHowTheChatIsRestricted() {
+        val message = parseFeed(
+            """{"type":"channel","modes":{"slow":true,"followers":false,"subscribers":false,"emotes":true,"unique":false},""" +
+                """"shield":null,"banned":[{"user_id":"7","name":"b","timed_out":true}]}""",
+        )
+        assertEquals(FeedMessage.Channel(setOf(ChatMode.Slow, ChatMode.Emotes), null, listOf(Banned("7", "b", true))), message)
+        assertEquals(FeedMessage.Channel(null, false, null), parseFeed("""{"type":"channel","modes":null,"shield":false,"banned":null}"""))
     }
 
     @Test

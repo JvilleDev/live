@@ -68,8 +68,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun moderate(action: Moderation, line: ChatLine) {
-        if (!feed.moderate(action, line)) actionError = "Not connected to Live."
+    fun moderate(request: Moderation) {
+        if (!feed.moderate(request)) actionError = "Not connected to Live."
     }
 
     private fun onChatResult(result: FeedMessage.Result) {

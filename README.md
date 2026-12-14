@@ -9,7 +9,9 @@ App nativa de Android (Kotlin + Jetpack Compose) para controlar desde el móvil 
 - Iniciar y parar el directo (con confirmación) y la grabación.
 - Ver el estado del directo y de cada destino.
 - Escenas, fuentes y audio (con faders) en pestañas; modo estudio si Live lo ofrece.
-- Previa del programa, estadísticas del PC y del directo, y chat de Twitch (solo lectura), por WebSocket. Requiere una versión de Live que ofrezca `/ws`.
+- Previa del programa, estadísticas del PC y del directo, y chat de Twitch, por WebSocket.
+- Escribir en el chat desde el móvil y, tocando un mensaje, responder, borrarlo, expulsar temporalmente, banear, advertir, dar o quitar moderador y VIP, o hacer shoutout.
+- Moderar el chat entero: modo lento, solo seguidores, solo suscriptores, solo emotes, mensajes únicos, Shield Mode, vaciar el chat y levantar baneos. Lo del chat entero requiere una versión de Live que lo ofrezca. Requiere una versión de Live que ofrezca `/ws`.
 - Avisar al abrir la app de un release nuevo en GitHub, descargarlo e instalarlo si lo confirmas.
 
 ## Conexión por la red local
