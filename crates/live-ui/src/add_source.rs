@@ -8,7 +8,7 @@ use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::{AnyElement, App, Context,Div, Entity, Global, IntoElement, PathPromptOptions, Render, RenderImage, SharedString, Subscription, Window, div, img, prelude::*, px, rgb};
 use live_engine::{
     CameraControl, Command, CountdownAction, Engine, SpeechModel, WEB_AUDIO, channel_name,
-    scene::{AlertLook, CameraTune, Countdown, SceneId, SourceId, SourceKind, TextStyle},
+    scene::{AlertLook, CameraTune, ChatMascot, Countdown, SceneId, SourceId, SourceKind, TextStyle},
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -157,6 +157,12 @@ const TEXT_COLORS: [u32; 6] = [0xffffff, 0x000000, 0xe5484d, 0xffd166, 0x3fb950,
 const FONT_ROWS: usize = 40;
 const SLIDE_SECONDS: [u32; 4] = [5, 8, 15, 30];
 const ALERT_SECONDS: [u32; 4] = [4, 6, 8, 10];
+const IDLE_SECONDS: [(&str, u32); 4] = [("30 s", 30), ("1 min", 60), ("2 min", 120), ("5 min", 300)];
+
+/// The chat character's settings before any picture is chosen.
+fn no_mascot() -> ChatMascot {
+    ChatMascot { reaction: String::new(), idle: String::new(), idle_after: ChatMascot::IDLE_AFTER, gestures: Vec::new(), bubble: true }
+}
 /// How long a chat message can stay on screen.
 const CHAT_SECONDS: [(&str, u32); 6] = [("Never", 0), ("10 s", 10), ("20 s", 20), ("30 s", 30), ("1 min", 60), ("2 min", 120)];
 /// Common widget sizes.
@@ -175,6 +181,8 @@ enum Slot {
     Raid,
     Sound,
     Empty,
+    Mascot,
+    MascotIdle,
 }
 
 /// Which list of files a multiple choice fills.
@@ -259,6 +267,8 @@ pub struct AddSourceDialog {
     /// The alerts' pictures and sound, and the chat's picture while empty.
     look: AlertLook,
     empty_image: String,
+    /// The character beside the chat; no reaction sheet means none.
+    mascot: ChatMascot,
     /// Seconds a chat message stays; 0 keeps it.
     hide_after: u32,
     /// Custom style sheet of a web page.
@@ -351,6 +361,7 @@ impl AddSourceDialog {
             caption_avatar: None,
             look: AlertLook::default(),
             empty_image: String::new(),
+            mascot: no_mascot(),
             hide_after: 0,
             css: None,
             looping: true,
@@ -388,6 +399,7 @@ impl AddSourceDialog {
         self.error = None;
         self.look = AlertLook::default();
         self.empty_image.clear();
+        self.mascot = no_mascot();
         self.hide_after = 0;
         let preset = match kind {
             Type::Chat => Some(SourceKind::chat()),
@@ -479,7 +491,10 @@ impl AddSourceDialog {
             }
             SourceKind::Alerts { look, .. } => self.look = look,
             SourceKind::TwitchViewers { hide_empty, .. } => self.hide_empty = hide_empty,
-            SourceKind::TwitchChat { empty_image, hide_after, .. } => (self.empty_image, self.hide_after) = (empty_image, hide_after),
+            SourceKind::TwitchChat { empty_image, hide_after, mascot, .. } => {
+                (self.empty_image, self.hide_after) = (empty_image, hide_after);
+                self.mascot = mascot.unwrap_or_else(no_mascot);
+            }
             SourceKind::Countdown(spec) => self.countdown = spec,
             SourceKind::Color { rgba } => {
                 let current = rgba.iter().take(3).fold(0u32, |v, c| v << 8 | *c as u32);
@@ -595,7 +610,8 @@ impl AddSourceDialog {
                 // Editing keeps the size of the box (an imported chat has the widget's size).
                 let current = self.editing.and_then(|id| self.engine.studio().collection.sources.get(&id).map(|s| s.kind.clone()));
                 let mut kind = current.unwrap_or_else(SourceKind::chat);
-                if let SourceKind::TwitchChat { width, height, style, empty_image, hide_after } = &mut kind {
+                if let SourceKind::TwitchChat { width, height, style, empty_image, hide_after, mascot } = &mut kind {
+                    *mascot = Some(self.mascot.clone()).filter(|m| !m.reaction.is_empty());
                     *hide_after = self.hide_after;
                     *style = self.style.clone();
                     *empty_image = self.empty_image.clone();
@@ -1051,6 +1067,11 @@ impl AddSourceDialog {
                         Slot::Raid => this.look.raid = path.unwrap_or_default(),
                         Slot::Sound => this.look.sound = path.unwrap_or_default(),
                         Slot::Empty => this.empty_image = path.unwrap_or_default(),
+                        Slot::Mascot => {
+                            this.mascot.reaction = path.unwrap_or_default();
+                            this.mascot.gestures.clear();
+                        }
+                        Slot::MascotIdle => this.mascot.idle = path.unwrap_or_default(),
                     }
                     this.error = None;
                     cx.notify();
@@ -1094,9 +1115,31 @@ impl AddSourceDialog {
             Slot::Raid => some(&self.look.raid),
             Slot::Sound => some(&self.look.sound),
             Slot::Empty => some(&self.empty_image),
+            Slot::Mascot => some(&self.mascot.reaction),
+            Slot::MascotIdle => some(&self.mascot.idle),
         };
         let (row, button) = self.picker(id, current.as_deref().map(file_name), hint);
         row.child(button.on_click(cx.listener(move |this, _, _, cx| this.browse(slot, cx))))
+    }
+
+    /// A sprite sheet of the chat character, with a button to take it away.
+    fn sheet_field(&self, id: &'static str, slot: Slot, hint: &'static str, help: &'static str, cx: &mut Context<Self>) -> Div {
+        let path = match slot {
+            Slot::MascotIdle => &self.mascot.idle,
+            _ => &self.mascot.reaction,
+        };
+        let (row, browse) = self.picker(id, Some(path).filter(|p| !p.is_empty()).map(|p| file_name(p)), hint);
+        let row = row.child(browse.help(help).on_click(cx.listener(move |this, _, _, cx| this.browse(slot, cx))));
+        if path.is_empty() {
+            return row;
+        }
+        row.child(chip((id, 1usize), "Remove").h(px(28.)).rounded(px(6.)).help("Stop using this sprite sheet").on_click(cx.listener(move |this, _, _, cx| {
+            match slot {
+                Slot::MascotIdle => this.mascot.idle.clear(),
+                _ => this.mascot.reaction.clear(),
+            }
+            cx.notify();
+        })))
     }
 
     fn files_field(&self, id: &'static str, into: Many, hint: &'static str, cx: &mut Context<Self>) -> Div {
@@ -1475,12 +1518,31 @@ impl AddSourceDialog {
                         cx.notify();
                     })));
                 }
+                let mut idle = components::segments();
+                for (i, (label, seconds)) in IDLE_SECONDS.into_iter().enumerate() {
+                    idle = idle.child(components::segment(("mascot-idle", i), label, self.mascot.idle_after == seconds).help("Start the idle loop after this long without messages").on_click(cx.listener(move |this, _, _, cx| {
+                        this.mascot.idle_after = seconds;
+                        cx.notify();
+                    })));
+                }
+                let mut bubble = components::segments();
+                for (i, (label, on, help)) in [("Off", false, "Only the character, no frame"), ("On", true, "Dark column closed by a white line with a tail at the character")].into_iter().enumerate() {
+                    bubble = bubble.child(components::segment(("mascot-bubble", i), label, self.mascot.bubble == on).help(help).on_click(cx.listener(move |this, _, _, cx| {
+                        this.mascot.bubble = on;
+                        cx.notify();
+                    })));
+                }
                 vec![
                     components::section("Chat")
                         .child(components::row("Channel", Input::new(value)))
                         .child(components::row("While empty", self.file_field("dlg-empty", Slot::Empty, "Optional picture", cx)))
                         .child(components::row("Hide after", times))
                         .child(components::note("Read-only, no sign-in needed. Hidden messages stay in the Chat panel.")),
+                    components::section("Character")
+                        .child(components::row("On message", self.sheet_field("dlg-mascot", Slot::Mascot, "Optional sprite sheet", "Choose the sprite sheet of gestures, one per frame: each message shows the next one. The first frame is the resting pose", cx)))
+                        .child(components::row("Idle", self.sheet_field("dlg-mascot-idle", Slot::MascotIdle, "Optional sprite sheet", "Choose the sprite sheet looped while the chat is quiet", cx)))
+                        .child(components::row("Idle after", idle))
+                        .child(components::row("Speech bubble", bubble)),
                     self.text_style(filter, cx),
                 ]
             }

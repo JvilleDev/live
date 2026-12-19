@@ -4,6 +4,7 @@ use crate::{
     audio::{AudioShared, PlayerKey},
     avatar::{Animator, Face, Motion, close_eyes, half_blink},
     countdown::{Timer, format_time, local_seconds, seconds_until},
+    layered::{self, Layered},
     media::{AudioPlayer, Feed, MediaAction, has_audio},
     snapshot::{CountdownAction, CountdownStatus, PlayerStatus, SourceStatus},
     speech,
@@ -240,6 +241,8 @@ struct Avatar {
     last: Instant,
     face: Face,
     motion: Motion,
+    /// An avatar of separate layers draws itself into `idle`, which then is its only picture.
+    layered: Option<Box<Layered>>,
 }
 
 impl Avatar {
@@ -337,6 +340,9 @@ fn load_avatar(device: &ID3D11Device, spec: &SourceKind) -> Result<Kind, String>
     let SourceKind::Avatar { idle, talking, threshold_db, blink, mouths, talking_blinks, happy, motion, .. } = spec else {
         return Err("not an avatar".into());
     };
+    if let Some(dir) = layered::set_dir(idle) {
+        return load_layered(device, &dir, *threshold_db, *motion);
+    }
     let open = rgba_file(idle)?;
     let eyes_shut = rgba_file(blink).ok().filter(|i| i.dimensions() == open.dimensions());
     let (blink, half) = match eyes_shut.clone().and_then(|c| blink_pair(device, &open, c)) {
@@ -369,6 +375,29 @@ fn load_avatar(device: &ID3D11Device, spec: &SourceKind) -> Result<Kind, String>
         last: Instant::now(),
         face: Face::Idle,
         motion: Motion::STILL,
+        layered: None,
+    })))
+}
+
+/// An avatar drawn from the separate pictures in `dir`; see `layered.rs`.
+fn load_layered(device: &ID3D11Device, dir: &std::path::Path, threshold_db: f32, motion: u16) -> Result<Kind, String> {
+    let mut layers = Layered::load(dir)?;
+    let (w, h) = layers.size();
+    let first = layers.render(0.0, Motion::STILL, 0.0, Face::Idle).ok_or("no first picture")?.to_vec();
+    Ok(Kind::Avatar(Box::new(Avatar {
+        idle: drawn_texture(device, w, h, &first)?,
+        blink: None,
+        half: None,
+        happy: None,
+        mouths: Vec::new(),
+        mouth_blinks: Vec::new(),
+        threshold_db,
+        strength: motion as f32 / 100.0,
+        animator: Animator::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos())),
+        last: Instant::now(),
+        face: Face::Idle,
+        motion: Motion::STILL,
+        layered: Some(Box::new(layers)),
     })))
 }
 
@@ -468,6 +497,29 @@ fn frame_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2
     // SAFETY: valid descriptor and out pointer.
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.map_err(|e| e.to_string())?;
     tex.ok_or_else(|| "no texture".into())
+}
+
+/// A texture that starts with `bgra` and is redrawn later with `UpdateSubresource`.
+fn drawn_texture(device: &ID3D11Device, w: u32, h: u32, bgra: &[u8]) -> Result<Still, String> {
+    if bgra.len() != (w as usize) * (h as usize) * 4 {
+        return Err("bad pixel buffer".into());
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..Default::default()
+    };
+    let data = D3D11_SUBRESOURCE_DATA { pSysMem: bgra.as_ptr() as *const _, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+    let mut tex = None;
+    // SAFETY: `bgra` holds exactly w*h*4 bytes (checked above) and outlives the call.
+    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut tex)) }.map_err(|e| e.to_string())?;
+    Ok(Still { tex: tex.ok_or("no texture")?, w, h, opaque: false })
 }
 
 fn load_image(device: &ID3D11Device, path: &str) -> Result<Still, String> {
@@ -595,12 +647,19 @@ fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, id: Sourc
                 Ok(Kind::Web { page, seen: 0, tex })
             })
         }
-        SourceKind::TwitchChat { width, height, style, empty_image, hide_after } => (!empty_image.is_empty())
-            .then(|| widgets::fitted(empty_image, *width, *height).and_then(|(w, h, px)| still(dev, w, h, &px, false)))
+        SourceKind::TwitchChat { width, height, style, empty_image, hide_after, mascot } => (!empty_image.is_empty())
+            .then(|| widgets::fitted(empty_image, *width, *height))
             .transpose()
-            .and_then(|empty| {
+            .and_then(|picture| {
+                let mut list = chatbox::ChatBox::new(*width, *height, style.clone(), *hide_after);
+                let mut empty = None;
+                match mascot {
+                    // With a character the box draws the picture itself, under it.
+                    Some(mascot) => list = list.with_mascot(mascot, picture)?,
+                    None => empty = picture.map(|(w, h, px)| still(dev, w, h, &px, false)).transpose()?,
+                }
                 let canvas = Still { tex: frame_texture(dev, *width, *height)?, w: *width, h: *height, opaque: false };
-                Ok(Kind::Chat { list: Box::new(chatbox::ChatBox::new(*width, *height, style.clone(), *hide_after)), canvas, image: None, empty })
+                Ok(Kind::Chat { list: Box::new(list), canvas, image: None, empty })
             }),
         SourceKind::Alerts { width, height, style, look } => widgets::Cards::load(look, *width, *height)
             .map(|cards| Kind::Alerts { version: u64::MAX, image: None, width: *width, height: *height, style: style.clone(), look: look.clone(), cards: Box::new(cards), shot: None }),
@@ -904,7 +963,16 @@ impl Sources {
                     };
                     let dt = a.last.elapsed().as_secs_f32();
                     a.last = Instant::now();
-                    (a.face, a.motion) = a.animator.step(dt, input, a.threshold_db, a.mouths.len(), a.strength);
+                    let mouths = if a.layered.is_some() { layered::MOUTHS } else { a.mouths.len() };
+                    (a.face, a.motion) = a.animator.step(dt, input, a.threshold_db, mouths, a.strength);
+                    if let Some(layers) = a.layered.as_mut() {
+                        if let Some(picture) = layers.render(dt, a.motion, a.strength, a.face) {
+                            // SAFETY: the picture is as large as the texture, which `size()` sized (w*h*4 bytes).
+                            unsafe { d3d.context.UpdateSubresource(&a.idle.tex, 0, None, picture.as_ptr() as *const _, a.idle.w * 4, 0) };
+                        }
+                        // The layers move themselves, so the whole picture is not stretched as well.
+                        a.motion = Motion::STILL;
+                    }
                 }
                 Kind::Captions(bubble) => bubble.tick(d3d),
                 _ => {}

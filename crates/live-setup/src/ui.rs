@@ -525,7 +525,7 @@ impl Installer {
                     .text_size(px(15.))
                     .line_height(relative(1.55))
                     .text_color(rgb(SECONDARY))
-                    .child("Live es un estudio de streaming nativo para Windows, escrito en Rust. Captura con Windows Graphics Capture, compone en D3D11 y codifica con NVENC para emitir en Twitch."),
+                    .child("Live es un estudio de streaming nativo para Windows, escrito en Rust. Captura con Windows Graphics Capture, compone en D3D11 y codifica en H.264 por GPU o CPU para emitir en Twitch."),
             )
             .child(
                 div()

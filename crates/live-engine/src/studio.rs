@@ -246,10 +246,29 @@ impl Default for Studio {
 }
 
 impl Studio {
+    fn fresh(low_power: bool) -> Self {
+        let mut studio = Self::default();
+        if low_power {
+            studio.apply_low_power();
+            (studio.video.canvas_width, studio.video.canvas_height) = (1280, 720);
+        }
+        studio
+    }
+
+    /// Keep existing scene coordinates intact when applying this to a saved studio.
+    pub fn apply_low_power(&mut self) {
+        let v = &mut self.video;
+        (v.output_width, v.output_height) = (1280, 720);
+        v.fps = 30;
+        v.bitrate_kbps = 3500;
+        v.encoder = live_core::EncoderChoice::Auto;
+        self.preview_height = 360;
+    }
+
     /// Load the saved document; a missing or corrupt file yields the default (corrupt is kept aside).
     pub fn load() -> Self {
-        let Some(path) = config_dir().map(|d| d.join("studio.json")) else { return Self::default() };
-        let Ok(bytes) = std::fs::read(&path) else { return Self::default() };
+        let Some(path) = config_dir().map(|d| d.join("studio.json")) else { return Self::fresh(live_capture::D3dContext::prefer_low_power()) };
+        let Ok(bytes) = std::fs::read(&path) else { return Self::fresh(live_capture::D3dContext::prefer_low_power()) };
         match serde_json::from_slice::<Self>(&bytes) {
             Ok(mut s) if s.collection.format_version == live_scene::COLLECTION_FORMAT_VERSION && s.collection.scenes.iter().any(|x| x.id == s.active_scene) => {
                 s.migrate_sound();
@@ -262,7 +281,7 @@ impl Studio {
             _ => {
                 tracing::warn!("studio.json is unreadable or from another version; keeping a .bak copy");
                 let _ = std::fs::copy(&path, path.with_extension("json.bak"));
-                Self::default()
+                Self::fresh(live_capture::D3dContext::prefer_low_power())
             }
         }
     }
@@ -950,6 +969,7 @@ fn valid_style(s: &live_scene::TextStyle) -> bool {
 fn validate(kind: &SourceKind) -> Result<(), String> {
     let ok = match kind {
         SourceKind::WindowCapture { .. } | SourceKind::MonitorCapture { .. } | SourceKind::NestedScene { .. } => true,
+        SourceKind::TwitchChat { mascot: Some(m), .. } if m.reaction.is_empty() || !(5..=3600).contains(&m.idle_after) => false,
         SourceKind::TwitchChat { width, height, style, .. } | SourceKind::TwitchViewers { width, height, style, .. } |SourceKind::DiscordVoice { width, height, style } => (64..=4096).contains(width) && (64..=4096).contains(height) && valid_style(style),
         SourceKind::Alerts { width, height, style, look } => (64..=4096).contains(width) && (64..=4096).contains(height) && valid_style(style) && (1..=60).contains(&look.seconds) && look.name_x <= 100 && look.name_y <= 100,
         SourceKind::Browser { url, width, height, css } => {
@@ -1176,4 +1196,24 @@ mod tests {
         assert!(s.set_video(&VideoPatch { fps: Some(144), ..Default::default() }).is_err());
         assert!(!s.allow_agent_stream_control);
     }
+}
+
+#[test]
+fn low_power_studio_starts_at_720p30() {
+    let s = Studio::fresh(true);
+    assert_eq!((s.video.canvas_width, s.video.canvas_height), (1280, 720));
+    assert_eq!((s.video.output_width, s.video.output_height, s.video.fps), (1280, 720, 30));
+    assert_eq!(s.video.encoder, live_core::EncoderChoice::Auto);
+    assert_eq!(s.preview_height, 360);
+    assert_eq!(Studio::fresh(false).video, VideoOutputConfig::default());
+}
+
+#[test]
+fn low_power_preserves_existing_canvas() {
+    let mut s = Studio::default();
+    s.video.encoder = live_core::EncoderChoice::Nvenc;
+    s.apply_low_power();
+    assert_eq!((s.video.canvas_width, s.video.canvas_height), (1920, 1080));
+    assert_eq!(s.video.encoder, live_core::EncoderChoice::Auto);
+    assert_eq!(s.video.bitrate_kbps, 3500);
 }

@@ -1,6 +1,6 @@
 //! MCP tool definitions and their implementation over the engine's public API.
 
-use live_engine::{Command, CountdownAction, Engine, ItemPatch, MediaAction, MicFilters, PlayState, StreamState, Transition, VideoPatch, scene::{Countdown, SourceKind, TextStyle}, secrets, twitch::Login};
+use live_engine::{Command, CountdownAction, Engine, ItemPatch, MediaAction, MicFilters, PlayState, StreamState, Transition, VideoPatch, scene::{ChatMascot, Countdown, SourceKind, TextStyle}, secrets, twitch::Login};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -50,6 +50,7 @@ pub fn list() -> Vec<Value> {
             json!({ "item_id": id("item id"), "x": num("px"), "y": num("px"), "width": num("px"), "height": num("px"), "opacity": num("0..1"), "rotation": num("degrees clockwise"), "visible": { "type": "boolean" }, "locked": { "type": "boolean" }, "fit_to_canvas": { "type": "boolean" }, "crop_left": num("px"), "crop_top": num("px"), "crop_right": num("px"), "crop_bottom": num("px"), "color": id("#RRGGBB mark for the source in the list, or \"none\"") }),
             &["item_id"],
         ),
+        tool("set_chat_mascot", "Put a character beside an on-screen chat, or change it. Each new message gets the next gesture (one frame, with a hop) and it loops the idle sheet after a silence. Sheets are PNGs with a transparent background, frames in reading order. Omitted settings keep their value; an empty reaction removes the character.", json!({ "item_id": id("item id of a chat"), "reaction": id("absolute path of the sheet of gestures; its first frame is the resting pose"), "idle": id("absolute path of the sheet looped after a silence; empty for none"), "idle_after": num("5..3600 seconds without messages, default 60"), "gestures": { "type": "array", "items": { "type": "number" }, "description": "frames of the reaction sheet (from 0) used as gestures, in order; empty: all but the first" }, "bubble": { "type": "boolean", "description": "speech bubble around the messages, its tail at the character" } }), &["item_id"]),
         tool("reorder_item", "Set an item's draw order within its scene (0 = bottom).", json!({ "item_id": id("item id"), "index": num("0-based") }), &["item_id", "index"]),
         tool("remove_item", "Remove an item (and its source if unused).", json!({ "item_id": id("item id") }), &["item_id"]),
         tool("set_audio", "Mute, set linear gain or monitor a mixer channel (see get_state audio). monitor plays the channel on the user's own output (headphones) without changing the stream or recording; mute and gain apply to it too.", json!({ "channel": id("mixer channel name"), "muted": { "type": "boolean" }, "gain": num("0..4"), "monitor": { "type": "boolean" } }), &["channel"]),
@@ -75,6 +76,31 @@ fn str_arg<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
 
 fn uuid_arg(a: &Value, k: &str) -> Result<Uuid, String> {
     Uuid::parse_str(str_arg(a, k)?).map_err(|_| format!("{k} is not a valid id"))
+}
+
+/// The chat character after applying the given settings to the current one.
+fn mascot_arg(a: &Value, current: Option<ChatMascot>) -> Result<Option<ChatMascot>, String> {
+    let mut mascot = current.unwrap_or(ChatMascot { reaction: String::new(), idle: String::new(), idle_after: ChatMascot::IDLE_AFTER, gestures: Vec::new(), bubble: true });
+    // The frame numbers belong to the sheet they were chosen for.
+    if a["reaction"].as_str().is_some_and(|p| p != mascot.reaction) {
+        mascot.gestures.clear();
+    }
+    for (key, slot) in [("reaction", &mut mascot.reaction), ("idle", &mut mascot.idle)] {
+        if let Some(path) = a[key].as_str() {
+            if !path.is_empty() {
+                image::image_dimensions(path).map_err(|e| format!("cannot read image: {e}"))?;
+            }
+            *slot = path.to_string();
+        }
+    }
+    if let Some(seconds) = a["idle_after"].as_f64() {
+        mascot.idle_after = seconds.clamp(5.0, 3600.0) as u32;
+    }
+    if let Some(list) = a["gestures"].as_array() {
+        mascot.gestures = list.iter().take(64).map(|v| v.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("gestures must be frame numbers")).collect::<Result<_, _>>()?;
+    }
+    mascot.bubble = a["bubble"].as_bool().unwrap_or(mascot.bubble);
+    Ok(Some(mascot).filter(|m| !m.reaction.is_empty()))
 }
 
 fn parse_color(s: &str) -> Result<Vec<u8>, String> {
@@ -424,7 +450,7 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
                 ),
                 "chat" => {
                     let mut kind = SourceKind::chat();
-                    if let SourceKind::TwitchChat { width, height, style, empty_image, hide_after } = &mut kind {
+                    if let SourceKind::TwitchChat { width, height, style, empty_image, hide_after, .. } = &mut kind {
                         *hide_after = a["hide_after"].as_u64().unwrap_or(0).min(3600) as u32;
                         *style = style_arg(&a, style.clone())?;
                         if let Some(path) = a["background"].as_str() {
@@ -529,6 +555,17 @@ pub fn call(engine: &Engine, name: &str, a: Value) -> Result<Value, String> {
                     s.set_source_color(source, color.as_ref().map(|c| [c[0], c[1], c[2]]))?;
                 }
                 Ok(())
+            })?;
+            text(json!({ "ok": true }))
+        }
+        "set_chat_mascot" => {
+            let id = uuid_arg(&a, "item_id")?;
+            engine.edit(|s| {
+                let source = s.collection.scenes.iter().flat_map(|x| &x.items).find(|i| i.id == id).map(|i| i.source).ok_or("unknown item")?;
+                let mut kind = s.collection.sources.get(&source).ok_or("unknown source")?.kind.clone();
+                let SourceKind::TwitchChat { mascot, .. } = &mut kind else { return Err("that item is not a chat".into()) };
+                *mascot = mascot_arg(&a, mascot.take())?;
+                s.update_source(source, kind)
             })?;
             text(json!({ "ok": true }))
         }

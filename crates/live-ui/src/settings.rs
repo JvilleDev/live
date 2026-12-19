@@ -261,12 +261,24 @@ impl SettingsDialog {
             this.set_video(VideoPatch { output_width: Some(w), output_height: Some(h), ..Default::default() }, cx)
         });
         let fps = self.picker("set-fps", format!("{} fps", v.fps), [30, 60].map(|f| (format!("{f} fps"), f)).to_vec(), cx, |this, f, cx| this.set_video(VideoPatch { fps: Some(f), ..Default::default() }, cx));
+        let low_power = button("low-power", "Apply 720p30").on_click(cx.listener(|this, _, _, cx| {
+            if this.outputting() {
+                this.error = Some("Stop streaming and recording to change output settings.".into());
+                cx.notify();
+                return;
+            }
+            this.apply(cx, |s| {
+                s.apply_low_power();
+                Ok(())
+            });
+        }));
         let card = card(
             "Resolution and frame rate",
             vec![
                 setting("Base (canvas) resolution", "Where you place your sources. Changing it does not move them.", canvas),
                 setting("Output resolution", "What your viewers and recordings get.", output),
                 setting("Frame rate", "", fps),
+                setting("Integrated graphics", "Automatic encoder, 3500 kbps and 360p preview. Keeps your canvas size.", low_power),
             ],
         );
         self.locked_note().into_iter().chain([card]).collect()

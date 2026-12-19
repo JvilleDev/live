@@ -697,7 +697,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             output::shutdown(&slot, &mut enc, &mut conversions);
         }
 
-        // preview path: about 30 per second (every frame while something is being edited), and none while the window cannot be seen
+        // Limit GPU readback on integrated graphics. Keep edits responsive at full rate.
+        let preview_rate = if d3d.gpu.low_power() { 15 } else { 30 };
         if tick % 15 == 0 {
             watched = crate::visibility::preview_visible();
         }
@@ -715,7 +716,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             }
         }
         let editing_now = edited.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-        if watched && (editing_now || tick % (cfg.fps / 30).max(1) as u64 == 0) {
+        if watched && (editing_now || tick % cfg.fps.div_ceil(preview_rate).max(1) as u64 == 0) {
             if let Some(pr) = preview.as_mut().filter(|_| editing.is_none() || edit_ready) {
                 let layers = editing.as_ref().unwrap_or(&picture).layers(canvas, wanted_preview);
                 if comp.render(&pr.target, [0.0, 0.0, 0.0, 1.0], &layers).is_ok() {

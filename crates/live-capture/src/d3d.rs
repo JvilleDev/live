@@ -68,25 +68,36 @@ impl D3dContext {
         }
     }
 
-    /// Create a device on the first NVIDIA adapter if present, else the first hardware adapter
-    /// (AMD, Intel, integrated or not), else on the Windows software rasteriser (WARP).
-    pub fn new_preferring_nvidia() -> Result<Self, CaptureError> {
+    fn adapters() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, CaptureError> {
+        // SAFETY: DXGI returns owned adapters and writes each description by value.
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-            let mut chosen: Option<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = None;
+            let mut adapters = Vec::new();
             let mut i = 0;
-            while let Ok(a) = factory.EnumAdapters1(i) {
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
                 i += 1;
-                let desc = a.GetDesc1()?;
-                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                    continue;
-                }
-                let is_nv = desc.VendorId == VENDOR_NVIDIA;
-                if chosen.is_none() || is_nv && chosen.as_ref().is_some_and(|(_, d)| d.VendorId != VENDOR_NVIDIA) {
-                    chosen = Some((a, desc));
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+                    adapters.push((adapter, desc));
                 }
             }
+            adapters.sort_by_key(|(_, d)| d.VendorId != VENDOR_NVIDIA);
+            Ok(adapters)
+        }
+    }
 
+    /// Query defaults without allocating a second device on the UI thread.
+    pub fn prefer_low_power() -> bool {
+        Self::adapters().is_ok_and(|adapters| adapters.first().is_none_or(|(_, d)| {
+            low_power(d.VendorId, d.DedicatedVideoMemory as u64)
+        }))
+    }
+
+    /// Try NVIDIA first, then every other hardware adapter before WARP.
+    pub fn new_preferring_nvidia() -> Result<Self, CaptureError> {
+        // SAFETY: adapters remain live during device creation. Outputs are owned COM interfaces.
+        unsafe {
+            let adapters = Self::adapters()?;
             let create = |adapter: Option<&IDXGIAdapter1>| {
                 let driver = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_WARP };
                 let adapter: Option<IDXGIAdapter> = adapter.and_then(|a| a.cast().ok());
@@ -114,7 +125,7 @@ impl D3dContext {
                 result
             };
 
-            let hardware = chosen.and_then(|(adapter, desc)| match create(Some(&adapter)) {
+            let hardware = adapters.into_iter().find_map(|(adapter, desc)| match create(Some(&adapter)) {
                 Ok(made) => {
                     let name_len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
                     let name = String::from_utf16_lossy(&desc.Description[..name_len]);
@@ -154,3 +165,21 @@ impl D3dContext {
 // that protection is on.
 unsafe impl Send for D3dContext {}
 unsafe impl Sync for D3dContext {}
+
+fn low_power(vendor: u32, dedicated: u64) -> bool {
+    vendor == 0 || (vendor == 0x8086 && dedicated < 1024 * 1024 * 1024)
+}
+
+impl GpuInfo {
+    pub fn low_power(&self) -> bool {
+        low_power(self.vendor_id, self.dedicated_vram_bytes)
+    }
+}
+
+#[test]
+fn shared_memory_intel_and_warp_use_lower_defaults() {
+    assert!(low_power(0x8086, 128 << 20));
+    assert!(low_power(0, 0));
+    assert!(!low_power(0x8086, 4 << 30));
+    assert!(!low_power(VENDOR_NVIDIA, 4 << 30));
+}

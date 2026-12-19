@@ -42,7 +42,7 @@ impl SourceKind {
     }
 
     pub fn chat() -> Self {
-        Self::TwitchChat { width: default_chat_width(), height: default_chat_height(), style: default_chat_style(), empty_image: String::new(), hide_after: 0 }
+        Self::TwitchChat { width: default_chat_width(), height: default_chat_height(), style: default_chat_style(), empty_image: String::new(), hide_after: 0, mascot: None }
     }
 
     /// The text style of the kinds that draw text.
@@ -108,6 +108,35 @@ impl Default for Countdown {
     fn default() -> Self {
         Self { seconds: 600, until: None, format: String::new(), end_text: String::new(), next_scene: None, style: TextStyle::default() }
     }
+}
+
+/// The character beside the chat: sprite sheets with a transparent background, frames in reading
+/// order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatMascot {
+    /// One frame is a gesture, shown for a message; the first frame is the resting pose.
+    pub reaction: String,
+    /// Looped after a silence; empty keeps the resting pose.
+    #[serde(default)]
+    pub idle: String,
+    /// Seconds without messages before the idle loop.
+    #[serde(default = "default_idle_after")]
+    pub idle_after: u32,
+    /// Frames of the reaction sheet (from 0) used as gestures, in this order; empty uses all but
+    /// the first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gestures: Vec<u32>,
+    /// A speech bubble around the messages, its tail pointing at the character.
+    #[serde(default)]
+    pub bubble: bool,
+}
+
+impl ChatMascot {
+    pub const IDLE_AFTER: u32 = 60;
+}
+
+fn default_idle_after() -> u32 {
+    ChatMascot::IDLE_AFTER
 }
 
 /// The pictures and sound of the alerts. All optional: an alert without a picture is plain text.
@@ -283,6 +312,9 @@ pub enum SourceKind {
         /// Seconds a message stays on screen; 0 keeps it.
         #[serde(default)]
         hide_after: u32,
+        /// A character beside the messages that reacts to them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mascot: Option<ChatMascot>,
     },
     TwitchViewers {
         #[serde(default = "default_viewers_width")]

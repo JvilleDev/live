@@ -30,9 +30,18 @@ Partial captions appear during speech. The bubble fades in with a bounce and
 each new word animates into place. Audio stays on the computer and this
 source does not add the microphone to the audio mix.
 
-**Status: Phase 0/1.** Working today: Windows Graphics Capture of a real window into a D3D11 texture on the NVIDIA GPU, scene data model, and a GPUI docking workspace with 17 panels (placeholders, marked as such). No preview, encoding or streaming yet. See `ROADMAP.md`.
+## Integrated graphics
 
-## Build (debug only for now)
+NVIDIA is optional. Setup checks Direct3D 11. On shared-memory Intel graphics
+(such as UHD 620), new studios start at 1280×720, 30 fps, 3500 kbps with a 360p
+preview. The preview runs at 15 fps between edits. Automatic encoding tries
+the driver's H.264 encoder via Media Foundation before falling back to the CPU.
+Install the Intel graphics driver to enable hardware encoding.
+
+For saved studios, stop streaming and recording, then select **Settings → Video →
+Integrated graphics → Apply 720p30**. This preserves the canvas and source positions.
+
+## Build (debug)
 
 Requirements: Windows 11 x64, Rust via rustup, VS 2022 Build Tools (C++ workload + Windows 11 SDK).
 

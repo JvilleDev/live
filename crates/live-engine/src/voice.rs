@@ -71,7 +71,7 @@ pub fn rounded(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> 
 }
 
 /// Distance to a line from `a` to `b`.
-fn segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+pub fn segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let t = (((px - a.0) * dx + (py - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
     (px - a.0 - dx * t).hypot(py - a.1 - dy * t)

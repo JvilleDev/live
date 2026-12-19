@@ -9,6 +9,8 @@ mod speech;
 mod speech_model;
 pub use speech_model::{SpeechModel, download_speech_model, speech_model};
 mod avatar;
+mod layered;
+mod mascot;
 mod stinger;
 mod transitions;
 pub use transitions::{Custom, Direction, Effect, Shape};

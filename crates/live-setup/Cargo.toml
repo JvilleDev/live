@@ -9,6 +9,7 @@ name = "live-setup"
 path = "src/main.rs"
 
 [dependencies]
+live-capture.workspace = true
 gpui-kit.workspace = true
 futures = "0.3"
 

@@ -4,19 +4,16 @@ use std::path::{Path, PathBuf};
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_SUCCESS, FreeLibrary, HANDLE, MAX_PATH},
-        Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1},
+        Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, MAX_PATH},
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
-            LibraryLoader::LoadLibraryW,
             Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
             Threading::{OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
         },
     },
-    core::{HSTRING, PWSTR, w},
+    core::{HSTRING, PWSTR},
 };
 
-const VENDOR_NVIDIA: u32 = 0x10DE;
 /// First Windows 11 build.
 const WINDOWS_11_BUILD: u32 = 22000;
 /// Uninstall entry under HKCU, shared with `install.rs`.
@@ -49,7 +46,7 @@ impl Check {
     }
 }
 
-/// Blocking (DXGI, LoadLibrary, filesystem): call off the UI thread.
+/// Blocking (D3D11, filesystem): call off the UI thread.
 pub fn run_checks() -> Vec<Check> {
     vec![check_windows(), check_gpu(), check_edge(), check_ffmpeg()]
 }
@@ -148,46 +145,18 @@ fn check_windows() -> Check {
 }
 
 fn check_gpu() -> Check {
-    const LABEL: &str = "GPU NVIDIA con NVENC";
-    const HINT: &str = "Codificación H.264 por hardware.";
-    let adapter = nvidia_adapter();
-    let nvenc = nvenc_loads();
-    match (adapter, nvenc) {
-        (Some(name), true) => Check::new(LABEL, Requirement::Required, true, format!("{HINT} {name}.")),
-        (Some(name), false) => Check::new(LABEL, Requirement::Required, false, format!("{HINT} {name}, pero falta nvEncodeAPI64.dll: actualiza el controlador de NVIDIA.")),
-        (None, _) => Check::new(LABEL, Requirement::Required, false, format!("{HINT} No se encontró ninguna GPU NVIDIA.")),
-    }
-}
-
-/// Name of the first hardware NVIDIA adapter.
-fn nvidia_adapter() -> Option<String> {
-    // SAFETY: plain DXGI enumeration; every interface returned is owned and released on drop.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut i = 0;
-        while let Ok(adapter) = factory.EnumAdapters1(i) {
-            i += 1;
-            let Ok(desc) = adapter.GetDesc1() else { continue };
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || desc.VendorId != VENDOR_NVIDIA {
-                continue;
-            }
-            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            return Some(String::from_utf16_lossy(&desc.Description[..len]));
+    const LABEL: &str = "Direct3D 11";
+    match live_capture::D3dContext::new_preferring_nvidia() {
+        Ok(ctx) => {
+            let detail = if ctx.gpu.vendor_id == 0 {
+                "Renderizado por CPU (WARP). Se recomienda actualizar el controlador gráfico.".into()
+            } else {
+                format!("{}. H.264 automático por GPU o CPU.", ctx.gpu.name)
+            };
+            Check::new(LABEL, Requirement::Required, true, detail)
         }
-        None
-    }
-}
-
-fn nvenc_loads() -> bool {
-    // SAFETY: loads a system DLL by name only to prove it is present, then releases it again.
-    unsafe {
-        match LoadLibraryW(w!("nvEncodeAPI64.dll")) {
-            Ok(lib) => {
-                let _ = FreeLibrary(lib);
-                true
-            }
-            Err(_) => false,
-        }
+        Err(_) => Check::new(LABEL, Requirement::Required, false,
+            "No se pudo iniciar Direct3D 11. Actualiza el controlador gráfico.".into()),
     }
 }
 
