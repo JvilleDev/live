@@ -51,7 +51,7 @@ jobs:
           if ($version -notmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -cne "v$version") {
             throw 'La etiqueta debe coincidir con la versión estable en Cargo.toml.'
           }
-          cargo build --locked --release -p live-app
+          cargo build --locked --release -p live-app -p live-vcam
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:LIVE_SETUP_PAYLOAD = (Resolve-Path target/release/live.exe).Path
           cargo build --locked --release -p live-setup

@@ -1179,6 +1179,17 @@ impl LivePanel {
         if let Some(r) = &snap.recording {
             c = c.child(muted_text(format!("{:.1} MB \u{00b7} {}", r.bytes as f64 / 1e6, r.path)).text_size(px(11.)));
         }
+        c = c.child(output.read(cx).camera_button(&snap));
+        if let Some(camera) = &snap.virtual_camera {
+            let microphone = match &camera.microphone {
+                Ok(name) => format!("Microphone: {name}"),
+                Err(why) => format!("No microphone: {why}"),
+            };
+            c = c.child(muted_text("Camera: Live Virtual Camera").text_size(px(11.))).child(muted_text(microphone).text_size(px(11.)));
+        }
+        if let Some(e) = &snap.virtual_camera_error {
+            c = c.child(div().text_color(rgb(ACCENT)).text_size(px(11.)).child(e.clone()));
+        }
         if let Some(e) = &output.read(cx).stream_error {
             c = c.child(div().text_color(rgb(ACCENT)).text_size(px(11.)).child(e.clone()));
         }

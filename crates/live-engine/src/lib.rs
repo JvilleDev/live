@@ -59,7 +59,8 @@ pub use live_cam::{Control as CameraControl, link as external_cam_link, preview 
 pub use live_scene as scene;
 pub use live_twitch as twitch;
 pub use live_discord as discord;
-pub use snapshot::{AudioMeter, Command, Metrics, CountdownAction, CountdownStatus, PlayerStatus, PreviewFrame, Recording, Screenshot, Snapshot, SourceStatus, StreamState, StreamSummary, Target, TargetStatus, WindowEntry};
+pub use snapshot::{AudioMeter, Command, Metrics, CountdownAction, CountdownStatus, PlayerStatus, PreviewFrame, Recording, Screenshot, Snapshot, SourceStatus, StreamState, StreamSummary, Target, TargetStatus, VirtualCamera, WindowEntry};
+mod virtual_camera;
 pub use media::{MediaAction, PlayState, Progress};
 pub use studio::{ALERTS, AudioSettings, DEVICE_OFF, STINGER, ItemPatch, Level, MicFilters, Program, Studio, Transition, VideoPatch, WEB_AUDIO, channel_name, config_dir};
 pub use live_audio::{AudioDevice, devices as audio_devices, playing_applications};

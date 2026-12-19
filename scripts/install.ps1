@@ -28,7 +28,7 @@ $cargo = @(Get-Command cargo -CommandType Application)[0].Source
 
 $game = [bool](Get-Process 'VALORANT-Win64-Shipping' -ErrorAction SilentlyContinue)
 $low = $game -or $Low
-$arguments = @('build', '-p', 'live-app', '--release')
+$arguments = @('build', '-p', 'live-app', '-p', 'live-vcam', '--release')
 if ($low) { $arguments += @('--jobs', '3') }
 Write-Host ("Building release{0}..." -f $(if ($game) { ' at low priority (Valorant is open)' } elseif ($low) { ' at low priority' } else { '' }))
 
@@ -60,6 +60,8 @@ catch {
     if ($backup -and -not (Test-Path -LiteralPath $installed)) { Move-Item -LiteralPath $backup -Destination $installed }
     throw
 }
+# The virtual camera. Apps load a copy of it, so this file is free to replace.
+Copy-Item -LiteralPath (Join-Path $root 'target\release\live_vcam.dll') -Destination $installDir -Force
 Get-ChildItem -LiteralPath $installDir -Filter 'live-*.exe.bak' | Sort-Object LastWriteTime -Descending |
     Select-Object -Skip 3 | Remove-Item -Force
 

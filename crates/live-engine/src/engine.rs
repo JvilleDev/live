@@ -8,6 +8,7 @@ use crate::{
     stage::{self, Stage},
     studio::Studio,
     sysmetrics::ProcSampler,
+    virtual_camera::Camera,
 };
 use live_audio::SAMPLE_RATE;
 use live_capture::{D3dContext, enumerate_windows};
@@ -336,6 +337,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
     let mut alerts_seen = 0u64;
     let mut account: Option<String> = None;
     let mut enc: Option<VideoEncoder> = None;
+    let mut camera: Option<Camera> = None;
+    let mut camera_error: Option<String> = None;
     // Destinations still connecting, and the ones that could not.
     let mut pending: Vec<(String, Receiver<Result<Publisher, String>>)> = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
@@ -421,6 +424,27 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                     }
                 }
                 Command::StopRecording => output::stop_recording(&slot, &mut enc, &mut conversions),
+                Command::StartVirtualCamera => {
+                    if camera.is_none() {
+                        match Camera::start() {
+                            Ok(started) => {
+                                camera = Some(started);
+                                camera_error = None;
+                            }
+                            Err(e) => {
+                                tracing::warn!("virtual camera: {e}");
+                                camera_error = Some(e);
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
+                Command::StopVirtualCamera => {
+                    camera = None;
+                    camera_error = None;
+                    comp.clear_caches();
+                    dirty = true;
+                }
             }
         }
         // ---- connection results
@@ -492,7 +516,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
 
         // ---- pacing: output fps while there is something to draw or stream, relaxed otherwise
         let frame_dt = Duration::from_nanos(1_000_000_000 / cfg.fps as u64);
-        let active = !doc.active().items.is_empty() || !draft.active().items.is_empty() || session.is_some();
+        let active = !doc.active().items.is_empty() || !draft.active().items.is_empty() || session.is_some() || camera.is_some();
         let dt = if active { frame_dt } else { Duration::from_millis(33) };
         next += dt;
         let now = Instant::now();
@@ -508,7 +532,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             dirty = false;
             let mut wanted = stage.wanted(&doc.collection, doc.overlay_scene);
             sources.on_air = wanted.iter().map(|(id, _)| *id).collect();
-            let sound = audio::plan(&doc, &sources.on_air);
+            let mut sound = audio::plan(&doc, &sources.on_air);
+            sound.call = camera.as_ref().and_then(|c| c.microphone.as_ref().ok()).map(|m| m.id.clone());
             audio.apply(&sound);
             // Web pages stay loaded while other scenes are on screen, so widgets keep their
             // connection and an alert is not lost by switching scenes. Avatars and images stay too:
@@ -625,8 +650,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
         }
 
         // Ahead of the game only while there is an output whose frames must not be missed.
-        if session.is_some() != boosted {
-            boosted = session.is_some();
+        if (session.is_some() || camera.is_some()) != boosted {
+            boosted = session.is_some() || camera.is_some();
             if boosted {
                 d3d.raise_gpu_priority();
             } else {
@@ -695,6 +720,10 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 record_error = Some(error);
             }
             output::shutdown(&slot, &mut enc, &mut conversions);
+        }
+
+        if let Some(camera) = &mut camera {
+            camera.show(&d3d, &mut comp, &picture, canvas);
         }
 
         // Limit GPU readback on integrated graphics. Keep edits responsive at full rate.
@@ -889,6 +918,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             s.uptime_secs = streams.iter().map(|(_, since)| since.elapsed().as_secs()).max();
             s.recording = session.as_ref().and_then(|x| x.recording());
             s.record_error = record_error.clone();
+            s.virtual_camera = camera.as_ref().map(|c| c.status(audio.call_error()));
+            s.virtual_camera_error = camera_error.clone();
             s.mic_db = audio.mic_peak().map(|p| 20.0 * p.max(1e-5).log10());
             s.talking_muted = audio.talking_muted.load(Ordering::Relaxed);
             s.countdowns = sources.countdowns();

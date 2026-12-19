@@ -146,6 +146,7 @@ fn replace_installation(live: &Path, dir: &Path, setup: &Path) -> Result<(), Str
         write_atomic(&dir.join("uninstall.exe"), &mut |_| {}, &mut uninstaller)
             .map_err(|error| format!("Could not update the uninstaller: {error}"))?;
     }
+    write_camera(dir).map_err(|error| format!("Could not update the virtual camera: {error}"))?;
     write_atomic(live, &mut |_| {}, &mut payload).map_err(|error| format!("Could not update live.exe: {error}"))?;
     if installed {
         RegKey::create(UNINSTALL_KEY)?.set_string("DisplayVersion", env!("CARGO_PKG_VERSION"))?;
@@ -182,6 +183,7 @@ fn run_install(opts: &Options, report: Report) -> Result<(), String> {
     let mut src: &[u8] = live;
     write_atomic(&live_path, &mut |n| bump(report, &mut done, total, n), &mut src)
         .map_err(|e| format!("No se pudo escribir live.exe: {e}"))?;
+    write_camera(dir).map_err(|e| format!("No se pudo escribir la cámara virtual: {e}"))?;
 
     report(Event::Task(1));
     let uninstaller = dir.join("uninstall.exe");
@@ -210,6 +212,15 @@ fn run_install(opts: &Options, report: Report) -> Result<(), String> {
         fs::create_dir_all(&live_data).map_err(|e| format!("No se pudo crear {}: {e}", live_data.display()))?;
     }
     Ok(())
+}
+
+/// The DLL Live registers as a camera the first time it is turned on. Apps load a copy of it, so
+/// this one can always be replaced.
+fn write_camera(dir: &Path) -> std::io::Result<()> {
+    match payload::live_vcam() {
+        Some(mut dll) => write_atomic(&dir.join(live_vcam::DLL), &mut |_| {}, &mut dll),
+        None => Ok(()),
+    }
 }
 
 /// Count `written` bytes and report overall progress (the copies fill the first 90% of the bar).
@@ -428,6 +439,8 @@ fn run_uninstall(remove_user_data: bool, report: Report) -> Result<(), String> {
     report(Event::Task(1));
     // SAFETY: `UNINSTALL_KEY` is a NUL-terminated HSTRING; a missing key just returns an error code.
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY)) };
+    // An app may still hold the camera's copy open; that does not stop the uninstall.
+    let _ = live_vcam::unregister();
     report(Event::Progress(2.0 / 3.0));
 
     report(Event::Task(2));

@@ -3806,6 +3806,7 @@ dependencies = [
  "live-scene",
  "live-stream",
  "live-twitch",
+ "live-vcam",
  "live-web",
  "native-tls",
  "serde",
@@ -3862,6 +3863,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "live-capture",
+ "live-vcam",
  "windows 0.62.2",
 ]
 
@@ -3913,6 +3915,14 @@ dependencies = [
  "tracing",
  "ureq",
  "uuid",
+]
+
+[[package]]
+name = "live-vcam"
+version = "0.5.1"
+dependencies = [
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

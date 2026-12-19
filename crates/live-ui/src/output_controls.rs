@@ -1,4 +1,4 @@
-use crate::components::{control_button, icon};
+use crate::components::{Help as _, control_button, icon};
 use gpui_kit::{App, Context, Div, Entity, Global, Role, Stateful, prelude::*, px};
 use live_engine::{Command, Engine, Snapshot, StreamState, Target};
 use std::sync::Arc;
@@ -65,6 +65,29 @@ impl OutputControls {
         // The icon leads.
         button = button.flex_row_reverse();
         button.on_click(|_, _, cx| Self::shared(cx).update(cx, |this, cx| this.toggle_stream(cx)))
+    }
+
+    /// Turns the camera for meeting apps on and off; its microphone follows it.
+    pub fn camera_button(&self, snap: &Snapshot) -> Stateful<Div> {
+        let active = snap.virtual_camera.is_some();
+        let label = if active { "Stop Virtual Camera" } else { "Start Virtual Camera" };
+        let mut button = control_button("toggle-virtual-camera", label, false, active)
+            .role(Role::Button)
+            .focusable()
+            .tab_index(0);
+        button = button.gap(px(8.)).child(icon(if active { "square" } else { "video" }));
+        button = button.flex_row_reverse();
+        button
+            .help("Use the stream as a camera and microphone in Zoom, Meet or Discord")
+            .on_click(|_, _, cx| {
+                let controls = Self::shared(cx);
+                let engine = &controls.read(cx).engine;
+                engine.send(if engine.snapshot().virtual_camera.is_some() {
+                    Command::StopVirtualCamera
+                } else {
+                    Command::StartVirtualCamera
+                });
+            })
     }
 
     pub fn record_button(&self, snap: &Snapshot) -> Stateful<Div> {

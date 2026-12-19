@@ -15,6 +15,7 @@ live-twitch.workspace = true
 live-web.workspace = true
 live-discord.workspace = true
 live-cam.workspace = true
+live-vcam.workspace = true
 tracing.workspace = true
 live-scene.workspace = true
 serde.workspace = true

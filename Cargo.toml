@@ -22,6 +22,7 @@ live-twitch = { path = "crates/live-twitch" }
 live-web = { path = "crates/live-web" }
 live-discord = { path = "crates/live-discord" }
 live-cam = { path = "crates/live-cam" }
+live-vcam = { path = "crates/live-vcam" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -67,4 +68,8 @@ opt-level = 3
 [profile.dev.package.image]
 opt-level = 3
 [profile.dev.package.live-mcp]
+opt-level = 3
+
+# The virtual camera converts every picture it shows.
+[profile.dev.package.live-vcam]
 opt-level = 3

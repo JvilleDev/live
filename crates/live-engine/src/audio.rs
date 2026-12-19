@@ -6,6 +6,9 @@
 //! Monitored channels are also played on the default output (see `Level::monitor`). So that this
 //! does not come back through the desktop's sound, that is then captured program by program,
 //! leaving this process out (`Plan::isolates`).
+//!
+//! While the virtual camera is on, the mix, the same that goes to the stream, also plays on a
+//! virtual audio cable (`Plan::call`), whose other end a meeting app picks as its microphone.
 
 use crate::{
     media::Feed,
@@ -74,6 +77,8 @@ pub(crate) struct PlayerChannel {
 pub(crate) struct Plan {
     pub inputs: Vec<Input>,
     pub players: Vec<PlayerChannel>,
+    /// The output a meeting app hears us through, while the virtual camera is on.
+    pub call: Option<String>,
 }
 
 /// Every audio source placed in some scene; those among `on_air` are heard.
@@ -113,7 +118,7 @@ pub(crate) fn plan(doc: &Studio, on_air: &[SourceId]) -> Plan {
         _ => 2,
     };
     inputs.sort_by(|a, b| (rank(&a.kind), &a.name).cmp(&(rank(&b.kind), &b.name)));
-    Plan { inputs, players: players(doc, on_air) }
+    Plan { inputs, players: players(doc, on_air), call: None }
 }
 
 fn players(doc: &Studio, on_air: &[SourceId]) -> Vec<PlayerChannel> {
@@ -138,16 +143,23 @@ impl Plan {
         self.players.iter().any(|p| p.level.monitor) || self.inputs.iter().any(|i| i.level.monitor)
     }
 
-    /// Whether the captures have to leave this process out, because the monitor, which it plays
-    /// on `monitor_device`, would be heard by them.
+    /// Whether the captures have to leave this process out, because what it plays, the monitor on
+    /// `monitor_device` or the call, would be heard by them.
     pub fn isolates(&self, monitor_device: Option<&str>) -> bool {
         let apart = self.inputs.iter().any(|i| matches!(i.kind, SourceKind::AppAudio { .. }));
-        self.monitoring()
-            && self.inputs.iter().any(|i| match &i.kind {
+        let played = [self.monitoring().then_some(monitor_device), self.call.as_deref().map(Some)];
+        played.into_iter().flatten().any(|device| {
+            self.inputs.iter().any(|i| match &i.kind {
                 SourceKind::AppAudio { exe } => exe == WEB_AUDIO,
-                SourceKind::AudioOutput { device } => apart || captures(device, monitor_device),
+                SourceKind::AudioOutput { device: captured } => apart || captures(captured, device),
                 _ => false,
             })
+        })
+    }
+
+    /// Whether this process must not be captured where it plays on `device`.
+    fn loops(&self, captured: &str, monitor_device: Option<&str>) -> bool {
+        (self.monitoring() && captures(captured, monitor_device)) || self.call.as_deref().is_some_and(|c| captures(captured, Some(c)))
     }
 
 }
@@ -184,6 +196,8 @@ pub(crate) struct AudioShared {
     pub talking_muted: AtomicBool,
     /// Why monitored channels cannot be heard.
     monitor_error: Mutex<Option<String>>,
+    /// Why the virtual microphone gets nothing.
+    call_error: Mutex<Option<String>>,
 }
 
 impl AudioShared {
@@ -207,6 +221,10 @@ impl AudioShared {
 
     pub fn monitor_error(&self) -> Option<String> {
         self.monitor_error.lock().unwrap().clone()
+    }
+
+    pub fn call_error(&self) -> Option<String> {
+        self.call_error.lock().unwrap().clone()
     }
 
     /// Linear peak of the microphone's last chunk, if it is capturing.
@@ -247,7 +265,7 @@ fn wanted(plan: &Plan) -> Vec<(String, Result<CaptureKind, String>)> {
             }
             // All of the system but this process, whose monitor would be heard twice, and then
             // the browser it started once more.
-            SourceKind::AudioOutput { device: id } if isolated && captures(id, monitor_device.as_deref()) => {
+            SourceKind::AudioOutput { device: id } if isolated && plan.loops(id, monitor_device.as_deref()) => {
                 out.push((name.clone(), Ok(CaptureKind::AllBut(std::process::id()))));
                 out.extend(browsers().into_iter().map(|pid| (name.clone(), Ok(CaptureKind::Process(pid)))));
             }
@@ -360,7 +378,7 @@ fn reconcile(shared: &AudioShared, plan: &Plan, mixer: &mut Mixer, running: &mut
     *shared.channels.lock().unwrap() = channels;
 }
 
-/// The output monitored channels are played on.
+/// An output this process plays on: the monitored channels', or the virtual cable of a call.
 struct Monitor {
     device: String,
     playback: AudioPlayback,
@@ -380,17 +398,23 @@ fn open_monitor(shared: &AudioShared, plan: &Plan, monitor: &mut Option<Monitor>
     let mut error = None;
     if plan.monitoring() && monitor.is_none() {
         match device {
-            Some(device) => {
-                let (tx, rx) = ring(SAMPLE_RATE as usize * 2);
-                match AudioPlayback::start(&device, rx) {
-                    Ok(playback) => *monitor = Some(Monitor { device, playback, tx }),
-                    Err(e) => error = Some(e.to_string()),
-                }
-            }
+            Some(device) => error = open_output(monitor, device),
             None => error = Some("no output device".to_string()),
         }
     }
     *shared.monitor_error.lock().unwrap() = error;
+}
+
+/// Start playing on `device`, or say why not.
+fn open_output(output: &mut Option<Monitor>, device: String) -> Option<String> {
+    let (tx, rx) = ring(SAMPLE_RATE as usize * 2);
+    match AudioPlayback::start(&device, rx) {
+        Ok(playback) => {
+            *output = Some(Monitor { device, playback, tx });
+            None
+        }
+        Err(e) => Some(e.to_string()),
+    }
 }
 
 /// The channels of the players that are playing, and of those listed beforehand.
@@ -447,6 +471,7 @@ fn run(shared: &AudioShared, slot: SessionSlot, stop: &AtomicBool) {
     let mut running: Vec<Running> = Vec::new();
     let mut media: Vec<Playing> = Vec::new();
     let mut monitor: Option<Monitor> = None;
+    let mut call: Option<Monitor> = None;
     let mut checked: Option<Instant> = None;
     let mut aac: Option<AacEncoder> = None;
     let mut cur_t0: Option<Instant> = None;
@@ -463,8 +488,11 @@ fn run(shared: &AudioShared, slot: SessionSlot, stop: &AtomicBool) {
             // Closed before the captures change back, opened after they leave this process out.
             let device = if plan.monitoring() { live_audio::default_device(false) } else { None };
             close_monitor(&mut monitor, device.as_deref());
+            close_monitor(&mut call, plan.call.as_deref());
             reconcile(shared, &plan, &mut mixer, &mut running, &media);
             open_monitor(shared, &plan, &mut monitor, device);
+            let error = plan.call.clone().filter(|_| call.is_none()).and_then(|device| open_output(&mut call, device));
+            *shared.call_error.lock().unwrap() = error;
             set_controls(&plan, &running, &media);
             checked = Some(Instant::now());
         }
@@ -495,6 +523,9 @@ fn run(shared: &AudioShared, slot: SessionSlot, stop: &AtomicBool) {
             pad = false;
             if let (Some(m), Some(samples)) = (&monitor, &chunk.monitor) {
                 m.tx.push(samples);
+            }
+            if let Some(c) = &call {
+                c.tx.push(&chunk.samples);
             }
             let Some(sess) = session.as_ref().filter(|_| epoch.is_some()) else { continue }; // meters only
             if aac.is_none() {
@@ -554,6 +585,18 @@ mod tests {
         assert!(isolates(&doc));
         doc.set_monitor("Desktop", false).unwrap();
         assert!(!isolates(&doc));
+    }
+
+    #[test]
+    fn the_virtual_microphone_is_not_captured_back() {
+        let mut doc = Studio::default();
+        doc.add_source(None, "Desktop", SourceKind::AudioOutput { device: "speakers".into() }).unwrap();
+        let desktop = id(&doc, "Desktop");
+        let mut sound = plan(&doc, &[desktop]);
+        sound.call = Some("cable".into());
+        assert!(!sound.isolates(None) && !sound.loops("speakers", None));
+        sound.call = Some("speakers".into());
+        assert!(sound.isolates(None) && sound.loops("speakers", None));
     }
 
     #[test]

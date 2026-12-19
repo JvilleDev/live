@@ -19,7 +19,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Names of the webcams and capture cards FFmpeg can open (DirectShow).
 pub fn cameras() -> Vec<String> {
     let out = tool("ffmpeg").args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"]).stderr(Stdio::piped()).output();
-    out.map(|o| camera_names(&String::from_utf8_lossy(&o.stderr))).unwrap_or_default()
+    let mut names = out.map(|o| camera_names(&String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
+    // Live's own camera as a source would show the program inside itself.
+    names.retain(|n| n != live_vcam::NAME);
+    names
 }
 
 fn camera_names(listing: &str) -> Vec<String> {

@@ -172,6 +172,10 @@ pub struct Snapshot {
     /// The video encoder of the running stream or recording.
     pub encoder_name: Option<String>,
     pub recording: Option<Recording>,
+    /// The virtual camera, while it is on.
+    pub virtual_camera: Option<VirtualCamera>,
+    /// Why it could not be turned on.
+    pub virtual_camera_error: Option<String>,
     /// The last stream that ended, since the application started.
     pub last_stream: Option<StreamSummary>,
     pub record_error: Option<String>,
@@ -183,6 +187,12 @@ pub struct Snapshot {
     pub chat_channel: Option<String>,
     pub chat_connected: bool,
     pub chat: Arc<Vec<live_stream::ChatMessage>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualCamera {
+    /// What to pick as the microphone in the meeting app, or why there is none.
+    pub microphone: Result<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -235,6 +245,8 @@ impl Default for Snapshot {
             recording: None,
             last_stream: None,
             record_error: None,
+            virtual_camera: None,
+            virtual_camera_error: None,
             countdowns: vec![],
             players: vec![],
             chat_channel: None,
@@ -257,6 +269,9 @@ pub enum Command {
     /// Play, pause, stop or move in a playlist.
     Media { source: live_scene::SourceId, action: crate::media::MediaAction },
     StopRecording,
+    /// Show the program as a camera, and play its sound on a virtual cable, for meeting apps.
+    StartVirtualCamera,
+    StopVirtualCamera,
     Shutdown,
 }
 

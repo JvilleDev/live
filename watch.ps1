@@ -331,6 +331,8 @@ function Start-App {
             Start-Sleep -Milliseconds 250
         }
     }
+    # The virtual camera, which Live looks for next to itself.
+    Copy-Item (Join-Path (Split-Path $built) 'live_vcam.dll') $runDir -Force -ErrorAction SilentlyContinue
     # The debug build is a console program: without -NoNewWindow it opens its own terminal.
     try {
         $script:app = Start-Process $run -PassThru -NoNewWindow -RedirectStandardOutput $appLog -RedirectStandardError $appErr
@@ -353,7 +355,7 @@ function Update-App {
     $b.Finished = $null
 
     $exe = @(Get-Command cargo -CommandType Application)[0].Source
-    $arguments = @('build', '-p', 'live-app', '--color', 'never')
+    $arguments = @('build', '-p', 'live-app', '-p', 'live-vcam', '--color', 'never')
     if ($Release) { $arguments += '--release' }
     # While Valorant is open, compile at low priority so the game comes first. Processes inherit it
     # from their parent, so it is set here before cargo starts and put back right after: the app is
