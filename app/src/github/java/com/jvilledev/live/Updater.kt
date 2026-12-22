@@ -19,6 +19,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.Job
@@ -109,3 +110,6 @@ fun UpdateDialog(model: UpdateViewModel) {
         },
     )
 }
+
+@Composable
+fun UpdateCheck() = UpdateDialog(viewModel())

@@ -12,11 +12,11 @@ App nativa de Android (Kotlin + Jetpack Compose) para controlar desde el móvil 
 - Previa del programa, estadísticas del PC y del directo, y chat de Twitch, por WebSocket.
 - Escribir en el chat desde el móvil y, tocando un mensaje, responder, borrarlo, expulsar temporalmente, banear, advertir, dar o quitar moderador y VIP, o hacer shoutout.
 - Moderar el chat entero: modo lento, solo seguidores, solo suscriptores, solo emotes, mensajes únicos, Shield Mode, vaciar el chat y levantar baneos. Lo del chat entero requiere una versión de Live que lo ofrezca. Requiere una versión de Live que ofrezca `/ws`.
-- Avisar al abrir la app de un release nuevo en GitHub, descargarlo e instalarlo si lo confirmas.
+- (Solo variante `github`) Avisar al abrir la app de un release nuevo en GitHub, descargarlo e instalarlo si lo confirmas.
 
 ## Conexión por la red local
 
-Requiere una versión de Live con el acceso por red activado. **Esa parte de Windows todavía se está desarrollando en `main`**, así que de momento solo funciona el cable.
+Requiere Live con el acceso por red activado (*Settings → General → Remote control → Allow on this network*).
 
 1. Móvil y PC en la misma red; abre la app y toca tu PC.
 2. Comprueba que el código del móvil coincide con el del PC y acepta en el PC.
@@ -35,7 +35,7 @@ Para iniciar el directo desde la app hay que activar en Live *Stream > Allow age
 Necesita el JDK 17 (`JAVA_HOME`) y el SDK de Android 35 (`ANDROID_HOME` o `sdk.dir` en `local.properties`).
 
 ```powershell
-.\gradlew.bat assembleDebug testDebugUnitTest
+.\gradlew.bat assembleGithubDebug testGithubDebugUnitTest testPlayDebugUnitTest
 ```
 
-El APK queda en `app/build/outputs/apk/debug/app-debug.apk`.
+Hay dos variantes: `github` (APK en `app/build/outputs/apk/github/debug/app-github-debug.apk`, se actualiza desde los releases de GitHub) y `play` (sin actualizador propio, como exige Google Play). Publicar en Play: [docs/play/listing.md](docs/play/listing.md).
