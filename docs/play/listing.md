@@ -58,11 +58,12 @@
 >
 > Sin anuncios, sin cuentas y sin analítica. La app solo se comunica con tu PC.
 
-## Gráficos (pendientes)
+## Gráficos
 
-- Icono 512×512 PNG.
-- Gráfico destacado 1024×500.
-- Mínimo 2 capturas de teléfono, con la app conectada a Live real.
+- Icono: [graphics/icon-512.png](graphics/icon-512.png).
+- Gráfico destacado: [graphics/feature-1024x500.png](graphics/feature-1024x500.png).
+- Capturas: `graphics/phone-1-scenes.png` a `phone-4-stats.png` (1080×2160).
+- Video para el revisor: `graphics/reviewer-demo.mp4` (subir a YouTube como no listado y poner el enlace abajo).
 
 ## Contenido de la app
 

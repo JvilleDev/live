@@ -43,6 +43,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -153,6 +154,11 @@ private fun Actions(model: RemoteViewModel, onUsb: () -> Unit, modifier: Modifie
             TextButton(onClick = onUsb, modifier = Modifier.fillMaxWidth().padding(top = 12.dp).height(48.dp)) {
                 Text("Use a USB cable instead", color = Muted, fontSize = 14.sp)
             }
+            val browser = LocalUriHandler.current
+            TextButton(
+                onClick = { browser.openUri("https://www.jville.dev/live/privacidad") },
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+            ) { Text("Privacy policy", color = Muted, fontSize = 13.sp) }
         }
     }
 }
