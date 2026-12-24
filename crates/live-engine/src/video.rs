@@ -14,7 +14,7 @@ use std::{
 };
 
 /// Keeps FFmpeg from opening a console window (which would take focus from a game).
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Names of the webcams and capture cards FFmpeg can open (DirectShow).
 pub fn cameras() -> Vec<String> {
@@ -72,7 +72,7 @@ pub(crate) fn probe(input: &[&str]) -> Result<Probe, String> {
     }
 }
 
-/// The first picture of a video file, as `VideoDecoder` would deliver it: width, height, pixels.
+/// The first picture of a video file at its full size: width, height, pixels.
 pub(crate) fn first_frame(path: &str) -> Result<(u32, u32, Vec<u8>), String> {
     let p = probe(&[path])?;
     let mut cmd = tool("ffmpeg");
@@ -93,27 +93,62 @@ struct Latest {
     ended: AtomicBool,
 }
 
-pub struct VideoDecoder {
+/// The most a video file has to deliver: the canvas, at the frame rate of the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
     pub width: u32,
     pub height: u32,
+    pub fps: u32,
+}
+
+/// The size of the frames to ask FFmpeg for, and the filters that make them, so that pictures and
+/// pixels nobody would see are dropped before they cost CPU.
+fn reduce(width: u32, height: u32, fps: f64, limit: Limit) -> ((u32, u32), Option<String>) {
+    let mut filters = Vec::new();
+    if fps > limit.fps as f64 + 1.0 {
+        filters.push(format!("fps={}", limit.fps));
+    }
+    let mut size = (width, height);
+    let scale = (limit.width as f64 / width as f64).min(limit.height as f64 / height as f64);
+    if scale < 1.0 {
+        let even = |v: u32| (((v as f64 * scale / 2.0).round() as u32) * 2).max(2);
+        size = (even(width), even(height));
+        filters.push(format!("scale={}:{}:flags=bilinear", size.0, size.1));
+    }
+    (size, (!filters.is_empty()).then(|| filters.join(",")))
+}
+
+pub struct VideoDecoder {
+    /// The size of the file or camera, which the layout of its item is measured in.
+    pub width: u32,
+    pub height: u32,
+    /// The size of the frames delivered, which can be smaller.
+    pub frame: (u32, u32),
     child: Child,
     latest: Arc<Latest>,
 }
 
 impl VideoDecoder {
-    pub fn start(path: &str, looping: bool) -> Result<Self, String> {
+    pub fn start(path: &str, looping: bool, limit: Limit) -> Result<Self, String> {
         if !std::path::Path::new(path).is_file() {
             return Err("video file not found".into());
         }
         let p = probe(&[path])?;
         let mut cmd = tool("ffmpeg");
         cmd.args(["-v", "error", "-nostdin", "-re"]);
+        // On the GPU where it can; FFmpeg goes back to the CPU by itself where it cannot.
+        cmd.args(["-hwaccel", "auto"]);
         alpha_decoder(&mut cmd, &p.codec);
         if looping {
             cmd.args(["-stream_loop", "-1"]);
         }
-        cmd.arg("-i").arg(path).args(["-an", "-sn", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"]).stdout(Stdio::piped());
-        Self::read(cmd, p)
+        cmd.arg("-i").arg(path);
+        let (frame, filters) = reduce(p.width, p.height, p.fps, limit);
+        if let Some(filters) = filters {
+            cmd.args(["-vf", &filters]);
+        }
+        cmd.args(["-an", "-sn", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"]).stdout(Stdio::piped());
+        Self::read(cmd, p, frame)
     }
 
     /// A webcam or capture card by its DirectShow name.
@@ -123,7 +158,8 @@ impl VideoDecoder {
         let mut cmd = tool("ffmpeg");
         cmd.args(["-v", "error", "-nostdin", "-f", "dshow", "-rtbufsize", "64M", "-i", &input]);
         cmd.args(["-an", "-sn", "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"]).stdout(Stdio::piped());
-        Self::read(cmd, p)
+        let frame = (p.width, p.height);
+        Self::read(cmd, p, frame)
     }
 
     /// True once FFmpeg has stopped delivering frames.
@@ -131,12 +167,12 @@ impl VideoDecoder {
         self.latest.ended.load(Ordering::Acquire)
     }
 
-    fn read(mut cmd: Command, p: Probe) -> Result<Self, String> {
+    fn read(mut cmd: Command, p: Probe, frame: (u32, u32)) -> Result<Self, String> {
         let mut child = cmd.spawn().map_err(|e| format!("could not start FFmpeg ({e})"))?;
         let mut pipe = child.stdout.take().ok_or("no video pipe")?;
         let latest = Arc::new(Latest::default());
         let shared = latest.clone();
-        let len = p.width as usize * p.height as usize * 4;
+        let len = frame.0 as usize * frame.1 as usize * 4;
         let reader = std::thread::Builder::new().name("live-video".into()).spawn(move || {
             let mut next = vec![0u8; len];
             while pipe.read_exact(&mut next).is_ok() {
@@ -151,7 +187,7 @@ impl VideoDecoder {
             let _ = child.kill();
             return Err(e.to_string());
         }
-        Ok(Self { width: p.width, height: p.height, child, latest })
+        Ok(Self { width: p.width, height: p.height, frame, child, latest })
     }
 
     /// Hand the newest frame to `use_frame` if it is newer than `seen`.
@@ -183,11 +219,21 @@ mod tests {
         assert_eq!(camera_names(listing), ["HD Webcam"]);
     }
 
+    #[test]
+    fn frames_are_no_larger_nor_more_often_than_needed() {
+        let limit = Limit { width: 1920, height: 1080, fps: 30 };
+        assert_eq!(reduce(1280, 720, 30.0, limit), ((1280, 720), None));
+        assert_eq!(reduce(1920, 1080, 30000.0 / 1001.0, limit), ((1920, 1080), None));
+        assert_eq!(reduce(3840, 2160, 60.0, limit), ((1920, 1080), Some("fps=30,scale=1920:1080:flags=bilinear".into())));
+        // Upright video on a wide canvas keeps its shape, with even sides.
+        assert_eq!(reduce(1080, 1920, 30.0, limit).0, (608, 1080));
+    }
+
     /// Manual check against a real file: set `LIVE_VIDEO_FILE`.
     #[test]
     #[ignore]
     fn real_video() {
-        let v = VideoDecoder::start(&std::env::var("LIVE_VIDEO_FILE").unwrap(), true).unwrap();
+        let v = VideoDecoder::start(&std::env::var("LIVE_VIDEO_FILE").unwrap(), true, Limit { width: 1920, height: 1080, fps: 60 }).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(4));
         let (mut seen, mut transparent, mut solid) = (0u64, 0usize, 0usize);
         assert!(v.read_new(&mut seen, |px| {

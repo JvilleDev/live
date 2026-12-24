@@ -1,7 +1,7 @@
 use crate::CaptureError;
 use windows::{
     Win32::Foundation::{HANDLE, HMODULE},
-    Win32::System::Threading::GetCurrentProcess,
+    Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass},
     Graphics::DirectX::Direct3D11::IDirect3DDevice,
     Win32::Graphics::{
         Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0},
@@ -40,8 +40,12 @@ const GPU_ABOVE_NORMAL: i32 = 3;
 const GPU_HIGH: i32 = 4;
 
 impl D3dContext {
-    /// Give up the raised priority, so that a game comes first while nothing is being output.
+    /// Give up the raised priorities, so that a game comes first while nothing is being output.
     pub fn restore_gpu_priority(&self) {
+        // SAFETY: the pseudo-handle of this process and a documented priority class.
+        if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) } {
+            tracing::debug!("CPU priority could not be restored ({e})");
+        }
         // SAFETY: as in `raise_gpu_priority`.
         unsafe { D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), GPU_NORMAL) };
         // SAFETY: a valid device interface and the default priority.
@@ -53,6 +57,11 @@ impl D3dContext {
     /// Ask Windows to serve this process' GPU work ahead of a game that keeps the GPU busy, as OBS
     /// does, so composition and encoding do not miss frames. What was granted is logged.
     pub fn raise_gpu_priority(&self) {
+        // The CPU too: a game that fills it would otherwise delay the sound and the encoder.
+        // SAFETY: the pseudo-handle of this process and a documented priority class.
+        if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } {
+            tracing::warn!("CPU priority could not be raised ({e})");
+        }
         // SAFETY: the pseudo-handle of this process is always valid, and the call only reads it.
         let class = [(GPU_HIGH, "high"), (GPU_ABOVE_NORMAL, "above normal")]
             .into_iter()

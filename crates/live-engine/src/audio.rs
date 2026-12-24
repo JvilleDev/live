@@ -318,7 +318,7 @@ pub(crate) const STREAM_AUDIO_KBPS: u32 = 160;
 /// Add new players and drop the ones that ended.
 fn follow_players(shared: &AudioShared, mixer: &mut Mixer, media: &mut Vec<Playing>) {
     for (key, feed) in shared.incoming.lock().unwrap().drain(..) {
-        media.push((key, mixer.add_source("player", feed.rx, 1.0), feed.alive));
+        media.push((key, mixer.add_buffered("player", feed.rx, 1.0, crate::media::LEAD_SAMPLES), feed.alive));
     }
     media.retain(|(_, handle, alive)| {
         let keep = alive.strong_count() > 0;
@@ -467,6 +467,7 @@ pub(crate) fn start(shared: Arc<AudioShared>, slot: SessionSlot, stop: Arc<Atomi
 }
 
 fn run(shared: &AudioShared, slot: SessionSlot, stop: &AtomicBool) {
+    live_audio::prioritize_audio_thread();
     let mut mixer = Mixer::new();
     let mut running: Vec<Running> = Vec::new();
     let mut media: Vec<Playing> = Vec::new();

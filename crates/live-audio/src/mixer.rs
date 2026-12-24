@@ -97,6 +97,9 @@ struct Source {
     chain: Chain,
     /// Gain of the ducking, moving between 1 and `DUCKED`.
     ducking: f32,
+    /// Samples this source keeps queued on purpose (a player decoding ahead). They do not count
+    /// as others falling behind, nor as backlog.
+    cushion: usize,
 }
 
 pub struct MixedChunk {
@@ -140,6 +143,11 @@ impl Mixer {
     }
 
     pub fn add_source(&mut self, name: &str, rx: Consumer, gain: f32) -> Arc<SourceHandle> {
+        self.add_buffered(name, rx, gain, 0)
+    }
+
+    /// A source that delivers up to `cushion` samples ahead of time, such as a file player.
+    pub fn add_buffered(&mut self, name: &str, rx: Consumer, gain: f32, cushion: usize) -> Arc<SourceHandle> {
         let h = Arc::new(SourceHandle {
             name: name.into(),
             gain: AtomicU32::new(gain.to_bits()),
@@ -154,7 +162,7 @@ impl Mixer {
             duck: AtomicBool::new(false),
             monitor: AtomicBool::new(false),
         });
-        self.sources.push(Source { handle: h.clone(), rx, scratch: vec![0.0; AAC_FRAME * CHANNELS], chain: Chain::default(), ducking: 1.0 });
+        self.sources.push(Source { handle: h.clone(), rx, scratch: vec![0.0; AAC_FRAME * CHANNELS], chain: Chain::default(), ducking: 1.0, cushion });
         h
     }
 
@@ -169,7 +177,7 @@ impl Mixer {
         // Wait for every device, so a source that is merely a few milliseconds behind is not cut
         // with silence; one that stops delivering is skipped once another has queued 3 chunks.
         let ready = !self.sources.is_empty() && self.sources.iter().all(|s| s.rx.available() >= need);
-        if !force_pad && !ready && !self.sources.iter().any(|s| s.rx.available() >= need * 3) {
+        if !force_pad && !ready && !self.sources.iter().any(|s| s.rx.available() >= s.cushion + need * 3) {
             return None;
         }
         let mut out = vec![0.0f32; need];
@@ -182,8 +190,8 @@ impl Mixer {
         let (down, up) = (step(0.05), step(0.4));
         for s in &mut self.sources {
             let avail = s.rx.available();
-            if avail > self.max_backlog {
-                s.rx.skip(avail - need); // keep the newest chunk, drop the stale excess
+            if avail > s.cushion + self.max_backlog {
+                s.rx.skip(avail - s.cushion - need); // keep the newest, drop the stale excess
             }
             let got = s.rx.pop(&mut s.scratch[..need]);
             if got < need {
@@ -340,6 +348,21 @@ mod tests {
         assert!(run(&mut m).monitor.unwrap().iter().all(|v| *v == 0.0));
         music.set_monitor(false);
         assert!(run(&mut m).monitor.is_none());
+    }
+
+    #[test]
+    fn a_players_cushion_does_not_cut_off_a_late_device() {
+        let (mic_tx, mic_rx) = ring(1 << 16);
+        let (player_tx, player_rx) = ring(1 << 16);
+        let mut m = Mixer::new();
+        let mic = m.add_source("mic", mic_rx, 1.0);
+        let cushion = AAC_FRAME * CHANNELS * 5;
+        let _player = m.add_buffered("player", player_rx, 1.0, cushion);
+        player_tx.push(&vec![0.1; cushion + AAC_FRAME * CHANNELS]);
+        assert!(m.next_chunk(false).is_none());
+        mic_tx.push(&vec![0.2; AAC_FRAME * CHANNELS]);
+        assert!(m.next_chunk(false).is_some());
+        assert_eq!(mic.underruns(), 0);
     }
 
     #[test]

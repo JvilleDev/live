@@ -63,7 +63,7 @@ impl Responder {
                 continue;
             }
             self.seen = line.id;
-            if !answer || line.bot || line.deleted {
+            if !answer || line.origin.is_some() || line.bot || line.deleted {
                 continue;
             }
             let Some(word) = line.text.split_whitespace().next().and_then(|w| w.strip_prefix('!')) else { continue };
@@ -91,6 +91,8 @@ mod tests {
         let line = |id, text: &str| ChatMessage { id, text: text.into(), ..Default::default() };
         let mut responder = Responder::default();
         let now = Instant::now();
+        let remote = ChatMessage { origin: Some("42".into()), ..line(1, "!discord") };
+        assert!(Responder::default().replies(&studio.chat_commands, &[remote], true, now).is_empty());
         let lines = [line(1, "!discord"), line(2, "!DISCORD please"), line(3, "where is the !discord")];
         assert_eq!(responder.replies(&studio.chat_commands, &lines, true, now), ["discord.gg/live"]);
         assert!(responder.replies(&studio.chat_commands, &lines, true, now + COOLDOWN).is_empty());

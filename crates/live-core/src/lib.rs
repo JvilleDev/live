@@ -40,6 +40,8 @@ pub struct VideoOutputConfig {
     pub output_width: u32,
     pub output_height: u32,
     pub fps: u32,
+    #[serde(default)]
+    pub stream_delay_secs: u32,
     pub bitrate_kbps: u32,
     pub codec: Codec,
     pub rate_control: RateControl,
@@ -88,6 +90,7 @@ impl Default for VideoOutputConfig {
             output_width: 1920,
             output_height: 1080,
             fps: 60,
+            stream_delay_secs: 0,
             bitrate_kbps: 6500,
             codec: Codec::H264,
             rate_control: RateControl::Cbr,

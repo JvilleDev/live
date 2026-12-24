@@ -106,8 +106,8 @@ impl Output {
     }
 
     /// Each destination and whether it is connected.
-    pub fn connections(&self) -> Vec<(String, bool)> {
-        self.sinks.lock().unwrap().streams.iter().map(|s| (s.name.clone(), s.publisher.stats.connected.load(Ordering::Relaxed))).collect()
+    pub fn connections(&self) -> Vec<(String, bool, bool)> {
+        self.sinks.lock().unwrap().streams.iter().map(|s| (s.name.clone(), s.publisher.stats.connected.load(Ordering::Relaxed), s.publisher.stats.buffering.load(Ordering::Relaxed))).collect()
     }
 
     pub fn stream_stats(&self) -> Vec<(Arc<PublisherStats>, Instant)> {

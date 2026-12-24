@@ -265,6 +265,23 @@ impl Session {
         Ok(found["data"].as_array().into_iter().flatten().filter_map(|c| c["name"].as_str().map(str::to_string)).collect())
     }
 
+    pub fn shared_chat(&self, user: &User) -> Result<Vec<(String, String, bool)>, Error> {
+        let response = self.helix("GET", "/shared_chat/session", &[("broadcaster_id", &user.id)], None)?;
+        let session = &response["data"][0];
+        let Some(host) = session["host_broadcaster_id"].as_str() else { return Ok(Vec::new()) };
+        let ids: Vec<_> = session["participants"].as_array().into_iter().flatten()
+            .filter_map(|p| p["broadcaster_id"].as_str().map(|id| ("id", id))).collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let users = self.helix("GET", "/users", &ids, None)?;
+        Ok(ids.into_iter().map(|(_, id)| {
+            let name = users["data"].as_array().into_iter().flatten().find(|u| u["id"] == id)
+                .and_then(|u| u["login"].as_str()).unwrap_or(id);
+            (id.to_owned(), name.to_owned(), id == host)
+        }).collect())
+    }
+
     pub fn send_chat(&self, user: &User, message: &str) -> Result<(), Error> {
         let body = json!({ "broadcaster_id": user.id, "sender_id": user.id, "message": message });
         let v = self.helix("POST", "/chat/messages", &[], Some(&body))?;

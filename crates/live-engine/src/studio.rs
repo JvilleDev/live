@@ -193,6 +193,7 @@ pub struct ItemPatch {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct VideoPatch {
+    pub stream_delay_secs: Option<u32>,
     pub bitrate_kbps: Option<u32>,
     pub fps: Option<u32>,
     pub output_width: Option<u32>,
@@ -905,6 +906,12 @@ impl Studio {
 
     pub fn set_video(&mut self, p: &VideoPatch) -> Result<(), String> {
         let mut v = self.video.clone();
+        if let Some(delay) = p.stream_delay_secs {
+            if delay > 120 {
+                return Err("Stream delay must be 0..120 seconds".into());
+            }
+            v.stream_delay_secs = delay;
+        }
         if let Some(b) = p.bitrate_kbps {
             if !(500..=20000).contains(&b) {
                 return Err("bitrate_kbps must be 500..20000".into());
@@ -1196,6 +1203,18 @@ mod tests {
         assert!(s.set_video(&VideoPatch { fps: Some(144), ..Default::default() }).is_err());
         assert!(!s.allow_agent_stream_control);
     }
+}
+
+#[test]
+fn stream_delay_is_optional_and_bounded() {
+    let mut s = Studio::default();
+    assert_eq!(s.video.stream_delay_secs, 0);
+    let patch = |seconds| VideoPatch { stream_delay_secs: Some(seconds), ..Default::default() };
+    s.set_video(&patch(120)).unwrap();
+    assert!(s.set_video(&patch(121)).is_err());
+    assert_eq!(s.video.stream_delay_secs, 120);
+    s.set_video(&patch(0)).unwrap();
+    assert_eq!(s.video.stream_delay_secs, 0);
 }
 
 #[test]

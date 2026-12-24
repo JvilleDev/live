@@ -44,6 +44,8 @@ pub enum Login {
 #[derive(Debug, Clone, Default)]
 pub struct State {
     pub login: Login,
+    /// Active shared chat participants, by broadcaster ID, with the host marked.
+    pub shared_chat: Vec<(String, String, bool)>,
     pub error: Option<String>,
     /// `None` until the first successful query.
     pub channel: Option<ChannelStatus>,
@@ -199,6 +201,7 @@ fn activate(session: Session, shared: &Arc<Shared>) -> Result<Active, api::Error
 fn signed_out(shared: &Shared, error: Option<String>) {
     shared.update(|s| {
         s.login = Login::SignedOut;
+        s.shared_chat.clear();
         s.channel = None;
         s.alerts_unavailable.clear();
         (s.moderation, s.notice) = (None, None);
@@ -343,6 +346,8 @@ fn worker(rx: Receiver<Request>, shared: Arc<Shared>, store: Arc<dyn TokenStore>
                     let now = a.session.moderation(&a.user);
                     shared.update(|s| s.moderation = Some(now));
                 }
+                let participants = a.session.shared_chat(&a.user).unwrap_or_default();
+                shared.update(|s| s.shared_chat = participants);
                 match a.session.channel_status(&a.user) {
                     Ok(c) => shared.update(|s| s.channel = Some(c)),
                     Err(e) => {

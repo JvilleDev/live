@@ -9,7 +9,7 @@ use crate::{
     snapshot::{CountdownAction, CountdownStatus, PlayerStatus, SourceStatus},
     speech,
     text,
-    video::{VideoDecoder, first_frame},
+    video::{Limit, VideoDecoder, first_frame},
     voice,
     chatbox,
     widgets,
@@ -457,6 +457,7 @@ pub struct Sources {
     voice: Vec<voice::Person>,
     /// By video file.
     posters: HashMap<String, Poster>,
+    video_limit: Limit,
 }
 
 fn still(device: &ID3D11Device, w: u32, h: u32, bgra: &[u8], opaque: bool) -> Result<Still, String> {
@@ -572,7 +573,7 @@ fn player(audio: &AudioShared, key: PlayerKey, files: Vec<String>, looping: bool
 }
 
 fn video(dev: &ID3D11Device, audio: &AudioShared, key: PlayerKey, (decoder, sound): Opened, opaque: bool) -> Result<Kind, String> {
-    let tex = frame_texture(dev, decoder.width, decoder.height)?;
+    let tex = frame_texture(dev, decoder.frame.0, decoder.frame.1)?;
     let sound = sound.map(|(player, feed)| {
         audio.play(key, feed);
         player
@@ -594,7 +595,7 @@ fn open_video(opaque: bool, open: impl FnOnce() -> Result<Opened, String> + Send
     Ok(Kind::Opening { ready, opaque })
 }
 
-fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, id: SourceId, spec: &SourceKind, aired: bool) -> Kind {
+fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, id: SourceId, spec: &SourceKind, aired: bool, limit: Limit) -> Kind {
     let dev = &d3d.device;
     let made = match spec {
         SourceKind::WindowCapture { title, class, exe, .. } => match find_window(&enumerate_windows(), title, class, exe) {
@@ -618,7 +619,7 @@ fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, id: Sourc
         SourceKind::Video { path, looping } => {
             let (path, looping) = (path.clone(), *looping);
             open_video(false, move || {
-                let decoder = VideoDecoder::start(&path, looping)?;
+                let decoder = VideoDecoder::start(&path, looping, limit)?;
                 let sound = (aired && has_audio(&path)).then(|| AudioPlayer::start(vec![path.clone()], looping)).transpose()?;
                 Ok((decoder, sound))
             })
@@ -684,7 +685,15 @@ fn create(d3d: &Arc<D3dContext>, web: &Arc<Host>, audio: &AudioShared, id: Sourc
 impl Sources {
     /// `browser_profile` is where the hidden browser keeps its data.
     pub fn new(browser_profile: std::path::PathBuf, audio: Arc<AudioShared>) -> Self {
-        Self { audio, web: Arc::new(Host::new(browser_profile)), live: HashMap::new(), microphones: HashMap::new(), chat: Vec::new(), waiting: Default::default(), alert: None, alert_version: 0, alert_time: Duration::from_secs(6), alert_sound: None, on_air: Vec::new(), viewers: None, viewers_version: 0, voice: Vec::new(), posters: HashMap::new() }
+        Self { audio, web: Arc::new(Host::new(browser_profile)), live: HashMap::new(), microphones: HashMap::new(), chat: Vec::new(), waiting: Default::default(), alert: None, alert_version: 0, alert_time: Duration::from_secs(6), alert_sound: None, on_air: Vec::new(), viewers: None, viewers_version: 0, voice: Vec::new(), posters: HashMap::new(), video_limit: Limit { width: 1920, height: 1080, fps: 60 } }
+    }
+
+    /// What video files are decoded for. Those already playing start over when it changes.
+    pub fn set_video_limit(&mut self, limit: Limit) {
+        if limit != self.video_limit {
+            self.video_limit = limit;
+            self.live.retain(|_, r| !matches!(r.spec, SourceKind::Video { .. }));
+        }
     }
 
     /// Start sources that are needed, stop the rest, and retry failed ones every 2 s.
@@ -742,7 +751,7 @@ impl Sources {
         for (id, spec) in wanted {
             if !self.live.contains_key(id) {
                 let aired = self.on_air.contains(id);
-                self.live.insert(*id, Runtime { kind: create(d3d, &self.web, &self.audio, *id, spec, aired), spec: spec.clone(), since: Instant::now(), aired });
+                self.live.insert(*id, Runtime { kind: create(d3d, &self.web, &self.audio, *id, spec, aired, self.video_limit), spec: spec.clone(), since: Instant::now(), aired });
                 changed = true;
             }
         }
@@ -935,7 +944,7 @@ impl Sources {
                 }
                 Kind::Viewers(v) => v.tick(&d3d.context, self.viewers, self.viewers_version),
                 Kind::Video { decoder, seen, tex, .. } => {
-                    let width = decoder.width;
+                    let width = decoder.frame.0;
                     // SAFETY: the frame holds width*height*4 bytes, matching the texture.
                     decoder.read_new(seen, |px| unsafe { d3d.context.UpdateSubresource(&*tex, 0, None, px.as_ptr() as *const _, width * 4, 0) });
                 }

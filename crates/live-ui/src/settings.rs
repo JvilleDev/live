@@ -335,6 +335,10 @@ impl SettingsDialog {
             p => format!("P{p}"),
         };
         let preset = self.picker("set-preset", preset_name(v.nvenc_preset), (1..=7u8).map(|p| (preset_name(p), p)).collect(), cx, |this, p, cx| this.set_video(VideoPatch { nvenc_preset: Some(p), ..Default::default() }, cx));
+        let delay_label = |seconds: u32| if seconds == 0 { "Off".to_string() } else { format!("{seconds} s") };
+        let delay = self.picker("set-stream-delay", delay_label(v.stream_delay_secs), [0, 5, 10, 15, 30, 45, 60, 90, 120].map(|s| (delay_label(s), s)).to_vec(), cx, |this, seconds, cx| {
+            this.set_video(VideoPatch { stream_delay_secs: Some(seconds), ..Default::default() }, cx)
+        });
         let keyframe = self.picker("set-keyframe", format!("{} s", v.keyframe_interval_secs), [1, 2, 3, 4].map(|k| (format!("{k} s"), k)).to_vec(), cx, |this, k, cx| {
             this.set_video(VideoPatch { keyframe_interval_secs: Some(k), ..Default::default() }, cx)
         });
@@ -345,6 +349,7 @@ impl SettingsDialog {
             "Encoder \u{00b7} H.264, constant bitrate",
             vec![
                 setting("Video encoder", "Automatic uses the graphics card, else the CPU. On the CPU, prefer 1280\u{00d7}720 at 30 fps.", backend),
+                setting("Stream delay", "Delay audio and video to prevent stream sniping. Stopping discards buffered content. Recordings stay in real time.", delay),
                 setting("Video bitrate (kbps)", "Drag, or type a number and press Enter.", bitrate),
                 setting("Preset", "Slower presets look better and use more of the encoder.", preset),
                 setting("Keyframe interval", "Twitch asks for 2 s.", keyframe),

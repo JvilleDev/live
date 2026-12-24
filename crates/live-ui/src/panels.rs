@@ -137,6 +137,7 @@ pub struct LivePanel {
     seekers: HashMap<live_engine::scene::SourceId, (Entity<SliderState>, Subscription)>,
     seeking: Option<live_engine::scene::SourceId>,
     channel_input: Option<Entity<InputState>>,
+    chat_filter: Option<String>,
     message_input: Option<Entity<InputState>>,
     title_input: Option<Entity<InputState>>,
     category_input: Option<Entity<InputState>>,
@@ -191,6 +192,7 @@ impl LivePanel {
             seekers: HashMap::new(),
             seeking: None,
             channel_input: None,
+            chat_filter: None,
             message_input: None,
             title_input: None,
             category_input: None,
@@ -1494,18 +1496,60 @@ impl LivePanel {
             });
         }
         let header = header.child(chip("chat-leave", "Disconnect").help("Stop reading this chat. Your Twitch sign-in stays").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |s| s.set_twitch_channel("")))));
+        let participants = if own.is_some() { twitch.shared_chat.as_slice() } else { &[] };
+        let mut rooms = vec![(String::new(), format!("#{channel}"))];
+        for (id, name, host) in participants {
+            let label = format!("#{name}{}", if *host { " (host)" } else { "" });
+            if Some(id) == own.as_ref() {
+                rooms[0].1 = label;
+            } else {
+                rooms.push((id.clone(), label));
+            }
+        }
+        for id in snap.chat.iter().filter_map(|m| m.origin.as_ref()) {
+            if !rooms.iter().any(|(room, _)| room == id) {
+                rooms.push((id.clone(), format!("Room {id}")));
+            }
+        }
+        let shared = !participants.is_empty() || rooms.len() > 1;
+        if !shared || !rooms.iter().any(|(id, _)| Some(id) == self.chat_filter.as_ref()) {
+            self.chat_filter = None;
+        }
+        let mut controls = div().flex().flex_wrap().items_center().gap(px(4.)).px(px(8.)).pb(px(4.));
+        if own.is_some() {
+            let url = format!("https://dashboard.twitch.tv/u/{channel}/stream-manager");
+            controls = controls.child(chip("shared-dashboard", "Shared Chat ↗").help("Manage the session in Twitch Stream Manager").on_click(move |_, _, cx| cx.open_url(&url)));
+        }
+        if shared {
+            controls = controls.child(chip("shared-all", "All").when(self.chat_filter.is_none(), |d| d.bg(rgb(ACCENT))).on_click(cx.listener(|this, _, _, cx| {
+                this.chat_filter = None;
+                cx.notify();
+            })));
+            for (i, (id, label)) in rooms.iter().enumerate() {
+                let selected = self.chat_filter.as_ref() == Some(id);
+                let id = id.clone();
+                controls = controls.child(chip(("shared-room", i), label.clone()).when(selected, |d| d.bg(rgb(ACCENT))).on_click(cx.listener(move |this, _, _, cx| {
+                    this.chat_filter = Some(id.clone());
+                    cx.notify();
+                })));
+            }
+        }
         // Newest at the bottom, like a chat window; older lines scroll off the top.
         let mut lines = div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col().justify_end().px(px(8.)).pb(px(6.)).gap(px(5.));
-        if snap.chat.is_empty() {
+        let mut visible = snap.chat.iter().filter(|m| self.chat_filter.as_deref().is_none_or(|id| m.origin.as_deref().unwrap_or_default() == id)).peekable();
+        if visible.peek().is_none() {
             lines = lines.child(div().flex_1().flex().items_center().justify_center().child(muted_text(if snap.chat_connected { "No messages yet" } else { "Connecting\u{2026}" })));
         }
-        for m in snap.chat.iter() {
+        for m in visible {
             // The broadcaster cannot be moderated.
             let moderate = twitch.moderation.is_some() && !m.user_id.is_empty() && own.as_ref().is_some_and(|id| *id != m.user_id);
-            lines = lines.child(chat_message(m, moderate.then(|| self.engine.clone())));
+            lines = lines.child(chat_message(m, m.origin.as_ref().and_then(|id| rooms.iter().find(|(room, _)| room == id).map(|r| r.1.clone())), moderate.then(|| self.engine.clone())));
         }
-        let mut col = div().size_full().flex().flex_col().child(header).child(lines);
+        let mut col = div().size_full().flex().flex_col().child(header).child(controls).child(lines);
         if own.is_some() {
+            if shared {
+                col = col.child(muted_text("Filters only affect this view. Messages go to shared chat."));
+            }
             if self.message_input.is_none() {
                 let input = cx.new(|cx| InputState::new(window, cx).placeholder("Send a message"));
                 cx.subscribe_in(&input, window, |this, input, event, window, cx| {
@@ -1540,7 +1584,7 @@ fn readable(color: Option<[u8; 3]>) -> u32 {
 
 /// One message: the author's name, then the text. It slides in when it arrives. With `moderate`,
 /// clicking it offers what can be done about it.
-fn chat_message(m: &live_engine::ChatMessage, moderate: Option<Arc<Engine>>) -> impl IntoElement {
+fn chat_message(m: &live_engine::ChatMessage, origin: Option<String>, moderate: Option<Arc<Engine>>) -> impl IntoElement {
     let color = readable(m.color);
     let words = div()
         .flex_1()
@@ -1549,6 +1593,7 @@ fn chat_message(m: &live_engine::ChatMessage, moderate: Option<Arc<Engine>>) -> 
         .flex_col()
         .child({
             let name = div().flex().items_center().gap(px(5.)).child(div().text_color(rgb(color)).text_size(px(11.)).font_weight(FontWeight::BOLD).child(m.user.clone()));
+            let name = if let Some(label) = origin { name.child(muted_text(label)) } else { name };
             match m.role() {
                 Some((label, [r, g, b])) => name.child(div().px(px(4.)).rounded(px(3.)).bg(rgb(u32::from_be_bytes([0, r, g, b]))).text_color(rgb(0xffffff)).text_size(px(9.)).font_weight(FontWeight::BOLD).child(label)),
                 None => name,

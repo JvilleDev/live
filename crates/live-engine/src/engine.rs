@@ -396,7 +396,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                                         audio_specific_config: audio_specific_config(SAMPLE_RATE, 2),
                                     };
                                     std::thread::spawn(move || {
-                                        let _ = ptx.send(Publisher::start(pc).map_err(|e| e.to_string()));
+                                        let _ = ptx.send(Publisher::start_delayed(pc, cfg.stream_delay_secs).map_err(|e| e.to_string()));
                                     });
                                 }
                             }
@@ -555,6 +555,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             }).collect();
             sources.read_posters(&d3d, &videos);
             live_capture::set_capture_rate(cfg.fps);
+            sources.set_video_limit(crate::video::Limit { width: canvas.0, height: canvas.1, fps: cfg.fps });
             if sources.sync(&d3d, &wanted) {
                 comp.clear_caches();
             }
@@ -897,7 +898,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             let connections = session.as_ref().map(|x| x.connections()).unwrap_or_default();
             s.stream = if connections.iter().any(|c| c.1) {
                 StreamState::Live
-            } else if !pending.is_empty() {
+            } else if !pending.is_empty() || connections.iter().any(|c| c.2) {
                 StreamState::Connecting
             } else if !connections.is_empty() {
                 StreamState::Reconnecting
@@ -910,7 +911,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             };
             s.destinations = connections
                 .into_iter()
-                .map(|(name, on)| TargetStatus { name, state: if on { StreamState::Live } else { StreamState::Reconnecting } })
+                .map(|(name, on, buffering)| TargetStatus { name, state: if on { StreamState::Live } else if buffering { StreamState::Connecting } else { StreamState::Reconnecting } })
                 .chain(pending.iter().map(|(name, _)| TargetStatus { name: name.clone(), state: StreamState::Connecting }))
                 .chain(failed.iter().map(|(name, e)| TargetStatus { name: name.clone(), state: StreamState::Error(e.clone()) }))
                 .collect();

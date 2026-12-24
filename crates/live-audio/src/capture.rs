@@ -73,6 +73,7 @@ impl AudioCapture {
             .spawn(move || {
                 // SAFETY: COM is initialised and uninitialised on this thread only.
                 let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                crate::prioritize_audio_thread();
                 let result = unsafe { run(kind, tx, &stop_t, &stats_t, &ready_tx) };
                 if let Err(e) = result {
                     let _ = ready_tx.send(Err(e));

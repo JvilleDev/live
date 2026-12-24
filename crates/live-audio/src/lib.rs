@@ -15,6 +15,8 @@ mod playback;
 mod mixer;
 mod denoise;
 mod dynamics;
+#[cfg(windows)]
+mod priority;
 
 #[cfg(windows)]
 pub use capture::{AudioCapture, CaptureKind, CaptureStats};
@@ -23,6 +25,8 @@ pub use devices::{AudioDevice, Process, child_processes, default_device, devices
 #[cfg(windows)]
 pub use playback::AudioPlayback;
 pub use mixer::{MixedChunk, Mixer, SourceHandle};
+#[cfg(windows)]
+pub use priority::prioritize_audio_thread;
 pub use dynamics::AudioFilter;
 pub use ring::{Consumer, Producer, ring};
 

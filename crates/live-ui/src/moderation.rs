@@ -26,6 +26,9 @@ fn confirm(label: impl Into<SharedString>, sure: impl Into<SharedString>, engine
 pub fn message_entries(engine: &Arc<Engine>, m: &ChatMessage) -> Vec<Entry> {
     let (name, id) = (&m.user, &m.user_id);
     let mut entries = vec![Entry::Header(name.clone().into()), Entry::Separator];
+    if m.origin.is_some() {
+        entries.push(Entry::Header("Moderating in your channel".into()));
+    }
     if !m.message_id.is_empty() && !m.deleted {
         entries.push(act("Delete message", engine, Action::DeleteMessage { message_id: m.message_id.clone() }));
     }

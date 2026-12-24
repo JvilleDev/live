@@ -1,9 +1,10 @@
 //! Sound of video files and music playlists, decoded by FFmpeg into a mixer channel.
 
-use crate::video::tool;
+use crate::video::{CREATE_NO_WINDOW, tool};
 use live_audio::{Consumer, Producer, SAMPLE_RATE, ring};
 use std::{
     io::Read,
+    os::windows::process::CommandExt,
     process::{Child, Stdio},
     sync::{
         Arc, Mutex,
@@ -11,6 +12,13 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// How far ahead of the clock a file is decoded, so that a busy CPU does not cut its sound.
+const LEAD_SECS: f64 = 0.1;
+/// The same as interleaved samples, which the mixer expects to find queued.
+pub(crate) const LEAD_SAMPLES: usize = (LEAD_SECS * SAMPLE_RATE as f64) as usize * 2;
+/// Windows' priority class for an FFmpeg that only decodes sound: little work that cannot wait.
+const ABOVE_NORMAL_PRIORITY: u32 = 0x0000_8000;
 
 /// What can be asked of a player.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -137,6 +145,8 @@ enum Played {
 /// Decode one file from `from` seconds into `tx` at real-time speed.
 fn play(path: &str, from: f64, tx: &Producer, control: &Control) -> Played {
     let mut command = tool("ffmpeg");
+    // Replaces the flags `tool` set, so the no-window one is given again.
+    command.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY);
     command.args(["-v", "error", "-nostdin", "-ss"]).arg(format!("{from:.3}")).arg("-i").arg(path);
     command.args(["-vn", "-sn", "-f", "f32le", "-ar"]).arg(SAMPLE_RATE.to_string()).args(["-ac", "2", "pipe:1"]).stdout(Stdio::piped());
     let mut child = match command.spawn() {
@@ -159,8 +169,8 @@ fn play(path: &str, from: f64, tx: &Producer, control: &Control) -> Played {
             for (s, b) in samples.iter_mut().zip(bytes.chunks_exact(4)) {
                 *s = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             }
-            // A little ahead of the clock, so that the mixer is not kept waiting.
-            let due = began + Duration::from_secs_f64((sent - 0.02).max(0.0));
+            // Ahead of the clock, so that the mixer is not kept waiting.
+            let due = began + Duration::from_secs_f64((sent - LEAD_SECS).max(0.0));
             let now = Instant::now();
             if due > now {
                 std::thread::sleep(due - now);
@@ -187,6 +197,7 @@ fn play(path: &str, from: f64, tx: &Producer, control: &Control) -> Played {
 
 /// The decoding thread: the files one after another, obeying the transport.
 fn run(files: &[String], looping: bool, tx: &Producer, control: &Control) {
+    live_audio::prioritize_audio_thread();
     // Files in a row that gave nothing: a list with nothing playable must not spin.
     let mut silent = 0;
     let mut probed = None;

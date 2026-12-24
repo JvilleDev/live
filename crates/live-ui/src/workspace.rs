@@ -214,6 +214,11 @@ impl Workspace {
         if snap.recording.is_some() {
             status = status.child(div().flex().items_center().gap(px(6.)).child(dot(ACCENT)).child("REC"));
         }
+        let state = match snap.stream {
+            StreamState::Connecting if studio.video.stream_delay_secs > 0 => format!("Preparing · {} s delay", studio.video.stream_delay_secs),
+            StreamState::Live if studio.video.stream_delay_secs > 0 => format!("Live · {} s delay", studio.video.stream_delay_secs),
+            _ => state.to_string(),
+        };
         let mut stream = div().flex().items_center().gap(px(6.)).child(dot(color)).child(state);
         if let Some(s) = snap.uptime_secs {
             stream = stream.child(muted_text(format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)));

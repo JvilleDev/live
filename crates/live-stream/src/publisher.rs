@@ -13,7 +13,7 @@ use std::{
         mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone)]
@@ -33,6 +33,7 @@ pub struct PublisherConfig {
 
 #[derive(Default)]
 pub struct PublisherStats {
+    pub buffering: AtomicBool,
     pub connected: AtomicBool,
     pub bytes_sent: AtomicU64,
     pub video_sent: AtomicU64,
@@ -50,7 +51,9 @@ enum Item {
 }
 
 pub struct Publisher {
-    tx: Option<SyncSender<Item>>,
+    tx: Option<SyncSender<(Instant, Item)>>,
+    delay: Duration,
+    cancel: Option<SyncSender<()>>,
     pub stats: Arc<PublisherStats>,
     /// Set after a (re)connect: the video encoder should emit an IDR frame soon.
     pub want_keyframe: Arc<AtomicBool>,
@@ -66,19 +69,34 @@ impl Publisher {
     /// Connect (blocking) and start the sender thread. Returns an error if the first connect
     /// fails; later failures are retried automatically with backoff.
     pub fn start(cfg: PublisherConfig) -> Result<Self, StreamError> {
+        Self::start_delayed(cfg, 0)
+    }
+
+    /// For delayed output, defer the handshake until media is ready to avoid idle timeouts.
+    pub fn start_delayed(cfg: PublisherConfig, seconds: u32) -> Result<Self, StreamError> {
+        let seconds = seconds.min(120);
+        let delay = Duration::from_secs(seconds.into());
         let url = RtmpUrl::parse(&cfg.url)?;
         let stats = Arc::new(PublisherStats::default());
         let want_keyframe = Arc::new(AtomicBool::new(true));
-        let (session, stream_id) = open_session(&url, &cfg)?;
-        stats.connected.store(true, Ordering::Relaxed);
-        tracing::info!(target = %url.redacted(), "RTMP publish started");
-        let (tx, rx) = mpsc::sync_channel::<Item>(QUEUE);
+        let initial = if seconds == 0 {
+            let session = open_session(&url, &cfg)?;
+            stats.connected.store(true, Ordering::Relaxed);
+            Some(session)
+        } else {
+            stats.buffering.store(true, Ordering::Relaxed);
+            None
+        };
+        // One packet per frame and ~47 AAC packets/sec at 48 kHz, plus network headroom.
+        let capacity = QUEUE + seconds as usize * (cfg.fps as usize + 50);
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        let (cancel, stop) = mpsc::sync_channel(1);
         let (st, wk, cfg_t) = (stats.clone(), want_keyframe.clone(), cfg.clone());
         let thread = std::thread::Builder::new()
             .name("rtmp-sender".into())
-            .spawn(move || sender_loop(rx, session, stream_id, url, cfg_t, st, wk))
+            .spawn(move || sender_loop(rx, stop, initial, url, cfg_t, st, wk))
             .map_err(StreamError::Io)?;
-        Ok(Self { tx: Some(tx), stats, want_keyframe, thread: Some(thread), drop_video_until_key: false, decode_index: 0, cfg })
+        Ok(Self { tx: Some(tx), delay, cancel: Some(cancel), stats, want_keyframe, thread: Some(thread), drop_video_until_key: false, decode_index: 0, cfg })
     }
 
     /// `pts_ticks`: frame index on the output clock (as given to the encoder).
@@ -90,7 +108,7 @@ impl Publisher {
         }
         let pts_ms = (pts_ticks + self.cfg.reorder_delay as u64) * 1000 / self.cfg.fps as u64;
         self.decode_index += 1;
-        match tx.try_send(Item::Video { annexb, pts_ms }) {
+        match tx.try_send((Instant::now() + self.delay, Item::Video { annexb, pts_ms })) {
             Ok(()) => {
                 self.drop_video_until_key = false;
                 self.stats.queue_depth.fetch_add(1, Ordering::Relaxed);
@@ -107,7 +125,7 @@ impl Publisher {
 
     pub fn send_audio(&mut self, aac: Vec<u8>, ts_ms: u64) {
         let Some(tx) = &self.tx else { return };
-        match tx.try_send(Item::Audio { aac, ts_ms }) {
+        match tx.try_send((Instant::now() + self.delay, Item::Audio { aac, ts_ms })) {
             Ok(()) => {
                 self.stats.queue_depth.fetch_add(1, Ordering::Relaxed);
             }
@@ -118,7 +136,10 @@ impl Publisher {
     }
 
     pub fn stop(&mut self) {
-        self.tx = None; // closes the channel; the thread drains and exits
+        if !self.delay.is_zero() {
+            self.cancel.take();
+        }
+        self.tx = None;
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -159,36 +180,45 @@ fn open_session(url: &RtmpUrl, cfg: &PublisherConfig) -> Result<(Rtmp, u32), Str
     Ok((s, id))
 }
 
-fn sender_loop(rx: mpsc::Receiver<Item>, mut session: Rtmp, mut stream_id: u32, url: RtmpUrl, cfg: PublisherConfig, stats: Arc<PublisherStats>, want_keyframe: Arc<AtomicBool>) {
+fn ready(deadline: Instant, stop: &mpsc::Receiver<()>) -> bool {
+    matches!(stop.recv_timeout(deadline.saturating_duration_since(Instant::now())), Err(RecvTimeoutError::Timeout))
+}
+
+fn sender_loop(rx: mpsc::Receiver<(Instant, Item)>, stop: mpsc::Receiver<()>, mut active: Option<(Rtmp, u32)>, url: RtmpUrl, cfg: PublisherConfig, stats: Arc<PublisherStats>, want_keyframe: Arc<AtomicBool>) {
     let mut sent_video_config = false;
     let mut have_keyframe = false;
-    let mut connected = true;
+    let mut connected = active.is_some();
     let mut backoff = Duration::from_secs(1);
     let mut next_attempt = std::time::Instant::now();
     let mut dts_index: u64 = 0;
     let dt_ms = |n: u64| n * 1000 / cfg.fps as u64;
     loop {
-        let item = match rx.recv_timeout(Duration::from_millis(250)) {
+        let (deadline, item) = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(i) => i,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        if !ready(deadline, &stop) {
+            break;
+        }
         stats.queue_depth.fetch_sub(1, Ordering::Relaxed);
 
         if !connected {
             if std::time::Instant::now() >= next_attempt {
-                match open_session(&url, &cfg) {
+                let result = open_session(&url, &cfg);
+                let initial = stats.buffering.swap(false, Ordering::Relaxed);
+                match result {
                     Ok((s, id)) => {
-                        session = s;
-                        stream_id = id;
+                        active = Some((s, id));
                         connected = true;
                         sent_video_config = false;
                         have_keyframe = false;
                         backoff = Duration::from_secs(1);
                         stats.connected.store(true, Ordering::Relaxed);
-                        stats.reconnects.fetch_add(1, Ordering::Relaxed);
-                        want_keyframe.store(true, Ordering::Relaxed);
-                        tracing::info!("RTMP reconnected");
+                        if !initial {
+                            stats.reconnects.fetch_add(1, Ordering::Relaxed);
+                            want_keyframe.store(true, Ordering::Relaxed);
+                        }
                     }
                     Err(e) => {
                         *stats.last_error.lock().unwrap() = Some(e.to_string());
@@ -206,6 +236,8 @@ fn sender_loop(rx: mpsc::Receiver<Item>, mut session: Rtmp, mut stream_id: u32, 
             }
         }
 
+        let (session, id) = active.as_mut().unwrap();
+        let stream_id = *id;
         let result: Result<(), StreamError> = (|| match &item {
             Item::Audio { aac, ts_ms } => {
                 session.send(CSID_AUDIO, *ts_ms as u32, MSG_AUDIO, stream_id, &flv::audio_raw_tag(aac))?;
@@ -246,9 +278,25 @@ fn sender_loop(rx: mpsc::Receiver<Item>, mut session: Rtmp, mut stream_id: u32, 
             next_attempt = std::time::Instant::now() + backoff;
         }
     }
-    let _ = session.flush();
-    if connected {
+    if let Some((mut session, stream_id)) = active.filter(|_| connected) {
+        let _ = session.flush();
         let _ = session.unpublish(&url.key, stream_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_delay_waits_until_deadline_and_cancels_on_stop() {
+        let (cancel, stop) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert!(ready(deadline, &stop));
+        assert!(Instant::now() >= deadline);
+        drop(cancel);
+        assert!(!ready(Instant::now() + Duration::from_secs(1), &stop));
+        assert!(!ready(deadline, &stop));
     }
 }
 

@@ -19,6 +19,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChatMessage {
+    /// Original broadcaster for a message relayed from another shared chat room.
+    pub origin: Option<String>,
     /// Unique while the app runs, in order of arrival.
     pub id: u64,
     pub user: String,
@@ -240,6 +242,7 @@ fn parse(line: &str) -> Option<ChatMessage> {
         user,
         color,
         text,
+        origin: tag("source-room-id").filter(|id| !id.is_empty() && Some(*id) != tag("room-id")).map(str::to_owned),
         message_id: owned("id"),
         user_id: owned("user-id"),
         moderator: tag("mod") == Some("1"),
@@ -255,6 +258,14 @@ fn parse(line: &str) -> Option<ChatMessage> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_chat_distinguishes_relayed_and_local_messages() {
+        let line = |id| super::parse(&format!("@room-id=10;source-room-id={id};id=local;source-id=original :ann!ann@ann.tmi.twitch.tv PRIVMSG #chan :hello")).unwrap();
+        assert_eq!(line(10).origin, None);
+        assert_eq!(line(20).origin.as_deref(), Some("20"));
+        assert_eq!(line(20).message_id, "local");
+    }
+
     use super::*;
 
     #[test]
