@@ -56,7 +56,7 @@ cargo run -p live-capture --example capture_probe -- "<title or exe>" 5
 `rust-toolchain.toml` pins the MSVC host toolchain (the GNU toolchain cannot build windows-rs/GPUI).
 
 ## Docs
-ARCHITECTURE.md, ROADMAP.md, TECHNICAL_VALIDATION.md, PERFORMANCE.md, AGENTS.md
+AGENTS.md
 
 ## Agent control (MCP)
 The running app serves MCP over HTTP on `http://127.0.0.1:47800/mcp` (`LIVE_MCP_PORT` changes the port). Register it in Claude Code with:
