@@ -41,6 +41,6 @@ pub(crate) fn logo(service: Service) -> Icon {
         Service::Youtube => mark("brands/youtube.svg", 0xff0033),
         Service::Tiktok => mark("brands/tiktok.svg", 0xffffff),
         Service::Facebook => mark("brands/facebook.svg", 0x1877f2),
-        Service::Custom => mark("icons/server.svg", 0x9a9ca3),
+        Service::Restream | Service::Custom => mark("icons/server.svg", 0x9a9ca3),
     }
 }

@@ -32,7 +32,8 @@ use crate::{
 pub const REPO_URL: &str = "https://github.com/JvilleDev/live";
 pub const RELEASE_NOTES_URL: &str = concat!("https://github.com/JvilleDev/live/releases/tag/v", env!("CARGO_PKG_VERSION"));
 
-pub const INSTALL_TASKS: [&str; 5] = [
+pub const INSTALL_TASKS: [&str; 6] = [
+    "Comprobando e instalando FFmpeg y ffprobe",
     "Copiando live.exe",
     "Copiando el desinstalador",
     "Creando accesos directos",
@@ -141,6 +142,7 @@ fn replace_installation(live: &Path, dir: &Path, setup: &Path) -> Result<(), Str
     let mut payload = payload::live_exe().ok_or("The installer does not contain live.exe.")?;
     // Leave the old app in place if refreshing the uninstaller fails.
     let installed = system::installed_dir().is_some_and(|installed| same_file(&installed, dir));
+    crate::ffmpeg::ensure(dir, |_| {})?;
     if installed {
         let mut uninstaller = fs::File::open(setup).map_err(|error| error.to_string())?;
         write_atomic(&dir.join("uninstall.exe"), &mut |_| {}, &mut uninstaller)
@@ -179,13 +181,15 @@ fn run_install(opts: &Options, report: Report) -> Result<(), String> {
     let mut done = 0u64;
 
     report(Event::Task(0));
+    crate::ffmpeg::ensure(dir, |p| report(Event::Progress(0.5 * p)))?;
+    report(Event::Task(1));
     let live_path = dir.join("live.exe");
     let mut src: &[u8] = live;
     write_atomic(&live_path, &mut |n| bump(report, &mut done, total, n), &mut src)
         .map_err(|e| format!("No se pudo escribir live.exe: {e}"))?;
     write_camera(dir).map_err(|e| format!("No se pudo escribir la cámara virtual: {e}"))?;
 
-    report(Event::Task(1));
+    report(Event::Task(2));
     let uninstaller = dir.join("uninstall.exe");
     if same_file(&setup, &uninstaller) {
         bump(report, &mut done, total, setup_len as usize);
@@ -195,18 +199,18 @@ fn run_install(opts: &Options, report: Report) -> Result<(), String> {
             .map_err(|e| format!("No se pudo escribir uninstall.exe: {e}"))?;
     }
 
-    report(Event::Task(2));
+    report(Event::Task(3));
     if opts.mcp_shortcut {
         fs::write(dir.join("mcp-connect.ps1"), MCP_SCRIPT).map_err(|e| format!("No se pudo escribir mcp-connect.ps1: {e}"))?;
     }
     create_shortcuts(opts, &live_path, &uninstaller)?;
     report(Event::Progress(0.93));
 
-    report(Event::Task(3));
+    report(Event::Task(4));
     register_uninstaller(dir, live.len() as u64 + setup_len + MCP_SCRIPT.len() as u64)?;
     report(Event::Progress(0.97));
 
-    report(Event::Task(4));
+    report(Event::Task(5));
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let live_data = PathBuf::from(appdata).join("Live");
         fs::create_dir_all(&live_data).map_err(|e| format!("No se pudo crear {}: {e}", live_data.display()))?;
@@ -223,10 +227,10 @@ fn write_camera(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Count `written` bytes and report overall progress (the copies fill the first 90% of the bar).
+/// Count `written` bytes and report overall progress (the copies fill the range from 50% to 90% of the bar).
 fn bump(report: Report, done: &mut u64, total: u64, written: usize) {
     *done += written as u64;
-    report(Event::Progress(0.9 * (*done as f32 / total as f32).min(1.0)));
+    report(Event::Progress(0.5 + 0.4 * (*done as f32 / total as f32).min(1.0)));
 }
 
 /// Stream `src` into `<path>.part` in chunks (calling `on_chunk` with each size), then rename over `path`.

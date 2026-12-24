@@ -53,7 +53,17 @@ const OUTPUT: [(u32, u32); 4] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 
 /// The width of the control at the right of a setting.
 const CONTROL: f32 = 320.0;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Connection {
+    Twitch,
+    Discord,
+    Account(Service),
+    Destination(Service),
+}
+
 pub struct SettingsDialog {
+    selected_connection: Connection,
+    pending_connections: Vec<Connection>,
     engine: Arc<Engine>,
     updates: Entity<Updates>,
     motion: Motion,
@@ -176,6 +186,8 @@ impl SettingsDialog {
             motion: Motion::default(),
             section: Section::General,
             command_inputs: None,
+            selected_connection: Connection::Destination(Service::Restream),
+            pending_connections: Vec::new(),
             discord_inputs: None,
             account_inputs: HashMap::new(),
             title_input: None,
@@ -393,17 +405,73 @@ impl SettingsDialog {
     }
 
     fn connections(&mut self, studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
-        let mut cards = vec![heading("Stream to")];
-        cards.extend(self.destinations(studio, window, cx));
-        cards.push(heading("Twitch"));
-        cards.extend(self.twitch(studio, window, cx));
-        cards.extend(self.chat_commands(studio, window, cx));
+        let discord = self.engine.discord().state();
+        let mut accounts = vec![
+            (Connection::Twitch, "Twitch".to_string(), !matches!(self.engine.twitch().state().login, Login::SignedOut)),
+            (Connection::Discord, "Discord".to_string(), discord.waiting || !matches!(discord.link, Link::Off)),
+        ];
         for service in platforms::PLATFORMS {
-            cards.push(heading(service.label()));
-            cards.extend(self.account(service, window, cx));
+            let state = self.engine.accounts().state(service);
+            accounts.push((Connection::Account(service), format!("{} account", service.label()), state.has_keys || !matches!(state.link, platforms::Link::Off)));
         }
-        cards.push(heading("Discord"));
-        cards.extend(self.discord(window, cx));
+        let mut choices: Vec<_> = accounts.iter()
+            .filter(|(kind, _, active)| !active && !self.pending_connections.contains(kind))
+            .map(|(kind, name, _)| (name.clone(), *kind))
+            .collect();
+        choices.extend(Service::ALL.map(|service| (format!("{} stream", service.label()), Connection::Destination(service))));
+        let (label, selected) = choices.iter().find(|(_, kind)| *kind == self.selected_connection).unwrap_or(&choices[0]).clone();
+        let picker = self.picker("connection-type", label, choices, cx, |this, kind, cx| {
+            this.selected_connection = kind;
+            cx.notify();
+        });
+        let add = primary_button("connection-add", "Add").on_click(cx.listener(move |this, _, _, cx| {
+            if let Connection::Destination(service) = selected {
+                this.apply(cx, |s| {
+                    s.add_destination(service);
+                    Ok(())
+                });
+            } else {
+                this.pending_connections.push(selected);
+                this.selected_connection = Connection::Destination(Service::Restream);
+                cx.notify();
+            }
+        }));
+        let mut cards = vec![wrap_row().child(picker).child(add)];
+        if !studio.destinations.is_empty() {
+            cards.extend(self.destinations(studio, window, cx));
+        }
+        for (i, (kind, name, active)) in accounts.into_iter().enumerate() {
+            if active {
+                self.pending_connections.retain(|k| *k != kind);
+            } else if !self.pending_connections.contains(&kind) {
+                continue;
+            }
+            let mut header = div().flex().items_center().justify_between().child(heading(name));
+            if !active {
+                header = header.child(button(("connection-cancel", i), "Cancel").on_click(cx.listener(move |this, _, _, cx| {
+                    this.pending_connections.retain(|k| *k != kind);
+                    match kind {
+                        Connection::Discord => this.discord_inputs = None,
+                        Connection::Account(service) => {
+                            this.account_inputs.remove(if service == Service::Youtube { "yt-id" } else { "kick-id" });
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                })));
+            }
+            cards.push(header);
+            match kind {
+                Connection::Twitch => {
+                    cards.push(self.twitch_destination(studio, cx));
+                    cards.extend(self.twitch(studio, window, cx));
+                    cards.extend(self.chat_commands(studio, window, cx));
+                }
+                Connection::Discord => cards.extend(self.discord(window, cx)),
+                Connection::Account(service) => cards.extend(self.account(service, window, cx)),
+                Connection::Destination(_) => unreachable!(),
+            }
+        }
         cards
     }
 
@@ -486,8 +554,7 @@ impl SettingsDialog {
         cards
     }
 
-    /// Where the stream goes: Twitch and any RTMP server added here, all from the same encode.
-    fn destinations(&mut self, studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
+    fn twitch_destination(&self, studio: &Studio, cx: &mut Context<Self>) -> Div {
         let twitch_on = !studio.twitch_off;
         let signed_in = matches!(self.engine.twitch().state().login, Login::SignedIn(_));
         let toggle = switch("dest-twitch", twitch_on).on_click(cx.listener(move |this, _, _, cx| {
@@ -497,9 +564,13 @@ impl SettingsDialog {
             })
         }));
         let about_twitch = if signed_in { "Uses the connected account's key." } else { "Connect the account below to use it." };
+        card("Stream output", vec![setting("Stream to Twitch", about_twitch, toggle)])
+    }
+
+    fn destinations(&mut self, studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
         let mut cards = vec![
+            heading("Stream to"),
             hint("Every destination that is on receives the stream at once, and each one needs its own share of your upload speed. Changes apply the next time you start streaming."),
-            card("Twitch", vec![setting("Stream to Twitch", about_twitch, toggle)]),
         ];
         for (i, d) in studio.destinations.iter().enumerate() {
             let (id, on) = (d.id, d.enabled);
@@ -544,16 +615,6 @@ impl SettingsDialog {
                 ],
             ));
         }
-        let mut add = wrap_row();
-        for (i, service) in Service::ALL.into_iter().enumerate() {
-            add = add.child(button(("dest-add", i), format!("+ {}", service.label())).help(format!("Add a {} destination to stream to", service.label())).on_click(cx.listener(move |this, _, _, cx| {
-                this.apply(cx, |s| {
-                    s.add_destination(service);
-                    Ok(())
-                })
-            })));
-        }
-        cards.push(add);
         cards
     }
 

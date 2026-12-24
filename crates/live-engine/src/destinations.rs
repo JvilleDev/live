@@ -12,11 +12,12 @@ pub enum Service {
     Youtube,
     Tiktok,
     Facebook,
+    Restream,
     Custom,
 }
 
 impl Service {
-    pub const ALL: [Service; 5] = [Self::Kick, Self::Youtube, Self::Tiktok, Self::Facebook, Self::Custom];
+    pub const ALL: [Service; 6] = [Self::Kick, Self::Youtube, Self::Tiktok, Self::Facebook, Self::Restream, Self::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -24,6 +25,7 @@ impl Service {
             Self::Youtube => "YouTube",
             Self::Tiktok => "TikTok",
             Self::Facebook => "Facebook",
+            Self::Restream => "Restream",
             Self::Custom => "Custom RTMP",
         }
     }
@@ -33,6 +35,7 @@ impl Service {
         match self {
             Self::Youtube => "rtmps://a.rtmps.youtube.com:443/live2",
             Self::Facebook => "rtmps://live-api-s.facebook.com:443/rtmp",
+            Self::Restream => "rtmp://live.restream.io/live",
             Self::Kick | Self::Tiktok | Self::Custom => "",
         }
     }
@@ -44,6 +47,7 @@ impl Service {
             Self::Youtube => "Copy the stream key from YouTube Studio > Go live.",
             Self::Tiktok => "Needs an account TikTok gives a stream key to. Copy the server and key from TikTok LIVE; they can change each time. The picture is sent as it is, not turned vertical.",
             Self::Facebook => "Copy the stream key from Facebook Live Producer.",
+            Self::Restream => "Paste your Restream stream key. Choose the channels to broadcast to in Restream.",
             Self::Custom => "Any RTMP or RTMPS server.",
         }
     }
@@ -118,6 +122,17 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restream_uses_the_supplied_key_without_changing_the_server() {
+        let mut studio = Studio::default();
+        studio.add_destination(Service::Restream);
+        let d = &studio.destinations[0];
+        for key in ["first", "second"] {
+            assert_eq!(d.publish_url(key).unwrap(), format!("rtmp://live.restream.io/live/{key}"));
+        }
+        assert_eq!(d.server, "rtmp://live.restream.io/live");
+    }
 
     #[test]
     fn destinations_get_names_and_complete_addresses() {

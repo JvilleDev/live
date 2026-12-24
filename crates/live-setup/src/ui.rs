@@ -180,7 +180,7 @@ impl Installer {
         let dir = self.dir(cx);
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let checks = system::run_checks();
+            let checks = system::run_checks(&dir);
             let running = system::live_running_in(&dir);
             let _ = tx.send((checks, running));
         });
@@ -649,7 +649,7 @@ impl Installer {
                     let kind = match c.requirement {
                         system::Requirement::Required => "Obligatorio",
                         system::Requirement::Recommended => "Recomendado",
-                        system::Requirement::Optional => "Opcional",
+                        system::Requirement::Automatic => "Autom\u{e1}tico",
                     };
                     list = list.child(
                         div()
@@ -703,7 +703,7 @@ impl Installer {
                     .text_size(px(12.))
                     .line_height(relative(1.5))
                     .text_color(rgb(MUTED))
-                    .child("Sin FFmpeg puedes instalar igual; las fuentes de video, cámara y playlist quedarán desactivadas hasta que lo añadas al PATH o definas LIVE_FFMPEG_DIR."),
+                    .child("Si faltan FFmpeg o ffprobe, Live los instalar\u{e1} en su propia carpeta. La descarga requiere Internet."),
             );
         if let Some(checks) = &self.checks {
             if !system::can_install(checks) {

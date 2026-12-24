@@ -1,4 +1,4 @@
-//! Video file playback through the user's FFmpeg install (`ffmpeg` and `ffprobe` on PATH, or
+//! Video file playback through local or system FFmpeg (`ffmpeg` and `ffprobe` on PATH, or
 //! `LIVE_FFMPEG_DIR`). Frames arrive as straight-alpha BGRA over a pipe, so VP8/VP9 transparency
 //! is kept. FFmpeg paces itself to real time.
 
@@ -30,7 +30,12 @@ fn camera_names(listing: &str) -> Vec<String> {
 }
 
 pub(crate) fn tool(name: &str) -> Command {
-    let path = std::env::var_os("LIVE_FFMPEG_DIR").map(|d| PathBuf::from(d).join(name)).unwrap_or_else(|| name.into());
+    let exe = format!("{name}.exe");
+    let path = std::env::current_exe().ok()
+        .and_then(|app| app.parent().map(|dir| dir.join("ffmpeg").join(&exe)))
+        .filter(|path| path.is_file())
+        .or_else(|| std::env::var_os("LIVE_FFMPEG_DIR").map(|dir| PathBuf::from(dir).join(&exe)))
+        .unwrap_or_else(|| exe.into());
     let mut c = Command::new(path);
     c.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stderr(Stdio::null());
     c

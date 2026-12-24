@@ -23,7 +23,7 @@ pub(crate) const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersi
 pub enum Requirement {
     Required,
     Recommended,
-    Optional,
+    Automatic,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,8 +47,8 @@ impl Check {
 }
 
 /// Blocking (D3D11, filesystem): call off the UI thread.
-pub fn run_checks() -> Vec<Check> {
-    vec![check_windows(), check_gpu(), check_edge(), check_ffmpeg()]
+pub fn run_checks(dir: &Path) -> Vec<Check> {
+    vec![check_windows(), check_gpu(), check_edge(), check_ffmpeg(dir)]
 }
 
 /// All Required checks are Ok.
@@ -169,14 +169,8 @@ fn check_edge() -> Check {
     Check::new("Microsoft Edge", Requirement::Recommended, found, "Para fuentes web: widgets de Streamlabs, Discord StreamKit.".into())
 }
 
-fn check_ffmpeg() -> Check {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = std::env::var_os("LIVE_FFMPEG_DIR") {
-        dirs.push(dir.into());
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path));
-    }
-    let found = dirs.iter().any(|d| d.join("ffmpeg.exe").is_file() && d.join("ffprobe.exe").is_file());
-    Check::new("FFmpeg y ffprobe", Requirement::Optional, found, "Para video, cámara y playlist.".into())
+fn check_ffmpeg(dir: &Path) -> Check {
+    let found = crate::ffmpeg::available(dir);
+    Check::new("FFmpeg y ffprobe", Requirement::Automatic, found,
+        if found { "Disponibles para video y audio." } else { "Descarga durante la instalaci\u{f3}n (120 MB)." }.into())
 }

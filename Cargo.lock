@@ -3864,7 +3864,12 @@ dependencies = [
  "gpui-kit",
  "live-capture",
  "live-vcam",
+ "native-tls",
+ "sha2 0.10.9",
+ "tempfile",
+ "ureq",
  "windows 0.62.2",
+ "zip",
 ]
 
 [[package]]
