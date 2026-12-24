@@ -21,6 +21,9 @@ jobs:
         run: |
           $lib = & ./scripts/setup-sherpa-runtime.ps1
           "SHERPA_ONNX_LIB_DIR=$lib" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
       - run: cargo build --locked --workspace
       - run: cargo test --locked --workspace --no-fail-fast
 
@@ -41,6 +44,11 @@ jobs:
         run: |
           $lib = & ./scripts/setup-sherpa-runtime.ps1
           "SHERPA_ONNX_LIB_DIR=$lib" >> $env:GITHUB_ENV
+      # Only restores: a cache saved from a tag is of no use to the next one.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+          save-if: false
       - name: Verify the version and build the installer
         shell: pwsh
         env:
@@ -70,3 +78,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create $env:GITHUB_REF_NAME target/release/live-setup-windows-x64.exe --verify-tag --generate-notes --latest
+
+  # Compiles the release dependencies on main, where later tags can reuse them.
+  release-cache:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up the MSVC speech runtime
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $lib = & ./scripts/setup-sherpa-runtime.ps1
+          "SHERPA_ONNX_LIB_DIR=$lib" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+      - run: cargo build --locked --release -p live-app -p live-vcam
