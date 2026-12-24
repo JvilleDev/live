@@ -12,6 +12,21 @@ pub use preview::PreviewReader;
 #[cfg(windows)]
 pub use compositor::{Compositor, Layer, Wipe, Look};
 
+/// A rounded box that cuts the corners of a layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Round {
+    /// x, y, width and height of the box, as fractions of the layer's `dest`.
+    pub frame: [f32; 4],
+    /// Corner radius in target pixels; 0 cuts nothing.
+    pub radius: f32,
+}
+
+impl Default for Round {
+    fn default() -> Self {
+        Self { frame: [0.0, 0.0, 1.0, 1.0], radius: 0.0 }
+    }
+}
+
 /// Axis-aligned rectangle in canvas pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {

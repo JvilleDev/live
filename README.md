@@ -173,8 +173,9 @@ Every request is one connection, sends `Content-Length` and gets `Connection: cl
   applications (Discord, the game, web widgets) a mixer channel of their own. With Desktop on, those
   applications are also in the Desktop channel. Video and playlist sound goes to "Media"; it is
   streamed but not played on your speakers.
-- Preview: click to select, drag to move, handles to resize (Shift: free proportions, Alt: crop,
-  Ctrl: no snapping), arrows to nudge. Lock sources to protect them.
+- Preview: click to select, drag to move, handles to resize keeping the proportions (a side grows
+  around its middle; Shift: free proportions, Alt: crop, Ctrl: no snapping), arrows to nudge. The
+  Transform dialog's Crop section also rounds the corners. Lock sources to protect them.
 - Double-click a scene to rename it, or a source to open its properties; right-click a source (in
   the list or the preview) for its menu. As in OBS, Properties (the source itself: address, CSS,
   files, avatar pictures) and Transform (its place in the scene) are dialogs.

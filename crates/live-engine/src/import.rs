@@ -186,7 +186,7 @@ fn transform(item: &Value, name: &str, report: &mut ImportReport) -> Transform {
         y: number(item, &["pos", "y"], 0.0) as f32,
         scale_x: number(item, &["scale", "x"], 1.0) as f32,
         scale_y: number(item, &["scale", "y"], 1.0) as f32,
-        crop: Crop { left: crop("crop_left"), top: crop("crop_top"), right: crop("crop_right"), bottom: crop("crop_bottom") },
+        crop: Crop { left: crop("crop_left"), top: crop("crop_top"), right: crop("crop_right"), bottom: crop("crop_bottom"), radius: 0 },
         native_scale: true,
         ..Default::default()
     };

@@ -193,6 +193,8 @@ pub struct ItemPatch {
     pub crop_top: Option<u32>,
     pub crop_right: Option<u32>,
     pub crop_bottom: Option<u32>,
+    /// Radius of the rounded corners, in source pixels.
+    pub crop_radius: Option<u32>,
     /// Drop explicit position/size and fit the source to the canvas again.
     pub fit_to_canvas: Option<bool>,
 }
@@ -902,7 +904,7 @@ impl Studio {
             it.locked = v;
         }
         let c = &mut it.transform.crop;
-        for (to, from) in [(&mut c.left, p.crop_left), (&mut c.top, p.crop_top), (&mut c.right, p.crop_right), (&mut c.bottom, p.crop_bottom)] {
+        for (to, from) in [(&mut c.left, p.crop_left), (&mut c.top, p.crop_top), (&mut c.right, p.crop_right), (&mut c.bottom, p.crop_bottom), (&mut c.radius, p.crop_radius)] {
             if let Some(v) = from {
                 *to = v.min(16384);
             }

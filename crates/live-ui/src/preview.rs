@@ -1,5 +1,6 @@
 //! The preview picture, edited with the pointer as in OBS: click to select, drag to move, drag a
 //! handle to resize (Shift: free proportions, Alt: crop), Ctrl to stop snapping, arrows to nudge.
+//! Sides resize around the middle of the other axis.
 
 use crate::components::{Help as _, ACCENT, GREEN,MUTED, RAISED, muted_text, primary_button};
 use crate::panels::{LivePanel, SelectedItem, selected};
@@ -8,7 +9,7 @@ use gpui_kit::{
     px, rgb,
 };
 use live_engine::{
-    Grip, GripKeys, ItemPatch, PreviewFrame, drag, item_rect,
+    Grip, GripKeys, ItemPatch, PreviewFrame, drag, item_rect, pick,
     scene::{ItemId, SourceKind, Transform},
 };
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -29,6 +30,8 @@ pub(crate) struct Dragging {
     start: Transform,
     native: (u32, u32),
     moved: bool,
+    /// Selected instead of `item` if the button comes up without the pointer having moved.
+    click: ItemId,
 }
 
 /// Where the canvas is drawn inside the panel: origin and screen pixels per canvas pixel.
@@ -150,8 +153,7 @@ impl LivePanel {
         let (view, at) = (self.view(), self.local(e.position));
         let items = self.placed_items();
         let current = selected(cx).and_then(|id| items.iter().find(|i| i.0 == id));
-        // A handle of the selected item first, then the selected item itself (so it can be moved
-        // from under others), then whatever is on top.
+        // A handle of the selected item first, then what `pick` says of the items under the pointer.
         // A turned item has no handles: its size is changed in the Transform dialog.
         let handle = current.filter(|i| !i.2 && i.4.rotation == 0.0).and_then(|i| {
             let r = view.place(i.1);
@@ -159,16 +161,15 @@ impl LivePanel {
                 let (x, y) = grip_point(r, *g);
                 (x - at.0).abs() <= REACH && (y - at.1).abs() <= REACH
             })
-            .map(|g| (i, Grip { x: g.0, y: g.1 }))
+            .map(|g| (i, Grip { x: g.0, y: g.1 }, i.0))
         });
         let hit = handle.or_else(|| {
-            current
-                .filter(|i| !i.2 && on_item(view.place(i.1), &i.4, at))
-                .or_else(|| items.iter().rev().find(|i| !i.2 && on_item(view.place(i.1), &i.4, at)))
-                .map(|i| (i, Grip::MOVE))
+            let under: Vec<_> = items.iter().filter(|i| !i.2 && on_item(view.place(i.1), &i.4, at)).map(|i| (i.0, (i.1[2] * i.1[3]).abs())).collect();
+            let (held, click) = pick(&under, current.map(|i| i.0))?;
+            Some((items.iter().find(|i| i.0 == held)?, Grip::MOVE, click))
         });
-        cx.set_global(SelectedItem(hit.map(|(i, _)| i.0)));
-        self.dragging = hit.map(|(i, grip)| Dragging { item: i.0, grip, from: e.position, start: i.4, native: i.3, moved: false });
+        cx.set_global(SelectedItem(hit.map(|(i, _, _)| i.0)));
+        self.dragging = hit.map(|(i, grip, click)| Dragging { item: i.0, grip, from: e.position, start: i.4, native: i.3, moved: false, click });
         cx.notify();
     }
 
@@ -198,8 +199,12 @@ impl LivePanel {
     }
 
     fn release(&mut self, cx: &mut Context<Self>) {
-        if self.dragging.take().is_some_and(|d| d.moved) {
+        let Some(d) = self.dragging.take() else { return };
+        if d.moved {
             self.message = self.engine.save().err();
+            cx.notify();
+        } else if d.click != d.item {
+            cx.set_global(SelectedItem(Some(d.click)));
             cx.notify();
         }
     }
@@ -209,8 +214,9 @@ impl LivePanel {
         let (view, at) = (self.view(), self.local(e.position));
         let items = self.placed_items();
         let under = |i: &&(ItemId, [f32; 4], bool, (u32, u32), Transform)| on_item(view.place(i.1), &i.4, at);
-        // The picked one if the pointer is on it, otherwise the top one.
-        let hit = selected(cx).and_then(|id| items.iter().find(|i| i.0 == id)).filter(under).or_else(|| items.iter().rev().find(under)).map(|i| i.0);
+        // The same one a drag would take.
+        let below: Vec<_> = items.iter().filter(under).map(|i| (i.0, (i.1[2] * i.1[3]).abs())).collect();
+        let hit = pick(&below, selected(cx)).map(|(held, _)| held);
         if let Some(id) = hit {
             cx.set_global(SelectedItem(Some(id)));
             crate::menu::open(e.position, crate::menu::item_entries(&self.engine, id), cx);

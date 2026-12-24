@@ -1,4 +1,4 @@
-use crate::{Rect, RenderError};
+use crate::{Rect, RenderError, Round};
 use std::collections::HashMap;
 use windows::{
     Win32::Graphics::{
@@ -12,12 +12,13 @@ use windows::{
 };
 
 const HLSL: &str = r#"
-cbuffer C : register(b0) { float4 rect; float4 params; float4 src; float4 wipe; float4 tint; float4 key; float4 spin; float4 pivot; };   // rect: ndc x0,y0,w,h ; params: opacity, opaque, key smoothness, key on ; src: u0,v0,du,dv ; wipe: shape, progress, softness, invert
+cbuffer C : register(b0) { float4 rect; float4 params; float4 src; float4 wipe; float4 tint; float4 key; float4 spin; float4 pivot; float4 box0; float4 box1; };   // rect: ndc x0,y0,w,h ; params: opacity, opaque, key smoothness, key on ; src: u0,v0,du,dv ; wipe: shape, progress, softness, invert
 // tint: brightness, contrast, saturation ; key: r, g, b, similarity
-// spin: cos, sin, target width, target height ; pivot: the point turned around, as a fraction of rect
+// spin: cos, sin, target width, target height ; pivot: xy the point turned around, as a fraction of rect, zw the two corner radii in pixels
+// box0, box1: the rounded boxes, x, y, w, h as fractions of rect
 Texture2D tex : register(t0);
 SamplerState samp : register(s0);
-struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float2 at : TEXCOORD1; };
 VSOut vs(uint id : SV_VertexID) {
     float2 uv = float2(id & 1, id >> 1);
     VSOut o;
@@ -28,10 +29,19 @@ VSOut vs(uint id : SV_VertexID) {
     d = float2(d.x * spin.x - d.y * spin.y, d.x * spin.y + d.y * spin.x);
     o.pos = float4(about + d / pixels, 0, 1);
     o.uv = src.xy + uv * src.zw;
+    o.at = uv;
     return o;
 }
 float2 chroma(float3 v) {
     return float2(dot(v, float3(-0.1146, -0.3854, 0.5)), dot(v, float3(0.5, -0.4542, -0.0458)));
+}
+// How much of the pixel at `at` (a fraction of rect) is inside a box with rounded corners.
+float rounded(float2 at, float4 area, float radius) {
+    float2 size = abs(rect.zw * spin.zw * 0.5);
+    float2 halfSize = area.zw * size * 0.5;
+    float r = min(radius, min(halfSize.x, halfSize.y));
+    float2 d = abs((at - area.xy) * size - halfSize) - halfSize + r;
+    return saturate(0.5 - (length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r));
 }
 float4 ps(VSOut i) : SV_TARGET {
     float4 c = tex.Sample(samp, i.uv);
@@ -61,6 +71,8 @@ float4 ps(VSOut i) : SV_TARGET {
         float soft = max(wipe.z, 0.001);
         c.a *= saturate((wipe.y * (1.0 + soft) - at) / soft);
     }
+    if (pivot.z > 0.0) c.a *= rounded(i.at, box0, pivot.z);
+    if (pivot.w > 0.0) c.a *= rounded(i.at, box1, pivot.w);
     return c;
 }
 "#;
@@ -82,6 +94,8 @@ pub struct Layer<'a> {
     pub rotation: f32,
     /// The point of `dest` that stays put, as fractions of its size.
     pub origin: [f32; 2],
+    /// Rounded corners; a pixel has to be inside both boxes.
+    pub round: [Round; 2],
 }
 
 /// How a layer's colors are changed.
@@ -186,7 +200,7 @@ impl Compositor {
 
             let mut cbuf = None;
             device.CreateBuffer(
-                &D3D11_BUFFER_DESC { ByteWidth: 128, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() },
+                &D3D11_BUFFER_DESC { ByteWidth: 160, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() },
                 None,
                 Some(&mut cbuf),
             )?;
@@ -299,7 +313,8 @@ impl Compositor {
                     None => ([0.0; 4], 1.0, 0.0),
                 };
                 let (sin, cos) = l.rotation.to_radians().sin_cos();
-                let data: [f32; 32] = [
+                let [a, b] = l.round;
+                let data: [f32; 40] = [
                     r.x / cw * 2.0 - 1.0,
                     1.0 - r.y / ch * 2.0,
                     r.w / cw * 2.0,
@@ -330,8 +345,16 @@ impl Compositor {
                     ch,
                     l.origin[0],
                     l.origin[1],
-                    0.0,
-                    0.0,
+                    a.radius,
+                    b.radius,
+                    a.frame[0],
+                    a.frame[1],
+                    a.frame[2],
+                    a.frame[3],
+                    b.frame[0],
+                    b.frame[1],
+                    b.frame[2],
+                    b.frame[3],
                 ];
                 self.ctx.UpdateSubresource(&self.cbuf, 0, None, data.as_ptr() as *const _, 0, 0);
                 self.ctx.PSSetShaderResources(0, Some(&[Some(srv)]));

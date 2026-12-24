@@ -41,16 +41,16 @@ pub fn edit_transition(name: String, cx: &mut App) {
     open(Which::Transition(Some(name), kind), cx);
 }
 
-const SHORT: [&str; 9] = ["X", "Y", "W", "H", "L", "R", "T", "B", "\u{00b0}"];
+const SHORT: [&str; 10] = ["X", "Y", "W", "H", "L", "R", "T", "B", "px", "\u{00b0}"];
 
 pub struct Dialogs {
     engine: Arc<Engine>,
     /// What the dialog is about; it stays while the dialog fades out.
     open: Option<Which>,
     motion: Motion,
-    /// X, Y, width, height, the four crops and the rotation, and what they were last filled with.
+    /// X, Y, width, height, the four crops, the corner radius and the rotation, and what they were last filled with.
     fields: Vec<(Entity<InputState>, Subscription)>,
-    filled: Option<[i32; 9]>,
+    filled: Option<[i32; 10]>,
     /// The settings being edited.
     effect: Effect,
     name: Option<Entity<InputState>>,
@@ -96,12 +96,12 @@ impl Dialogs {
         if !value.is_finite() || value.round() as i32 == shown[field] || ((2..4).contains(&field) && value < 1.0) {
             return;
         }
-        let result = if field == 8 {
+        let result = if field == 9 {
             self.engine.edit(|s| s.update_item(id, &ItemPatch { rotation: Some(value), ..Default::default() }))
         } else if field >= 4 {
             let v = Some(value.max(0.0) as u32);
             let mut patch = ItemPatch::default();
-            *[&mut patch.crop_left, &mut patch.crop_right, &mut patch.crop_top, &mut patch.crop_bottom][field - 4] = v;
+            *[&mut patch.crop_left, &mut patch.crop_right, &mut patch.crop_top, &mut patch.crop_bottom, &mut patch.crop_radius][field - 4] = v;
             self.engine.edit(|s| s.update_item(id, &patch))
         } else {
             let Some((native, [x, y, w, h])) = self.measured(id) else { return };
@@ -142,7 +142,7 @@ impl Dialogs {
             return div().text_color(rgb(MUTED)).child("This source has no picture to place right now.");
         };
         let r = rect.map(|v| v.round() as i32);
-        let now = [r[0], r[1], r[2], r[3], c.left as i32, c.right as i32, c.top as i32, c.bottom as i32, turned.round() as i32];
+        let now = [r[0], r[1], r[2], r[3], c.left as i32, c.right as i32, c.top as i32, c.bottom as i32, c.radius as i32, turned.round() as i32];
         if self.filled != Some(now) {
             self.filled = Some(now);
             for ((input, _), value) in self.fields.iter().zip(now) {
@@ -151,8 +151,8 @@ impl Dialogs {
         }
         let boxed = |at: usize| div().flex_1().min_w(px(0.)).flex().items_center().gap(px(6.)).child(components::note(SHORT[at])).children(self.fields.get(at).map(|(input, _)| div().flex_1().child(Input::new(input))));
         let pair = |a: usize, b: usize| div().flex().gap(px(8.)).child(boxed(a)).child(boxed(b));
-        let place = components::section("Place").child(components::row("Position", pair(0, 1))).child(components::row("Size", pair(2, 3))).child(components::row("Rotation", div().flex().child(boxed(8))));
-        let cropped = components::section("Crop").child(components::row("Sides", pair(4, 5))).child(components::row("Top, bottom", pair(6, 7)));
+        let place = components::section("Place").child(components::row("Position", pair(0, 1))).child(components::row("Size", pair(2, 3))).child(components::row("Rotation", div().flex().child(boxed(9))));
+        let cropped = components::section("Crop").child(components::row("Sides", pair(4, 5))).child(components::row("Top, bottom", pair(6, 7))).child(components::row("Corner radius", div().flex().child(boxed(8))));
         let act = |this: &mut Self, f: &dyn Fn(&Arc<Engine>) -> Result<(), String>, cx: &mut Context<Self>| {
             this.error = f(&this.engine).err();
             this.filled = None;

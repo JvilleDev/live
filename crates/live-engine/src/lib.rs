@@ -53,7 +53,7 @@ mod sysmetrics;
 
 pub use engine::{Engine, TRANSITION_RUNNING};
 pub use live_core::{EncoderChoice, Metric};
-pub use gesture::{Grip, Modifiers as GripKeys, drag, item_rect};
+pub use gesture::{Grip, Modifiers as GripKeys, drag, item_rect, pick};
 pub use import::ImportReport;
 pub use obs::{ObsEntry, ObsLibrary, discover_obs};
 pub use live_stream::ChatMessage;

@@ -10,7 +10,7 @@ use crate::{
     transitions::{self, Effect},
 };
 use live_capture::D3dContext;
-use live_renderer::{Compositor, Layer, Look, Rect, RenderError, Wipe};
+use live_renderer::{Compositor, Layer, Look, Rect, RenderError, Round, Wipe};
 use live_scene::{FilterKind, SceneCollection, SceneId, Source, SourceId, SourceKind, Transform};
 use std::time::{Duration, Instant};
 use windows::{
@@ -63,10 +63,11 @@ impl Picture {
         let (sx, sy) = (target.0 as f32 / canvas.0 as f32, target.1 as f32 / canvas.1 as f32);
         let layer = |d: &'_ Draw| {
             let r = d.placed.rect;
-            (Rect { x: r.x * sx, y: r.y * sy, w: r.w * sx, h: r.h * sy }, d.placed.opacity, d.placed.uv, d.opaque, d.placed.rotation, d.placed.origin)
+            let round = d.placed.round.map(|r| Round { radius: r.radius * sx.min(sy), ..r });
+            (Rect { x: r.x * sx, y: r.y * sy, w: r.w * sx, h: r.h * sy }, d.placed.opacity, d.placed.uv, d.opaque, d.placed.rotation, d.placed.origin, round)
         };
-        fn build<'a>(d: &'a Draw, (dest, opacity, uv, opaque, rotation, origin): (Rect, f32, [f32; 4], bool, f32, [f32; 2])) -> Layer<'a> {
-            Layer { texture: &d.tex, dest, opacity, uv, opaque, wipe: d.wipe, look: d.look, rotation, origin }
+        fn build<'a>(d: &'a Draw, (dest, opacity, uv, opaque, rotation, origin, round): (Rect, f32, [f32; 4], bool, f32, [f32; 2], [Round; 2])) -> Layer<'a> {
+            Layer { texture: &d.tex, dest, opacity, uv, opaque, wipe: d.wipe, look: d.look, rotation, origin, round }
         }
         let mut out: Vec<Layer> = self.draws.iter().map(|d| build(d, layer(d))).collect();
         out.extend(self.top.iter().map(|d| build(d, layer(d))));
@@ -406,7 +407,7 @@ impl Stage {
             unsafe { d3d.context.UpdateSubresource(tex, 0, None, px.as_ptr() as *const _, w * 4, 0) };
         }
         let rect = Rect { x: 0.0, y: 0.0, w: canvas.0 as f32, h: canvas.1 as f32 };
-        Ok(Some(Draw { tex: tex.clone(), placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: 1.0, rotation: 0.0, origin: [0.0; 2] }, opaque: false, wipe: None, look: Look::default() }))
+        Ok(Some(Draw { tex: tex.clone(), placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: 1.0, rotation: 0.0, origin: [0.0; 2], round: Default::default() }, opaque: false, wipe: None, look: Look::default() }))
     }
 
     pub fn picture(&mut self, d3d: &D3dContext, comp: &mut Compositor, c: &SceneCollection, sources: &Sources, canvas: (u32, u32), top: Option<SceneId>) -> Result<Picture, RenderError> {
@@ -439,7 +440,7 @@ impl Stage {
             };
             let rect = Rect { x: part.offset.0 * w, y: part.offset.1 * h, w, h };
             let wipe = part.wipe.map(|(shape, softness, invert)| Wipe { shape, progress: t, softness, invert });
-            draws.push(Draw { tex, placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: part.opacity, rotation: 0.0, origin: [0.0; 2] }, opaque: true, wipe, look: Look::default() });
+            draws.push(Draw { tex, placed: Placed { rect, uv: [0.0, 0.0, 1.0, 1.0], opacity: part.opacity, rotation: 0.0, origin: [0.0; 2], round: Default::default() }, opaque: true, wipe, look: Look::default() });
         }
         Ok(Picture { draws, top })
     }

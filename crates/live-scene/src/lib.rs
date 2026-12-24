@@ -436,11 +436,14 @@ pub struct Crop {
     pub top: u32,
     pub right: u32,
     pub bottom: u32,
+    /// Radius of the rounded corners of what is left, in source pixels; 0 is square.
+    #[serde(default)]
+    pub radius: u32,
 }
 
 impl Default for Crop {
     fn default() -> Self {
-        Self { left: 0, top: 0, right: 0, bottom: 0 }
+        Self { left: 0, top: 0, right: 0, bottom: 0, radius: 0 }
     }
 }
 

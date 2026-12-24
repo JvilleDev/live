@@ -16,10 +16,19 @@ impl Grip {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Modifiers {
-    /// Resize a corner without keeping the proportions.
+    /// Resize without keeping the proportions.
     pub free: bool,
     /// Dragging an edge cuts the picture instead of scaling it.
     pub crop: bool,
+}
+
+/// What a press takes hold of and what a click without movement selects, given the items under the
+/// pointer (bottom first, with their areas) and the selected one. The top item wins, except that a
+/// smaller selected item can still be dragged from under a larger one, which a click then selects.
+pub fn pick<T: Copy + PartialEq>(under: &[(T, f32)], selected: Option<T>) -> Option<(T, T)> {
+    let &(top, top_area) = under.last()?;
+    let held = under.iter().find(|i| Some(i.0) == selected && i.1 < top_area).map_or(top, |i| i.0);
+    Some((held, top))
 }
 
 /// Where an item is drawn, `[x, y, width, height]`.
@@ -90,12 +99,20 @@ pub fn drag(canvas: (u32, u32), native: (u32, u32), start: &Transform, grip: Gri
             let (v, moved) = cut(c.bottom, y + h - bottom, sy, shown_h);
             (t.crop.bottom, bottom) = (v, y + h - moved);
         }
-    } else if grip.x != 0 && grip.y != 0 && !keys.free {
-        // Keep the proportions, following whichever side changed more; the other corner stays.
+    } else if !keys.free {
+        // Keep the proportions.
         let (fx, fy) = ((right - left) / w, (bottom - top) / h);
-        let f = if (fx - 1.0).abs() > (fy - 1.0).abs() { fx } else { fy };
-        if grip.x == -1 { left = right - w * f } else { right = left + w * f }
-        if grip.y == -1 { top = bottom - h * f } else { bottom = top + h * f }
+        if grip.x != 0 && grip.y != 0 {
+            // A corner follows whichever side changed more; the other corner stays.
+            let f = if (fx - 1.0).abs() > (fy - 1.0).abs() { fx } else { fy };
+            if grip.x == -1 { left = right - w * f } else { right = left + w * f }
+            if grip.y == -1 { top = bottom - h * f } else { bottom = top + h * f }
+        } else if grip.x != 0 {
+            // A side grows the other axis equally both ways; the opposite side stays.
+            (top, bottom) = (y + h * (1.0 - fx) / 2.0, y + h * (1.0 + fx) / 2.0);
+        } else {
+            (left, right) = (x + w * (1.0 - fy) / 2.0, x + w * (1.0 + fy) / 2.0);
+        }
     }
     let (nw, nh) = (right - left, bottom - top);
     t.x = left.round();
@@ -155,10 +172,32 @@ mod tests {
     }
 
     #[test]
+    fn edges_scale_around_the_middle_of_the_other_axis() {
+        let free = Modifiers { free: true, crop: false };
+        let top = Grip { x: 0, y: -1 };
+        let t = drag(C, (400, 200), &boxed(), top, (0.0, -100.0), Modifiers::default(), 0.0);
+        assert_eq!(rect(&t, (400, 200)), [0.0, 0.0, 600.0, 300.0]);
+        let t = drag(C, (400, 200), &boxed(), top, (0.0, -100.0), free, 0.0);
+        assert_eq!(rect(&t, (400, 200)), [100.0, 0.0, 400.0, 300.0]);
+        let t = drag(C, (400, 200), &boxed(), Grip { x: 1, y: 0 }, (-200.0, 0.0), Modifiers::default(), 0.0);
+        assert_eq!(rect(&t, (400, 200)), [100.0, 150.0, 200.0, 100.0]);
+    }
+
+    #[test]
+    fn a_press_takes_the_top_item_unless_a_smaller_selected_one_is_under_it() {
+        // Big selected background under a small widget: the widget.
+        assert_eq!(pick(&[(1, 100.0), (2, 10.0)], Some(1)), Some((2, 2)));
+        // Small selected item under a big overlay: dragged as it is, clicked gives the overlay.
+        assert_eq!(pick(&[(1, 10.0), (2, 100.0)], Some(1)), Some((1, 2)));
+        assert_eq!(pick(&[(1, 10.0), (2, 100.0)], None), Some((2, 2)));
+        assert_eq!(pick::<u8>(&[], Some(1)), None);
+    }
+
+    #[test]
     fn scaled_items_stay_scaled_and_crop_cuts_pixels() {
         let start = Transform { x: 100.0, y: 100.0, scale_x: 0.5, scale_y: 0.5, native_scale: true, ..Default::default() };
         let t = drag(C, (800, 400), &start, Grip { x: 1, y: 0 }, (200.0, 0.0), Modifiers::default(), 0.0);
-        assert_eq!((t.size, t.scale_x, t.scale_y), (None, 0.75, 0.5));
+        assert_eq!((t.size, t.scale_x, t.scale_y), (None, 0.75, 0.75));
         let keys = Modifiers { free: false, crop: true };
         let t = drag(C, (800, 400), &start, Grip { x: -1, y: 0 }, (50.0, 0.0), keys, 0.0);
         assert_eq!((t.crop.left, t.scale_x), (100, 0.5));
