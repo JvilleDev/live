@@ -124,6 +124,16 @@ pub(crate) fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
 }
 
 /// Full-width list row.
+pub(crate) fn disabled_when(content: Div, disabled: bool) -> Div {
+    if !disabled {
+        return content;
+    }
+    // Cover descendants as well: opacity alone would leave their mouse handlers active.
+    content.relative().opacity(0.42).child(
+        div().absolute().inset_0().occlude().cursor(gpui_kit::CursorStyle::OperationNotAllowed),
+    )
+}
+
 pub(crate) fn list_row(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     div()
         .id(id)

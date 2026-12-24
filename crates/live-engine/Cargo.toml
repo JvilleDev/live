@@ -25,6 +25,7 @@ image.workspace = true
 sherpa-onnx = "=2.0.4"
 # Kick and YouTube accounts; the same versions the other crates already build.
 native-tls = "0.2"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 sha2 = "0.10"
 ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
 

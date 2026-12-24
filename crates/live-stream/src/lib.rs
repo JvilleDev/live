@@ -10,7 +10,7 @@ mod publisher;
 mod record;
 pub mod rtmp;
 
-pub use chat::{ChatClient, ChatMessage};
+pub use chat::{ChatClient, ChatMessage, next_message_id};
 pub use publisher::{Publisher, PublisherConfig, PublisherStats};
 pub use record::{Recorder, RecorderStats};
 

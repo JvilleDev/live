@@ -15,6 +15,7 @@ use live_capture::{D3dContext, enumerate_windows};
 use live_core::{Metric, VideoOutputConfig};
 use live_encoder::{EncodeError, EncoderSettings, VideoEncoder, aac::audio_specific_config};
 use live_renderer::{Compositor, PreviewReader};
+use crate::stream_log::{Sample, StreamReport, Tracker};
 use live_stream::{ChatClient, Publisher, PublisherConfig, PublisherStats};
 use live_twitch::{Login, Twitch};
 use std::sync::{
@@ -95,12 +96,29 @@ impl History {
     }
 }
 
+// Scene selection changes no sources or history. Stage the document on a
+// worker and never replace a newer edit with an earlier selection.
+fn save_selection(studio: &Mutex<Studio>) -> Result<(), String> {
+    let copy = studio.lock().unwrap().clone();
+    let (tmp, path) = copy.stage_save("studio.selection.tmp")?;
+    let current = studio.lock().unwrap();
+    if current.revision == copy.revision {
+        std::fs::rename(tmp, path).map_err(|e| e.to_string())
+    } else {
+        drop(current);
+        let _ = std::fs::remove_file(tmp);
+        Ok(())
+    }
+}
+
 pub struct Engine {
+    save_scene: Option<std::sync::mpsc::SyncSender<()>>,
+    scene_writer: Option<std::thread::JoinHandle<()>>,
     history: Mutex<History>,
     hotkey_failures: Mutex<Vec<String>>,
     studio: Arc<Mutex<Studio>>,
     twitch: Arc<Twitch>,
-    accounts: crate::platforms::Accounts,
+    accounts: Arc<crate::platforms::Accounts>,
     discord: Arc<live_discord::Discord>,
     tx: Sender<Command>,
     feed: Arc<Feed>,
@@ -121,12 +139,21 @@ impl Engine {
         let dc2 = discord.clone();
         let feed = Arc::new(Feed::default());
         let fd2 = feed.clone();
+        let accounts = Arc::new(crate::platforms::Accounts::start());
+        let ac2 = accounts.clone();
         let thread = std::thread::Builder::new()
             .name("live-engine".into())
-            .spawn(move || run(rx, s2, st2, tw2, dc2, fd2))
+            .spawn(move || run(rx, s2, st2, tw2, dc2, fd2, ac2))
             .expect("spawn engine thread");
-        let accounts = crate::platforms::Accounts::start();
-        Self { history: Mutex::default(), hotkey_failures: Mutex::default(), studio, twitch, accounts, discord, tx, feed, snap, thread: Some(thread) }
+        let (save_scene, requests) = std::sync::mpsc::sync_channel(1);
+        let (document, status) = (studio.clone(), snap.clone());
+        let scene_writer = std::thread::Builder::new().name("live-scene-save".into()).spawn(move || {
+            while requests.recv().is_ok() {
+                let error = save_selection(&document).err();
+                status.lock().unwrap().scene_save_error = error;
+            }
+        }).expect("spawn scene writer");
+        Self { save_scene: Some(save_scene), scene_writer: Some(scene_writer), history: Mutex::default(), hotkey_failures: Mutex::default(), studio, twitch, accounts, discord, tx, feed, snap, thread: Some(thread) }
     }
 
     /// The connection to the Discord app on this PC.
@@ -134,7 +161,7 @@ impl Engine {
         &self.discord
     }
 
-    /// The Kick and YouTube accounts.
+    /// The Kick, YouTube and Restream accounts.
     pub fn accounts(&self) -> &crate::platforms::Accounts {
         &self.accounts
     }
@@ -147,7 +174,7 @@ impl Engine {
     /// Whether there is anywhere to stream to.
     pub fn has_destination(&self) -> bool {
         let studio = self.studio.lock().unwrap();
-        (!studio.twitch_off && matches!(self.twitch.state().login, Login::SignedIn(_))) || studio.destinations.iter().any(|d| d.enabled)
+        (!studio.twitch_off && matches!(self.twitch.state().login, Login::SignedIn(_))) || studio.available_destinations().any(|d| d.enabled)
     }
 
     /// Where to publish: Twitch's ingest for the signed-in account and every destination that is
@@ -159,7 +186,7 @@ impl Engine {
             let key = self.twitch.stream_key().map_err(|e| format!("Twitch: {e}"))?;
             targets.push(Target { name: "Twitch".into(), url: format!("{}/{key}", crate::secrets::TWITCH_INGEST) });
         }
-        for d in studio.destinations.iter().filter(|d| d.enabled) {
+        for d in studio.available_destinations().filter(|d| d.enabled) {
             let key = crate::secrets::load_destination_key(d.id).ok_or_else(|| format!("{}: save its stream key first", d.name))?;
             let url = d.publish_url(&key).map_err(|e| format!("{}: {e}", d.name))?;
             targets.push(Target { name: d.name.clone(), url });
@@ -173,6 +200,29 @@ impl Engine {
     /// A copy of the current document (scenes, sources, settings).
     pub fn studio(&self) -> Studio {
         self.studio.lock().unwrap().clone()
+    }
+
+    /// Reject clicks during a transition, including ones before the next UI refresh.
+    pub fn select_scene(&self, id: live_scene::SceneId) -> Result<bool, String> {
+        let mut studio = self.studio.lock().unwrap();
+        if studio.transitioning {
+            return Ok(false);
+        }
+        if studio.active_scene == id {
+            return Ok(true);
+        }
+        studio.set_active(id)?;
+        if studio.program.is_none() {
+            studio.transitioning = true;
+        }
+        studio.revision += 1;
+        // A full channel means a save of the latest state is already scheduled.
+        if let Some(writer) = &self.save_scene {
+            if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = writer.try_send(()) {
+                return Err("Could not save the selected scene.".into());
+            }
+        }
+        Ok(true)
     }
 
     /// Apply a validated change to the document and persist it. Nothing changes if `f` fails.
@@ -271,6 +321,10 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.save_scene.take();
+        if let Some(writer) = self.scene_writer.take() {
+            let _ = writer.join();
+        }
         let _ = self.tx.send(Command::Shutdown);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -282,7 +336,7 @@ fn db(x: f32) -> Metric<f32> {
     Metric::Value((20.0 * x.max(1e-5).log10()).max(-96.0))
 }
 
-fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Studio>>, twitch: Arc<Twitch>, discord: Arc<live_discord::Discord>, feed: Arc<Feed>) {
+fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Studio>>, twitch: Arc<Twitch>, discord: Arc<live_discord::Discord>, feed: Arc<Feed>, accounts: Arc<crate::platforms::Accounts>) {
     let mut cfg: VideoOutputConfig = studio.lock().unwrap().video.clone();
     let d3d = match D3dContext::new_preferring_nvidia() {
         Ok(d) => Arc::new(d),
@@ -307,17 +361,19 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
     let mut remote_edit: Option<PreviewReader> = None;
     let (mut remote_due, mut remote_seq) = (Instant::now(), 0u64);
     let codecs: Vec<String> = Vec::new();
+    let windows = list_windows();
     {
         let mut s = snap.lock().unwrap();
         s.gpu_name = Some(d3d.gpu.name.clone());
         s.encoder_codecs = codecs;
-        s.windows = list_windows();
+        s.windows = windows;
     }
 
     let slot: SessionSlot = Arc::new(Mutex::new(None));
+    let record_slot: SessionSlot = Arc::new(Mutex::new(None));
     let stop_audio = Arc::new(AtomicBool::new(false));
     let audio = Arc::new(AudioShared::default());
-    let audio_thread = audio::start(audio.clone(), slot.clone(), stop_audio.clone());
+    let audio_thread = audio::start(audio.clone(), [slot.clone(), record_slot.clone()], stop_audio.clone());
 
     let mut sources = Sources::new(crate::studio::config_dir().unwrap_or_else(std::env::temp_dir).join("browser"), audio.clone());
     // `draft` is the document being edited, `doc` the same as the stream shows it.
@@ -332,11 +388,15 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
     let mut chat: Option<ChatClient> = None;
     let mut chat_seen = u64::MAX;
     let mut chat_lines = Arc::new(Vec::new());
+    let social = crate::social_chat::SocialChat::start(accounts);
+    let mut social_seen = u64::MAX;
+    let mut twitch_lines = Vec::new();
     let mut responder = Responder::default();
     let mut shots = Vec::new();
     let mut alerts_seen = 0u64;
     let mut account: Option<String> = None;
     let mut enc: Option<VideoEncoder> = None;
+    let mut record_enc: Option<VideoEncoder> = None;
     let mut camera: Option<Camera> = None;
     let mut camera_error: Option<String> = None;
     // Destinations still connecting, and the ones that could not.
@@ -348,8 +408,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
     let mut sampler = ProcSampler::new();
     let mut metrics = Metrics::default();
     // The stream going on, and the last one that ended.
-    let mut streaming: Option<StreamSummary> = None;
-    let mut last_stream: Option<StreamSummary> = None;
+    let mut streaming: Option<Tracker> = None;
+    let mut last_stream: Option<StreamReport> = None;
     let mut last_ptrs: Vec<usize> = Vec::new();
     let mut preview_seq = 0u64;
     // The items as last drawn for the preview, whose pixels are read back one picture later.
@@ -413,17 +473,29 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 Command::Countdown { source, action } => sources.control_countdown(source, action),
                 Command::Media { source, action } => sources.control_media(source, action),
                 Command::StartRecording => {
-                    let recording = slot.lock().unwrap().as_ref().is_some_and(|o| o.recording().is_some());
+                    let recording = record_enc.is_some() || slot.lock().unwrap().as_ref().is_some_and(|o| o.recording().is_some());
                     if !recording {
-                        record_error = ensure_encoder(&mut enc, &d3d, &cfg, &snap)
-                            .and_then(|_| Output::get_or_create(&slot, cfg.fps).start_recording(&doc.record_dir, (cfg.output_width, cfg.output_height), audio_specific_config(SAMPLE_RATE, 2)))
+                        let separate = cfg.separate_recording();
+                        let (target, encoder, video) = match &separate {
+                            Some(video) => (&record_slot, &mut record_enc, video),
+                            None => (&slot, &mut enc, &cfg),
+                        };
+                        let size = (video.output_width, video.output_height);
+                        record_error = ensure_encoder(encoder, &d3d, video, &snap)
+                            .and_then(|_| Output::get_or_create(target, video.fps).start_recording(&doc.record_dir, size, audio_specific_config(SAMPLE_RATE, 2)))
                             .err();
                         if record_error.is_some() {
-                            output::stop_recording(&slot, &mut enc, &mut conversions);
+                            output::stop_recording(target, encoder, &mut conversions);
                         }
                     }
                 }
-                Command::StopRecording => output::stop_recording(&slot, &mut enc, &mut conversions),
+                Command::StopRecording => {
+                    if record_enc.is_some() {
+                        output::stop_recording(&record_slot, &mut record_enc, &mut conversions);
+                    } else {
+                        output::stop_recording(&slot, &mut enc, &mut conversions);
+                    }
+                }
                 Command::StartVirtualCamera => {
                     if camera.is_none() {
                         match Camera::start() {
@@ -474,11 +546,16 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 output::release_encoder(&slot, &mut enc);
             }
         }
-        if let Some(e) = slot.lock().unwrap().as_ref().and_then(|o| o.record_failure()) {
-            record_error = Some(e);
-            output::stop_recording(&slot, &mut enc, &mut conversions);
+        for (target, encoder) in [(&slot, &mut enc), (&record_slot, &mut record_enc)] {
+            let failure = target.lock().unwrap().as_ref().and_then(|o| o.record_failure());
+            if let Some(e) = failure {
+                record_error = Some(e);
+                output::stop_recording(target, encoder, &mut conversions);
+            }
         }
-        let session = slot.lock().unwrap().clone();
+        let primary = slot.lock().unwrap().clone();
+        let independent = record_slot.lock().unwrap().clone();
+        let session = primary.as_ref().or(independent.as_ref());
 
         // ---- document
         {
@@ -549,10 +626,11 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             if draft.program.is_some() {
                 stage::wanted_still(&draft.collection, draft.active_scene, draft.overlay_scene, &mut wanted);
             }
-            let videos: Vec<&str> = draft.program.iter().flat_map(|_| draft.collection.sources.values()).filter_map(|s| match &s.kind {
+            // Preload a bounded set of first frames in both modes, one at a time.
+            let videos: Vec<&str> = draft.collection.sources.values().filter_map(|s| match &s.kind {
                 live_scene::SourceKind::Video { path, .. } => Some(path.as_str()),
                 _ => None,
-            }).collect();
+            }).take(if draft.program.is_some() { usize::MAX } else { 8 }).collect();
             sources.read_posters(&d3d, &videos);
             live_capture::set_capture_rate(cfg.fps);
             sources.set_video_limit(crate::video::Limit { width: canvas.0, height: canvas.1, fps: cfg.fps });
@@ -564,20 +642,27 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
         if chat.as_ref().map(|c| c.channel.as_str()) != (!doc.twitch_channel.is_empty()).then_some(doc.twitch_channel.as_str()) {
             chat = (!doc.twitch_channel.is_empty()).then(|| ChatClient::start(&doc.twitch_channel));
             chat_seen = u64::MAX;
-            chat_lines = Arc::default();
-            sources.set_chat(&[]);
+            twitch_lines = Vec::new();
+            social_seen = u64::MAX;
         }
         if let Some(c) = &chat {
             if c.revision() != chat_seen {
                 chat_seen = c.revision();
-                chat_lines = Arc::new(c.messages());
-                sources.set_chat(&chat_lines);
+                twitch_lines = c.messages();
+                social_seen = u64::MAX;
                 // Only in the connected account's own chat: that is where it writes.
                 let own = account.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&c.channel));
-                for reply in responder.replies(&doc.chat_commands, &chat_lines, own, Instant::now()) {
+                for reply in responder.replies(&doc.chat_commands, &twitch_lines, own, Instant::now()) {
                     twitch.send_chat(&reply);
                 }
             }
+        }
+        // ---- every chat together, in order of arrival
+        let social_revision = social.revision();
+        if social_revision != social_seen {
+            social_seen = social_revision;
+            chat_lines = Arc::new(crate::social_chat::merge(&twitch_lines, social.messages()));
+            sources.set_chat(&chat_lines);
         }
         let mic_db = audio.mic_peak().map(|p| 20.0 * p.max(1e-5).log10());
         // ---- Twitch account: new alerts, and its own chat after signing in
@@ -660,10 +745,16 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             }
         }
 
-        // encode path (only while streaming or recording)
-        let mut encoder_failure = None;
-        if let (Some(s), Some(e)) = (&session, enc.as_mut()) {
-            let layers = picture.layers(canvas, (cfg.output_width, cfg.output_height));
+        // Matching outputs share one session and packet fan-out. Only a custom
+        // recording with different settings has its own video session.
+        let custom = cfg.separate_recording();
+        for (target, encoder, current, video, count_frames) in [
+            (&slot, &mut enc, &primary, &cfg, true),
+            (&record_slot, &mut record_enc, &independent, custom.as_ref().unwrap_or(&cfg), primary.is_none()),
+        ] {
+            let (Some(s), Some(e)) = (current, encoder.as_mut()) else { continue };
+            let mut encoder_failure = None;
+            let layers = picture.layers(canvas, (video.output_width, video.output_height));
             // Constant frame rate: after a stall the picture is repeated until the frame count
             // matches the clock again, otherwise video would drift behind audio.
             for _ in 0..4 {
@@ -703,24 +794,22 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 }
                 enc_ms_acc.0 += t.elapsed().as_secs_f64() * 1000.0;
                 enc_ms_acc.1 += 1;
-                win_out += 1;
+                if count_frames { win_out += 1; }
                 if !s.behind() {
                     break;
                 }
             }
-        }
-
-        // An encoder that stopped would leave the outputs running without picture: end them.
-        if let Some(error) = encoder_failure {
-            tracing::error!("{error}");
-            if session.as_ref().is_some_and(|s| s.is_streaming()) {
-                stream_error = Some(error.clone());
-                pending.clear();
+            if let Some(error) = encoder_failure {
+                tracing::error!("{error}");
+                if s.is_streaming() {
+                    stream_error = Some(error.clone());
+                    pending.clear();
+                }
+                if s.recording().is_some() {
+                    record_error = Some(error);
+                }
+                output::shutdown(target, encoder, &mut conversions);
             }
-            if session.as_ref().is_some_and(|s| s.recording().is_some()) {
-                record_error = Some(error);
-            }
-            output::shutdown(&slot, &mut enc, &mut conversions);
         }
 
         if let Some(camera) = &mut camera {
@@ -827,7 +916,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 metrics.output_fps = if session.is_some() { Metric::Value((win_out as f64 / el) as f32) } else { Metric::Unavailable };
                 metrics.preview_fps = Metric::Value((win_prev as f64 / el) as f32);
                 metrics.encode_cpu_ms = if enc_ms_acc.1 > 0 { Metric::Value((enc_ms_acc.0 / enc_ms_acc.1 as f64) as f32) } else { Metric::Unavailable };
-                let streams = session.as_ref().map(|s| s.stream_stats()).unwrap_or_default();
+                let streams = session.map(|s| s.stream_stats()).unwrap_or_default();
                 metrics.output_kbps = if streams.is_empty() {
                     win_bytes0 = 0;
                     Metric::Unavailable
@@ -839,7 +928,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 };
                 metrics.cpu_pct = sampler.cpu_pct().map(Metric::Value).unwrap_or(Metric::Unavailable);
                 // An output that cannot keep its frame rate leaves a trace of where the time went.
-                if let Some(s) = session.as_ref().filter(|_| render_fps < cfg.fps as f64 * 0.9) {
+                if let Some(s) = session.filter(|_| render_fps < cfg.fps as f64 * 0.9) {
                     tracing::warn!(render_fps, target_fps = cfg.fps, encode_ms = ?metrics.encode_cpu_ms, gpu_ms = ?comp.last_gpu_ms(), cpu_pct = ?metrics.cpu_pct, dropped_enc, recording = s.recording().is_some(), streaming = s.is_streaming(), "the output is running slow");
                 }
                 metrics.ram_mb = ProcSampler::working_set_mb().map(Metric::Value).unwrap_or(Metric::Unavailable);
@@ -848,7 +937,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             metrics.composition_gpu_ms = comp.last_gpu_ms().map(Metric::Value).unwrap_or(Metric::Unavailable);
             metrics.dropped_encoder = dropped_enc;
             metrics.av_drift_ms = if session.is_some() && audio.has_drift.load(Ordering::Relaxed) { Metric::Value(audio.drift_ms.load(Ordering::Relaxed) as f32) } else { Metric::Unavailable };
-            let streams = session.as_ref().map(|s| s.stream_stats()).unwrap_or_default();
+            let streams = session.map(|s| s.stream_stats()).unwrap_or_default();
             metrics.output_target_kbps = (!streams.is_empty()).then(|| (cfg.bitrate_kbps + audio::STREAM_AUDIO_KBPS) * streams.len() as u32);
             let total = |of: fn(&PublisherStats) -> &AtomicU64| streams.iter().map(|(stats, _)| of(stats).load(Ordering::Relaxed)).sum::<u64>();
             metrics.dropped_network_video = total(|s| &s.dropped_video);
@@ -883,19 +972,42 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 })
                 .collect();
             if streams.is_empty() {
-                last_stream = streaming.take().or(last_stream);
+                if let Some(report) = streaming.take().and_then(Tracker::finish) {
+                    crate::stream_log::keep(&report);
+                    last_stream = Some(report);
+                }
             } else {
-                streaming.get_or_insert_default().update(StreamSummary {
+                let account = twitch.state();
+                let tracker = streaming.get_or_insert_with(|| {
+                    let mut names = Vec::new();
+                    if !doc.twitch_off && matches!(account.login, Login::SignedIn(_)) {
+                        names.push("Twitch".to_string());
+                    }
+                    names.extend(doc.available_destinations().filter(|d| d.enabled).map(|d| d.name.clone()));
+                    Tracker::new(names, &chat_lines, &account.alerts)
+                });
+                let sample = Sample {
                     secs: streams.iter().map(|(_, since)| since.elapsed().as_secs()).max().unwrap_or(0),
-                    peak_viewers: twitch.state().channel.and_then(|c| c.viewers),
+                    viewers: account.channel.as_ref().and_then(|c| c.viewers),
                     dropped_encoder: dropped_enc,
                     dropped_network: metrics.dropped_network_video,
                     reconnects: metrics.reconnects,
-                });
+                    recording: independent.as_ref().or(session).and_then(|x| x.recording()).map(|r| r.path),
+                };
+                tracker.sample(sample, &chat_lines, &account.alerts);
             }
+            // Collect potentially blocking source and audio data before locking
+            // the snapshot shared by all UI panels.
+            let players = sources.players();
+            let status = sources.status();
+            let countdowns = sources.countdowns();
+            let camera_status = camera.as_ref().map(|c| c.status(audio.call_error()));
+            let recording = independent.as_ref().or(session).and_then(|x| x.recording());
+            let connections = session.map(|x| x.connections()).unwrap_or_default();
             let mut s = snap.lock().unwrap();
+            s.updated_at = Instant::now();
+            s.loading_scene = stage.loading();
             s.last_stream = last_stream.clone();
-            let connections = session.as_ref().map(|x| x.connections()).unwrap_or_default();
             s.stream = if connections.iter().any(|c| c.1) {
                 StreamState::Live
             } else if !pending.is_empty() || connections.iter().any(|c| c.2) {
@@ -915,26 +1027,32 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 .chain(pending.iter().map(|(name, _)| TargetStatus { name: name.clone(), state: StreamState::Connecting }))
                 .chain(failed.iter().map(|(name, e)| TargetStatus { name: name.clone(), state: StreamState::Error(e.clone()) }))
                 .collect();
-            s.encoder_name = enc.as_ref().map(|e| e.name().to_string());
+            s.encoder_name = enc.as_ref().or(record_enc.as_ref()).map(|e| e.name().to_string());
             s.uptime_secs = streams.iter().map(|(_, since)| since.elapsed().as_secs()).max();
-            s.recording = session.as_ref().and_then(|x| x.recording());
+            s.recording = recording;
             s.record_error = record_error.clone();
-            s.virtual_camera = camera.as_ref().map(|c| c.status(audio.call_error()));
+            s.virtual_camera = camera_status;
             s.virtual_camera_error = camera_error.clone();
             s.mic_db = audio.mic_peak().map(|p| 20.0 * p.max(1e-5).log10());
             s.talking_muted = audio.talking_muted.load(Ordering::Relaxed);
-            s.countdowns = sources.countdowns();
-            s.players = sources.players();
+            s.countdowns = countdowns;
+            s.players = players;
             s.chat_channel = chat.as_ref().map(|c| c.channel.clone());
             s.chat_connected = chat.as_ref().is_some_and(|c| c.connected());
+            s.chat_sources = social.sources();
             s.chat = chat_lines.clone();
-            s.sources = sources.status();
+            s.sources = status;
             s.audio = meters;
             s.metrics = metrics.clone();
         }
     }
 
+    // Closing the app ends the stream.
+    if let Some(report) = streaming.take().and_then(Tracker::finish) {
+        crate::stream_log::keep(&report);
+    }
     output::shutdown(&slot, &mut enc, &mut conversions);
+    output::shutdown(&record_slot, &mut record_enc, &mut conversions);
     // Closing the app waits for the MP4 of the last recording.
     for conversion in conversions {
         let _ = conversion.join();

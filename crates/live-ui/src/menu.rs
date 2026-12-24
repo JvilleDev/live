@@ -12,6 +12,7 @@ pub type Action = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub enum Entry {
     Item(SharedString, Action),
+    Custom(Rc<dyn Fn() -> Div>, Action),
     /// An item with a square of its color (RGB) before the label.
     Swatch(u32, SharedString, Action),
     /// Who or what the menu is about; not clickable.
@@ -327,12 +328,20 @@ impl Render for ContextMenu {
                     }
                     list.child(row)
                 }
-                Entry::Item(label, action) | Entry::Swatch(_, label, action) => {
+                Entry::Item(_, action) | Entry::Swatch(_, _, action) | Entry::Custom(_, action) => {
                     let action = action.clone();
-                    let swatch = match entry {
-                        Entry::Swatch(color, ..) => Some(div().w(px(12.)).h(px(12.)).mr(px(8.)).flex_shrink_0().rounded(px(3.)).bg(rgb(*color))),
-                        _ => None,
+                    let content = match entry {
+                        Entry::Custom(render, _) => render(),
+                        Entry::Item(label, _) | Entry::Swatch(_, label, _) => {
+                            let mut row = div().flex().items_center().min_w(px(0.));
+                            if let Entry::Swatch(color, ..) = entry {
+                                row = row.child(div().size(px(12.)).mr(px(8.)).flex_shrink_0().rounded(px(3.)).bg(rgb(*color)));
+                            }
+                            row.child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label.clone()))
+                        }
+                        _ => unreachable!(),
                     };
+                    let hover = if matches!(entry, Entry::Custom(..)) { 0x393b42 } else { 0xe5484d };
                     list.child(
                         div()
                             .id(("menu-entry", i))
@@ -342,9 +351,8 @@ impl Render for ContextMenu {
                             .flex()
                             .items_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0xe5484d)))
-                            .children(swatch)
-                            .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label.clone()))
+                            .hover(move |s| s.bg(rgb(hover)))
+                            .child(content)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.closing {
                                     return;

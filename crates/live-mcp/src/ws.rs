@@ -266,7 +266,7 @@ fn chat_message(connected: bool, can_moderate: bool, can_send: bool, lines: &[Ch
         .map(|m| {
             json!({
                 "id": m.id.to_string(), "author": m.user, "color": m.color.map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")), "text": m.text,
-                "user_id": m.user_id, "message_id": m.message_id, "moderator": m.moderator, "vip": m.vip, "broadcaster": m.broadcaster,
+                "user_id": m.user_id, "message_id": m.message_id, "moderator": m.moderator, "vip": m.vip, "broadcaster": m.broadcaster, "platform": m.source,
             })
         })
         .collect();

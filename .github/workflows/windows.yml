@@ -43,8 +43,15 @@ jobs:
           "SHERPA_ONNX_LIB_DIR=$lib" >> $env:GITHUB_ENV
       - name: Verify the version and build the installer
         shell: pwsh
+        env:
+          LIVE_RESTREAM_CLIENT_ID: ${{ secrets.LIVE_RESTREAM_CLIENT_ID }}
+          LIVE_RESTREAM_CLIENT_SECRET: ${{ secrets.LIVE_RESTREAM_CLIENT_SECRET }}
         run: |
           $ErrorActionPreference = 'Stop'
+          # A release without them would take the Restream sign-in away from whoever updates.
+          if (-not $env:LIVE_RESTREAM_CLIENT_ID -or -not $env:LIVE_RESTREAM_CLIENT_SECRET) {
+            throw 'Faltan los secretos LIVE_RESTREAM_CLIENT_ID y LIVE_RESTREAM_CLIENT_SECRET del repositorio. Créalos y vuelve a ejecutar este trabajo.'
+          }
           $manifest = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = ($manifest.packages | Where-Object name -eq 'live-app').version

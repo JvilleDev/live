@@ -17,7 +17,7 @@ pub enum Service {
 }
 
 impl Service {
-    pub const ALL: [Service; 6] = [Self::Kick, Self::Youtube, Self::Tiktok, Self::Facebook, Self::Restream, Self::Custom];
+    pub const AVAILABLE: [Service; 3] = [Self::Youtube, Self::Restream, Self::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -85,6 +85,12 @@ fn server_url(typed: &str) -> Result<String, String> {
 }
 
 impl Studio {
+    /// Keep unavailable presets in saved profiles, but never offer or publish to them.
+    pub fn available_destinations(&self) -> impl Iterator<Item = &Destination> {
+        self.destinations.iter().filter(|d| Service::AVAILABLE.contains(&d.service))
+    }
+
+
     pub fn add_destination(&mut self, service: Service) -> Uuid {
         let label = service.label();
         // Names tell the destinations apart while streaming.
@@ -122,6 +128,18 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_presets_are_preserved_but_excluded_from_streaming() {
+        let mut studio = Studio::default();
+        for service in [Service::Kick, Service::Tiktok, Service::Facebook] {
+            studio.add_destination(service);
+        }
+        assert!(!studio.available_destinations().any(|d| d.enabled));
+        studio.add_destination(Service::Restream);
+        assert_eq!(studio.available_destinations().map(|d| d.service).collect::<Vec<_>>(), vec![Service::Restream]);
+        assert_eq!(studio.destinations.len(), 4);
+    }
 
     #[test]
     fn restream_uses_the_supplied_key_without_changing_the_server() {

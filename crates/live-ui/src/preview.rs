@@ -315,6 +315,7 @@ impl LivePanel {
         let send = primary_button("studio-transition", "Transition").help("Send the Preview scene to viewers; the one they were seeing moves to Preview").on_click(cx.listener(|this, _, _, cx| {
             this.edit(cx, |s| s.studio_transition())
         }));
+        let send = crate::components::disabled_when(div().child(send), studio.transitioning);
         let halves = div().flex_1().min_h(px(0.)).w_full().flex()
             .child(half("Preview", area))
             .child(div().flex_shrink_0().flex().flex_col().justify_center().px(px(6.)).child(send))

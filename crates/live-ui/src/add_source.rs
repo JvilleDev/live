@@ -5,7 +5,8 @@ use crate::modal::{self, Frame, Modal, Motion};
 use crate::components::{self, Help as _, LINE,chip, icon, list_row, primary_button};
 use crate::panels::source_icon;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
-use gpui_kit::{AnyElement, App, Context,Div, Entity, Global, IntoElement, PathPromptOptions, Render, RenderImage, SharedString, Subscription, Window, div, img, prelude::*, px, rgb};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::{AnyElement, App, Context,Div, Entity, Global, IntoElement, PathPromptOptions, Render, RenderImage, ScrollHandle, SharedString, Subscription, Window, div, img, prelude::*, px, rgb};
 use live_engine::{
     CameraControl, Command, CountdownAction, Engine, SpeechModel, WEB_AUDIO, channel_name,
     scene::{AlertLook, CameraTune, ChatMascot, Countdown, SceneId, SourceId, SourceKind, TextStyle},
@@ -241,6 +242,7 @@ pub struct AddSourceDialog {
     shoot: bool,
     /// Which listing is being pictured, so that an older one stops.
     shooting: u64,
+    windows_scroll: ScrollHandle,
     monitors: Vec<live_capture::MonitorInfo>,
     /// Selected row in the window, display or scene list.
     selected: Option<usize>,
@@ -342,6 +344,7 @@ impl AddSourceDialog {
             thumbs: HashMap::new(),
             shoot: false,
             shooting: 0,
+            windows_scroll: ScrollHandle::new(),
             monitors: vec![],
             selected: None,
             path: None,
@@ -439,6 +442,7 @@ impl AddSourceDialog {
             Type::Window => {
                 self.windows = live_capture::enumerate_windows().into_iter().filter(|w| !live_capture::is_noise(w)).collect();
                 self.shoot = true;
+                self.windows_scroll = ScrollHandle::new();
             }
             Type::Display => {
                 self.monitors = live_capture::enumerate_monitors();
@@ -917,7 +921,7 @@ impl AddSourceDialog {
 
     /// The open windows as cards with a picture of each.
     fn window_grid(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut grid = div().id("dlg-windows").h(px(330.)).overflow_y_scroll().flex().flex_wrap().content_start().gap(px(8.));
+        let mut grid = div().id("dlg-windows").size_full().overflow_y_scroll().track_scroll(&self.windows_scroll).pr(px(8.)).flex().flex_wrap().content_start().gap(px(8.));
         if self.windows.is_empty() {
             grid = grid.child(div().p(px(10.)).text_color(rgb(components::MUTED)).child("No capturable windows are open."));
         }
@@ -954,7 +958,22 @@ impl AddSourceDialog {
                     .child(line(found.exe.clone()).text_size(px(11.)).text_color(rgb(components::MUTED))),
             );
         }
-        grid.into_any_element()
+        // Always shown: two rows fill the box, so nothing else tells that there are more.
+        let bar = Scrollbar::vertical(&self.windows_scroll).id("dlg-windows-bar").mode(ScrollbarMode::Always).viewport_from_layout();
+        let handle = self.windows_scroll.clone();
+        div()
+            .id("dlg-windows-box")
+            .relative()
+            .h(px(330.))
+            // The wheel moves the list, not the dialog around it as well.
+            .on_scroll_wheel(move |_, _, cx| {
+                if handle.max_offset().y > px(0.) {
+                    cx.stop_propagation();
+                }
+            })
+            .child(grid)
+            .child(div().absolute().inset_0().child(bar))
+            .into_any_element()
     }
 
     /// The picture beside the camera's controls: the dialog covers the canvas.

@@ -459,14 +459,14 @@ fn set_controls(plan: &Plan, running: &[Running], media: &[Playing]) {
     }
 }
 
-pub(crate) fn start(shared: Arc<AudioShared>, slot: SessionSlot, stop: Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
+pub(crate) fn start(shared: Arc<AudioShared>, slots: [SessionSlot; 2], stop: Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("live-audio".into())
-        .spawn(move || run(&shared, slot, &stop))
+        .spawn(move || run(&shared, slots, &stop))
         .ok()
 }
 
-fn run(shared: &AudioShared, slot: SessionSlot, stop: &AtomicBool) {
+fn run(shared: &AudioShared, slots: [SessionSlot; 2], stop: &AtomicBool) {
     live_audio::prioritize_audio_thread();
     let mut mixer = Mixer::new();
     let mut running: Vec<Running> = Vec::new();
@@ -475,8 +475,7 @@ fn run(shared: &AudioShared, slot: SessionSlot, stop: &AtomicBool) {
     let mut call: Option<Monitor> = None;
     let mut checked: Option<Instant> = None;
     let mut aac: Option<AacEncoder> = None;
-    let mut cur_t0: Option<Instant> = None;
-    let (mut idx, mut base_ms) = (0u64, 0u64);
+    let mut idx = 0u64;
     // When this output's audio began: sample counts are measured from here.
     let mut epoch: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
@@ -497,22 +496,20 @@ fn run(shared: &AudioShared, slot: SessionSlot, stop: &AtomicBool) {
             set_controls(&plan, &running, &media);
             checked = Some(Instant::now());
         }
-        let session = slot.lock().unwrap().clone();
-        // Reset the AAC timeline whenever a new session starts.
-        if session.as_ref().map(|s| s.t0) != cur_t0 {
-            cur_t0 = session.as_ref().map(|s| s.t0);
+        // Keep a single AAC clock while either output is alive. A second video
+        // encoder can join or leave without resetting the other output's audio.
+        let sessions = slots.each_ref().map(|slot| slot.lock().unwrap().clone());
+        let start = sessions.iter().flatten().map(|s| s.t0).min();
+        if start.is_none() && epoch.is_some() {
             idx = 0;
-            base_ms = 0;
             shared.has_drift.store(false, Ordering::Relaxed);
             aac = None;
             epoch = None;
         }
-        if let (None, Some(s)) = (epoch, session.as_ref()) {
-            // Wait for the first device sample; with every channel off there is only silence.
+        if let (None, Some(start)) = (epoch, start) {
             let first = running.iter().filter_map(|r| r.capture.stats.first_sample.get().copied()).min();
-            if let Some(first) = first.or_else(|| running.is_empty().then_some(s.t0)) {
-                epoch = Some(first.max(s.t0).max(Instant::now()));
-                base_ms = epoch.map_or(0, |e| e.saturating_duration_since(s.t0).as_millis() as u64);
+            if let Some(first) = first.or_else(|| running.is_empty().then_some(start)) {
+                epoch = Some(first.max(start).max(Instant::now()));
             }
         }
         // Pad with silence only when no device delivers (e.g. loopback with nothing playing).
@@ -528,7 +525,7 @@ fn run(shared: &AudioShared, slot: SessionSlot, stop: &AtomicBool) {
             if let Some(c) = &call {
                 c.tx.push(&chunk.samples);
             }
-            let Some(sess) = session.as_ref().filter(|_| epoch.is_some()) else { continue }; // meters only
+            let Some(origin) = epoch else { continue }; // meters only
             if aac.is_none() {
                 aac = AacEncoder::new(SAMPLE_RATE, 2, STREAM_AUDIO_KBPS).ok();
             }
@@ -536,9 +533,13 @@ fn run(shared: &AudioShared, slot: SessionSlot, stop: &AtomicBool) {
             let pcm: Vec<i16> = chunk.samples.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
             if let Ok(frames) = enc.encode(&pcm) {
                 for f in frames {
-                    let ts = base_ms + idx * AAC_FRAME as u64 * 1000 / SAMPLE_RATE as u64;
+                    let time = origin + Duration::from_millis(idx * AAC_FRAME as u64 * 1000 / SAMPLE_RATE as u64);
                     idx += 1;
-                    sess.send_audio(f, ts);
+                    for session in sessions.iter().flatten() {
+                        if let Some(offset) = time.checked_duration_since(session.t0) {
+                            session.send_audio(&f, offset.as_millis() as u64);
+                        }
+                    }
                 }
             }
             let wall = epoch.map_or(0.0, |e| e.elapsed().as_secs_f64());

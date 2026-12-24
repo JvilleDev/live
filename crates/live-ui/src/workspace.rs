@@ -5,10 +5,11 @@ use crate::menu::ContextMenu;
 use crate::output_controls::OutputControls;
 use crate::library::LibraryDialog;
 use crate::pairing::PairPrompt;
+use crate::report::ReportDialog;
 use crate::settings::SettingsDialog;
 use crate::updates::Updates;
 use crate::panels::{LivePanel, PanelKind};
-use gpui_kit::component::dock::{DockArea, DockAreaState, DockLayout, DockSkin, PanelStyle, panel_handle, register_panel};
+use gpui_kit::component::dock::{DockArea, DockAreaState, PanelInfo, PanelState, DockLayout, DockSkin, PanelStyle, panel_handle, register_panel};
 use gpui_kit::{
     AppContext, Context, Entity, IntoElement, KeyDownEvent, Render, Window, div, prelude::*, px,
 };
@@ -16,11 +17,12 @@ use live_engine::{Command, Engine, StreamState};
 use gpui_kit::component::TitleBar;
 use crate::components::{Help as _, ACCENT, AMBER,HOVER, LINE, MUTED, RAISED, TEXT, chip, icon, muted_text};
 use gpui_kit::{Bounds, Div, Stateful, WindowControlArea, MouseButton, Image, ImageFormat, WindowBounds, WindowOptions, img, rgb, size};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::sync::Mutex;
 use std::{path::PathBuf, sync::Arc};
 
 /// Bump when the persisted workspace schema or panel set changes incompatibly.
-const LAYOUT_VERSION: usize = 6;
+const LAYOUT_VERSION: usize = 7;
 
 fn layout_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")?;
@@ -46,6 +48,12 @@ fn load_state() -> Option<DockAreaState> {
     let bytes = std::fs::read(layout_path()?).ok()?;
     match serde_json::from_slice::<DockAreaState>(&bytes) {
         Ok(s) if s.version == Some(LAYOUT_VERSION) => Some(s),
+        // Version 6 lacked the Connections panel; the rest of the layout stays.
+        Ok(mut s) if s.version == Some(6) => {
+            add_connections(&mut s.center);
+            s.version = Some(LAYOUT_VERSION);
+            Some(s)
+        }
         Ok(_) => {
             tracing::info!("workspace layout version mismatch; using default layout");
             None
@@ -55,6 +63,30 @@ fn load_state() -> Option<DockAreaState> {
             None
         }
     }
+}
+
+/// Put Connections in a column of its own beside the stream controls.
+fn add_connections(node: &mut PanelState) -> bool {
+    let holds = |tabs: &PanelState| tabs.children.iter().any(|c| c.panel_name == PanelKind::StreamControls.name());
+    if let PanelInfo::Stack { sizes, axis: 0 } = &mut node.info
+        && let Some(at) = node.children.iter().position(holds)
+    {
+        let mut column = node.children[at].clone();
+        column.children.truncate(1);
+        column.children[0].panel_name = PanelKind::Connections.name().to_string();
+        column.info = PanelInfo::tabs(0);
+        node.children.insert(at, column);
+        sizes.insert(at.min(sizes.len()), px(260.));
+        return true;
+    }
+    // Stacked vertically or nested: as one more tab of the group that has the controls.
+    if holds(node) {
+        let mut tab = node.children[0].clone();
+        tab.panel_name = PanelKind::Connections.name().to_string();
+        node.children.push(tab);
+        return true;
+    }
+    node.children.iter_mut().any(add_connections)
 }
 
 fn panel(kind: PanelKind, engine: &Arc<Engine>, window: &mut Window, cx: &mut gpui_kit::App) -> std::sync::Arc<dyn gpui_kit::base::dock::PanelView> {
@@ -83,6 +115,7 @@ fn default_layout(engine: &Arc<Engine>, window: &mut Window, cx: &mut gpui_kit::
     let bottom = DockLayout::h_split()
         .child(tabs(&[Sources], e, window, cx), Some(px(380.)))
         .child(tabs(&[AudioMixer], e, window, cx), None)
+        .child(tabs(&[Connections], e, window, cx), Some(px(260.)))
         .child(tabs(&[StreamControls, Transitions], e, window, cx), Some(px(320.)));
     DockLayout::v_split().child(top, None).child(bottom, Some(px(290.)))
 }
@@ -107,7 +140,37 @@ fn window_button(id: &'static str, glyph: &'static str, area: WindowControlArea,
         .child(icon(glyph).size(px(if glyph == "square" || glyph == "copy" { 13. } else { 16. })))
 }
 
+// Windows counters can take time to collect. Keep them off both the UI and
+// render threads so a stalled frame cannot hide machine-wide pressure.
+type LoadSample = Arc<Mutex<Option<(Instant, live_engine::PcStats)>>>;
+
+fn monitor_load() -> LoadSample {
+    let sample = Arc::new(Mutex::new(None));
+    let weak = Arc::downgrade(&sample);
+    let _ = std::thread::Builder::new().name("live-pc-load".into()).spawn(move || {
+        let mut sampler = live_engine::PcSampler::default();
+        while weak.strong_count() > 0 {
+            std::thread::sleep(Duration::from_secs(1));
+            let stats = sampler.sample();
+            let Some(current) = weak.upgrade() else { break };
+            *current.lock().unwrap() = Some((Instant::now(), stats));
+        }
+    });
+    sample
+}
+
+fn load_warning(pc: live_engine::PcStats) -> Option<String> {
+    let ram = pc.ram_used_mb.zip(pc.ram_total_mb).filter(|(_, total)| *total > 0)
+        .map(|(used, total)| 100. * used as f32 / total as f32);
+    let high: Vec<_> = [("CPU", pc.cpu_pct, 90.), ("GPU", pc.gpu_pct, 95.), ("RAM", ram, 90.)]
+        .into_iter().filter_map(|(name, value, limit)| {
+            value.filter(|v| *v >= limit).map(|v| format!("{name} {v:.0}%"))
+        }).collect();
+    (!high.is_empty()).then(|| format!("High load: {}", high.join(" / ")))
+}
+
 struct Workspace {
+    load: LoadSample,
     area: Entity<DockArea>,
     engine: Arc<Engine>,
     logo: Arc<Image>,
@@ -118,6 +181,7 @@ struct Workspace {
     _watch_updates: gpui_kit::Subscription,
     dialogs: Entity<Dialogs>,
     pairing: Entity<PairPrompt>,
+    report: Entity<ReportDialog>,
     filters: Entity<FiltersDialog>,
     menu: Entity<ContextMenu>,
 }
@@ -142,9 +206,10 @@ impl Workspace {
         let settings = cx.new(|cx| SettingsDialog::new(engine.clone(), updates.clone(), cx));
         let dialogs = cx.new(|cx| Dialogs::new(engine.clone(), cx));
         let pairing = cx.new(PairPrompt::new);
+        let report = cx.new(|cx| ReportDialog::new(engine.clone(), cx));
         let filters = cx.new(|cx| FiltersDialog::new(engine.clone(), cx));
         let menu = cx.new(ContextMenu::new);
-        Self { area, engine, logo, add_source, library, settings, updates, _watch_updates: watch_updates, dialogs, filters, menu, pairing }
+        Self { load: monitor_load(), area, engine, logo, add_source, library, settings, updates, _watch_updates: watch_updates, dialogs, filters, menu, pairing, report }
     }
 
     /// The studio's menu on the left; on the right only what matters right now.
@@ -186,18 +251,34 @@ impl Workspace {
         let target = studio.video.fps;
         // With nothing to draw or send the engine deliberately idles at a lower rate.
         let working = !studio.active().items.is_empty() || snap.recording.is_some() || matches!(snap.stream, StreamState::Live);
+        let age = snap.updated_at.elapsed();
+        let stalled = age >= Duration::from_millis(900);
         let fps = snap.metrics.render_fps.value();
         let (fps_label, fps_color) = match fps {
+            _ if stalled => (format!("Render stalled {:.1}s", age.as_secs_f32()), ACCENT),
             Some(fps) if working && *fps < target as f32 - 2.0 => (format!("{fps:.0} / {target} FPS"), AMBER),
             Some(fps) => (format!("{fps:.0} FPS"), MUTED),
             None => ("— FPS".into(), MUTED),
         };
         let cpu = snap.metrics.cpu_pct.value().map_or_else(|| "CPU —".into(), |cpu| format!("CPU {cpu:.1}%"));
         let ram = snap.metrics.ram_mb.value().map_or_else(|| "RAM —".into(), |ram| format!("RAM {ram:.0} MB"));
-        status = status
-            .child(metric("gauge", fps_label, fps_color))
-            .child(metric("cpu", cpu, MUTED))
-            .child(metric("memory-stick", ram, MUTED));
+        let load = self.load.lock().unwrap().as_ref()
+            .filter(|(time, _)| time.elapsed() < Duration::from_secs(3))
+            .and_then(|(_, pc)| load_warning(*pc));
+        let warning = snap.scene_save_error.as_ref().map(|_| "Scene not saved".to_string())
+            .or(load)
+            .or_else(|| (working && !stalled && fps.is_some_and(|v| *v < target as f32 * 0.85)).then(|| "Slow render".into()));
+        status = status.child(metric(if stalled { "triangle-alert" } else { "gauge" }, fps_label, fps_color));
+        if let Some(warning) = warning {
+            status = status.child(metric("triangle-alert", warning, AMBER));
+        } else if !stalled {
+            if studio.transitioning {
+                let phase = if snap.loading_scene { "Loading scene" } else { "Transition" };
+                status = status.child(metric("refresh-cw", phase.into(), AMBER));
+            } else {
+                status = status.child(metric("cpu", cpu, MUTED)).child(metric("memory-stick", ram, MUTED));
+            }
+        }
         if let Some(target) = snap.metrics.output_target_kbps {
             let actual = snap.metrics.output_kbps.value().map_or_else(|| "—".into(), |kbps| format!("{kbps:.0}"));
             let dropped_video = snap.metrics.dropped_network_video;
@@ -268,6 +349,7 @@ impl Render for Workspace {
             .child(self.filters.clone())
             .child(self.menu.clone())
             // Above everything: it can arrive at any moment.
+            .child(self.report.clone())
             .child(self.pairing.clone())
     }
 }
@@ -294,10 +376,9 @@ pub fn run() {
         }
         let engine2 = engine.clone();
         let options = WindowOptions {
-            // Never take focus: the app may be (re)started while the user is in a game.
-            // Windowed, because maximizing activates the window; this size clears the taskbar.
+            // Keep a centered restore size when the user leaves maximized mode.
             focus: false,
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1400.), px(860.)), cx))),
+            window_bounds: Some(WindowBounds::Maximized(Bounds::centered(None, size(px(1400.), px(860.)), cx))),
             window_min_size: Some(size(px(960.), px(600.))),
             ..TitleBar::window_options()
         };
@@ -326,4 +407,32 @@ pub fn run() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_layout_gains_connections_beside_the_controls() {
+        let leaf = |name: &str| PanelState { panel_name: name.into(), children: vec![], info: PanelInfo::Panel(serde_json::Value::Null) };
+        let group = |name: &str| PanelState { panel_name: "TabPanel".into(), children: vec![leaf(name)], info: PanelInfo::tabs(0) };
+        let mut row = PanelState { panel_name: "StackPanel".into(), children: vec![group("sources"), group("stream_controls")], info: PanelInfo::Stack { sizes: vec![px(300.), px(320.)], axis: 0 } };
+        assert!(add_connections(&mut row));
+        let names: Vec<_> = row.children.iter().map(|c| c.children[0].panel_name.as_str()).collect();
+        assert_eq!(names, ["sources", "connections", "stream_controls"]);
+    }
+
+    #[test]
+    fn pressure_requires_measured_usage() {
+        assert!(load_warning(Default::default()).is_none());
+        let mut stats = live_engine::PcStats {
+            cpu_pct: Some(88.), gpu_pct: Some(50.), ram_used_mb: Some(8), ram_total_mb: Some(16),
+        };
+        assert!(load_warning(stats).is_none());
+        stats.cpu_pct = Some(96.);
+        stats.gpu_pct = Some(99.);
+        stats.ram_used_mb = Some(15);
+        assert_eq!(load_warning(stats).as_deref(), Some("High load: CPU 96% / GPU 99% / RAM 94%"));
+    }
 }

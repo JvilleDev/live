@@ -16,6 +16,7 @@ mod pairing;
 mod library;
 mod panels;
 mod preview;
+mod report;
 mod settings;
 mod theme;
 mod updates;

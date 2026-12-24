@@ -17,8 +17,15 @@ const PORT: u16 = 6697;
 const KEEP: usize = 100;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// An id for a message of another chat, in the same sequence as Twitch's.
+pub fn next_message_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChatMessage {
+    /// Platform of a message that did not come from Twitch's own chat ("YouTube", "Kick"…).
+    pub source: Option<&'static str>,
     /// Original broadcaster for a message relayed from another shared chat room.
     pub origin: Option<String>,
     /// Unique while the app runs, in order of arrival.
@@ -180,7 +187,7 @@ fn session(channel: &str, s: &Shared) -> std::io::Result<()> {
                 mark_deleted(&mut s.messages.lock().unwrap(), &removal);
                 s.revision.fetch_add(1, Ordering::Relaxed);
             } else if let Some(mut m) = parse(line) {
-                m.id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                m.id = next_message_id();
                 m.received = Some(Instant::now());
                 let mut q = s.messages.lock().unwrap();
                 q.push_back(m);
@@ -242,6 +249,7 @@ fn parse(line: &str) -> Option<ChatMessage> {
         user,
         color,
         text,
+        source: None,
         origin: tag("source-room-id").filter(|id| !id.is_empty() && Some(*id) != tag("room-id")).map(str::to_owned),
         message_id: owned("id"),
         user_id: owned("user-id"),

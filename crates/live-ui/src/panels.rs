@@ -44,6 +44,7 @@ pub enum PanelKind {
     AudioMixer,
     Transitions,
     StreamControls,
+    Connections,
     TwitchChat,
     StreamInfo,
     ActivityFeed,
@@ -55,9 +56,9 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 16] = [
+    pub const ALL: [PanelKind; 17] = [
         Self::Preview, Self::Program, Self::Scenes, Self::Sources, Self::Components,
-        Self::AudioMixer, Self::Transitions, Self::StreamControls, Self::TwitchChat, Self::StreamInfo,
+        Self::AudioMixer, Self::Transitions, Self::StreamControls, Self::Connections, Self::TwitchChat, Self::StreamInfo,
         Self::ActivityFeed, Self::DiscordVoice, Self::AvatarController, Self::MusicPlayer,
         Self::GlobalOverlays, Self::Performance,
     ];
@@ -72,6 +73,7 @@ impl PanelKind {
             Self::AudioMixer => "audio_mixer",
             Self::Transitions => "transitions",
             Self::StreamControls => "stream_controls",
+            Self::Connections => "connections",
             Self::TwitchChat => "twitch_chat",
             Self::StreamInfo => "stream_info",
             Self::ActivityFeed => "activity_feed",
@@ -93,6 +95,7 @@ impl PanelKind {
             Self::AudioMixer => "Audio Mixer",
             Self::Transitions => "Scene Transitions",
             Self::StreamControls => "Controls",
+            Self::Connections => "Connections",
             Self::TwitchChat => "Chat",
             Self::StreamInfo => "Stream Info",
             Self::ActivityFeed => "Activity",
@@ -517,10 +520,18 @@ impl LivePanel {
             .child(icon_button("scene-up", "chevron-up").help("Move the selected scene up").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.step_scene(active, true)))))
             .child(icon_button("scene-down", "chevron-down").help("Move the selected scene down").on_click(cx.listener(move |this, _, _, cx| this.edit(cx, |s| s.step_scene(active, false)))));
         let mut col = div().size_full().flex().flex_col().child(list);
-        if let Some(m) = &self.message {
+        for m in studio.load_warning.iter().chain(&self.message) {
             col = col.child(div().px(px(8.)).text_size(px(11.)).text_color(rgb(ACCENT)).child(m.clone()));
         }
-        col.child(footer).into_any_element()
+        let locked = studio.transitioning;
+        let content = components::disabled_when(col.child(footer), locked);
+        if locked {
+            let phase = if self.engine.snapshot().loading_scene { "Loading scene" } else { "Transition in progress" };
+            return div().relative().size_full().child(content)
+                .child(div().absolute().bottom(px(5.)).right(px(8.)).px(px(6.)).rounded(px(4.)).bg(rgb(PANEL))
+                    .text_size(px(11.)).text_color(rgb(AMBER)).child(phase)).into_any_element();
+        }
+        content.into_any_element()
     }
 
     /// A new group, with `scene` already in it if one is given, and its name ready to be typed.
@@ -559,7 +570,12 @@ impl LivePanel {
         // Set in from the name of its group.
         let row = if group.is_some() { row.pl(px(24.)) } else { row };
         row.on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-            this.edit(cx, |s| s.set_active(id));
+            match this.engine.select_scene(id) {
+                Ok(false) => return,
+                Ok(true) => this.message = None,
+                Err(e) => this.message = Some(e),
+            }
+            cx.notify();
             if e.click_count() == 2 {
                 this.rename(Renaming::Scene(id), name.clone(), window, cx);
             }
@@ -608,6 +624,7 @@ impl LivePanel {
             crate::menu::open(e.position, entries, cx);
         }))
         .child(self.name_or_field(Renaming::Scene(id), scene.name.clone()))
+        .children((studio.transitioning && studio.program_scene() == id).then(|| icon("refresh-cw").text_color(rgb(AMBER))))
         .children(on_top.then(|| icon("pin").text_color(rgb(ACCENT))))
         .children(on_air.then(|| icon("radio").text_color(rgb(ACCENT))))
     }
@@ -1164,19 +1181,10 @@ impl LivePanel {
         let up = snap.uptime_secs.map(|s| format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60));
         let output = OutputControls::shared(cx);
         let main = output.read(cx).stream_button(&snap);
-        // Only while there is something to do about the sign-in.
-        let twitch = self.engine.twitch().state();
-        let pending = !matches!(twitch.login, Login::SignedIn(_)) || twitch.error.is_some();
-        let account = pending.then(|| self.twitch_account(cx));
-        let mut c = div().id("stream-panel").flex().flex_col().gap(px(8.)).p(px(10.)).size_full().overflow_y_scroll().children(account).child(self.stream_to(&snap)).child(main).child(
+        let mut c = div().id("stream-panel").flex().flex_col().gap(px(8.)).p(px(10.)).size_full().overflow_y_scroll().child(main).child(
             div().flex().items_center().gap(px(8.)).child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(color))).child(div().child(label)).child(muted_text(up.unwrap_or_default())),
         );
-        if let Some(done) = snap.last_stream.as_ref().filter(|_| matches!(snap.stream, Idle)) {
-            let time = format!("{:02}:{:02}:{:02}", done.secs / 3600, done.secs / 60 % 60, done.secs % 60);
-            let viewers = done.peak_viewers.map(|v| format!(" \u{00b7} peak {v} viewers")).unwrap_or_default();
-            let lost = format!("Dropped frames: {} encoder, {} network \u{00b7} {} reconnects", done.dropped_encoder, done.dropped_network, done.reconnects);
-            c = c.child(muted_text(format!("Last stream: {time}{viewers}")).text_size(px(11.))).child(muted_text(lost).text_size(px(11.)));
-        }
+        c = c.child(div().flex().child(chip("stream-history", "Stream history").help("The summary of each stream, to compare them").on_click(|_, _, cx| crate::report::request(cx))));
         c = c.child(output.read(cx).record_button(&snap));
         if let Some(r) = &snap.recording {
             c = c.child(muted_text(format!("{:.1} MB \u{00b7} {}", r.bytes as f64 / 1e6, r.path)).text_size(px(11.)));
@@ -1220,8 +1228,19 @@ impl LivePanel {
         c.into_any_element()
     }
 
+    /// The networks the next stream goes to, and how each is doing on air.
+    fn connections_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let snap = self.engine.snapshot();
+        // Only while there is something to do about the sign-in.
+        let twitch = self.engine.twitch().state();
+        let pending = !matches!(twitch.login, Login::SignedIn(_)) || twitch.error.is_some();
+        let account = pending.then(|| self.twitch_account(cx));
+        let manage = chip("manage-connections", "Add or set up").help("Accounts and stream keys, in Settings").on_click(|_, _, cx| crate::settings::request_connections(cx));
+        div().id("connections-panel").flex().flex_col().gap(px(8.)).p(px(10.)).size_full().overflow_y_scroll().children(account).child(self.stream_to(&snap, cx)).child(div().flex().child(manage)).into_any_element()
+    }
+
     /// Where the stream goes: each platform with its mark, and how it is doing.
-    fn stream_to(&self, snap: &live_engine::Snapshot) -> Div {
+    fn stream_to(&self, snap: &live_engine::Snapshot, cx: &mut Context<Self>) -> Div {
         use StreamState::*;
         let studio = self.engine.studio();
         let state = self.engine.twitch().state();
@@ -1241,25 +1260,54 @@ impl LivePanel {
             Error(_) => ("Failed", ACCENT),
             Idle => ("Ready", MUTED),
         };
-        let mark = |name: &str| match studio.destinations.iter().find(|d| d.name == name) {
+        let mark = |name: &str| match studio.available_destinations().find(|d| d.name == name) {
             Some(d) => crate::brands::logo(d.service),
             None if name == "Twitch" => crate::brands::twitch(),
             None => crate::brands::logo(Service::Custom),
         };
-        // While streaming, what the stream was started with; before, what is turned on.
-        let rows: Vec<(String, &str, u32)> = if snap.destinations.is_empty() {
-            let twitch = (signed_in && !studio.twitch_off).then(|| ("Twitch".to_string(), "Ready", MUTED));
-            let others = studio.destinations.iter().filter(|d| d.enabled).map(|d| {
-                let complete = !d.server.is_empty() && secrets::has_destination_key(d.id);
-                let (word, color) = if complete { ("Ready", MUTED) } else { ("Not set up", AMBER) };
-                (d.name.clone(), word, color)
-            });
-            twitch.into_iter().chain(others).collect()
+        // The encoder takes a snapshot of the enabled targets when starting.
+        let active = OutputControls::shared(cx).read(cx).stream_active(snap);
+        let mut rows = Vec::new();
+        if active && !snap.destinations.is_empty() {
+            for d in &snap.destinations {
+                let (word, color) = status(&d.state);
+                rows.push((d.name.clone(), word, color, None));
+            }
         } else {
-            snap.destinations.iter().map(|d| (d.name.clone(), status(&d.state).0, status(&d.state).1)).collect()
-        };
+            if signed_in {
+                let enabled = !studio.twitch_off;
+                rows.push(("Twitch".to_string(), if enabled { "Ready" } else { "Off" }, MUTED, Some((None, enabled))));
+            }
+            for d in studio.available_destinations() {
+                let (word, color) = if !d.enabled {
+                    ("Off", MUTED)
+                } else if d.server.is_empty() || !secrets::has_destination_key(d.id) {
+                    ("Not set up", AMBER)
+                } else {
+                    ("Ready", MUTED)
+                };
+                rows.push((d.name.clone(), word, color, Some((Some(d.id), d.enabled))));
+            }
+        }
         let mut list = div().flex().flex_col().flex_shrink_0().gap(px(2.));
-        for (name, word, color) in rows {
+        for (i, (name, word, color, target)) in rows.into_iter().enumerate() {
+            let toggle = target.filter(|_| !active).map(|(id, enabled)| {
+                let help = if id.is_none() {
+                    "Send directly to Twitch. Manage Twitch via Restream in your Restream dashboard.".to_string()
+                } else {
+                    format!("{} {name} for the next stream", if enabled { "Disable" } else { "Enable" })
+                };
+                components::switch(("stream-destination", i), enabled).flex_shrink_0().help(help)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit(cx, |studio| match id {
+                            Some(id) => studio.set_destination_enabled(id, !enabled),
+                            None => {
+                                studio.twitch_off = enabled;
+                                Ok(())
+                            }
+                        });
+                    }))
+            });
             list = list.child(
                 div().flex().items_center().gap(px(8.)).h(px(28.)).px(px(8.)).rounded(px(4.)).bg(rgb(0x25262a))
                     .child(mark(&name))
@@ -1268,7 +1316,8 @@ impl LivePanel {
                         div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().flex().gap(px(6.)).child(name).children(detail.map(muted_text))
                     })
                     .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(color)))
-                    .child(div().text_color(rgb(color)).child(word)),
+                    .child(div().text_color(rgb(color)).child(word))
+                    .children(toggle),
             );
         }
         list
@@ -1308,7 +1357,7 @@ impl LivePanel {
             let connect = primary_button("info-connect", "Connect an account\\u{2026}").on_click(|_, _, cx| crate::settings::request_connections(cx));
             col = col.child(
                 components::section("Stream information")
-                    .child(components::note("Sign in to Twitch, Kick or YouTube to change the title and category from here."))
+                    .child(components::note("Sign in to Twitch or YouTube to change the title and category from here."))
                     .child(div().flex().child(connect)),
             );
         }
@@ -1329,10 +1378,9 @@ impl LivePanel {
                 })
                 .clone();
             let (t, c) = (title.clone(), category.clone());
-            // Fill in what Twitch has, or else Kick, without overwriting what is being typed.
+            // Fill in what Twitch has without overwriting what is being typed.
             let from_twitch = twitch.channel.as_ref().filter(|_| signed_in).map(|c| (c.title.clone(), c.category.clone()));
-            let from_kick = accounts.iter().find(|a| a.0 == Service::Kick).and_then(|a| Some((a.1.title.clone()?, a.1.category.clone().unwrap_or_default())));
-            if let Some(now) = from_twitch.or(from_kick) {
+            if let Some(now) = from_twitch {
                 if self.info_filled.as_ref() != Some(&now) {
                     title.update(cx, |s, cx| s.set_value(now.0.clone(), window, cx));
                     category.update(cx, |s, cx| s.set_value(now.1.clone(), window, cx));
@@ -1389,7 +1437,7 @@ impl LivePanel {
             rows.push(line(crate::brands::twitch(), "Twitch".into(), "Title and category".into(), GREEN));
         }
         for (service, account) in &accounts {
-            let wanted = studio.destinations.iter().any(|d| d.enabled && d.service == *service);
+            let wanted = studio.available_destinations().any(|d| d.enabled && d.service == *service);
             let (what, color) = match (&account.link, &account.result) {
                 (platforms::Link::Connected { .. }, Some(Ok(done))) => (done.clone(), GREEN),
                 (platforms::Link::Connected { .. }, Some(Err(e))) => (e.clone(), ACCENT),
@@ -1403,7 +1451,7 @@ impl LivePanel {
             };
             rows.push(line(crate::brands::logo(*service), service.label().to_string(), what, color));
         }
-        for d in studio.destinations.iter().filter(|d| d.enabled && !platforms::PLATFORMS.contains(&d.service)) {
+        for d in studio.available_destinations().filter(|d| d.enabled && !platforms::PLATFORMS.contains(&d.service)) {
             rows.push(line(crate::brands::logo(d.service), d.name.clone(), "Set it on their site".into(), AMBER));
         }
         if !rows.is_empty() {
@@ -1453,36 +1501,55 @@ impl LivePanel {
 
     fn chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.engine.snapshot();
-        let Some(channel) = snap.chat_channel.clone() else {
+        let social = !snap.chat_sources.is_empty();
+        let channel = snap.chat_channel.clone();
+        if channel.is_none() && !social {
             let input = self.channel_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("channel name"))).clone();
             let read = input.clone();
-            let mut col = empty_state("message-square", "Twitch chat", "Read any channel's chat. No sign-in needed.")
+            let mut col = empty_state("message-square", "Chat", "Read any Twitch channel's chat, no sign-in needed. Connect Restream or YouTube to read the others.")
                 .child(div().w(px(220.)).child(Input::new(&input)))
                 .child(primary_button("chat-connect", "Connect").help("Show this channel's chat here").on_click(cx.listener(move |this, _, _, cx| {
                     let name = read.read(cx).value().to_string();
                     this.edit(cx, |s| s.set_twitch_channel(&name));
-                })));
+                })))
+                .child(chip("chat-accounts", "Connect Restream or YouTube").help("Open Settings > Connections").on_click(|_, _, cx| crate::settings::request_connections(cx)));
             if let Some(m) = &self.message {
                 col = col.child(div().text_color(rgb(ACCENT)).text_size(px(11.)).child(m.clone()));
             }
             return col.into_any_element();
-        };
+        }
+        let channel = channel.unwrap_or_default();
         let twitch = self.engine.twitch().state();
         // Writing and moderating need a signed-in account, and act on that account's own channel.
         let own = match &twitch.login {
-            Login::SignedIn(u) if u.login == channel => Some(u.id.clone()),
+            Login::SignedIn(u) if u.login.eq_ignore_ascii_case(&channel) => Some(u.id.clone()),
             _ => None,
         };
         let mut header = div()
             .px(px(8.))
             .py(px(4.))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(if snap.chat_connected { GREEN } else { AMBER })))
-            .child(div().flex_1().child(format!("#{channel}")));
+            .when(!channel.is_empty(), |d| d.child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(rgb(if snap.chat_connected { GREEN } else { AMBER }))))
+            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(if channel.is_empty() { "All chats".to_string() } else { format!("#{channel}") }));
+        let mut controls = div().flex_shrink_0().flex().flex_wrap().items_center().gap(px(4.)).px(px(8.)).pb(px(4.));
         if own.is_some() {
-            header = header.child(match twitch.moderation.clone() {
+            // Shared chat filters change only the messages, not the broadcaster's audience.
+            let viewers = twitch.channel.as_ref().and_then(|c| c.viewers);
+            let count = viewers.map_or_else(|| "\u{2014}".to_string(), |n| n.to_string());
+            let tip = match viewers {
+                Some(_) => format!("Current Twitch viewers for #{channel}. Updates every 30 seconds."),
+                None => format!("No live viewer count available for #{channel} on Twitch."),
+            };
+            header = header.child(
+                div().id("chat-viewers").flex_shrink_0().flex().items_center().gap(px(5.))
+                    .px(px(8.)).py(px(3.)).rounded(px(6.)).bg(rgb(0x30283e))
+                    .text_color(rgb(if viewers.is_some() { 0xd8baff } else { MUTED }))
+                    .child(icon("eye")).child(count).help(tip)
+            );
+            controls = controls.child(match twitch.moderation.clone() {
                 Some(state) => {
                     let engine = self.engine.clone();
                     chip("chat-mod", "Moderate").help("Chat modes, Shield Mode, clear the chat and bans").on_click(move |_, window, cx| crate::menu::open(window.mouse_position(), crate::moderation::channel_entries(&engine, &state), cx))
@@ -1495,7 +1562,21 @@ impl LivePanel {
                 })),
             });
         }
-        let header = header.child(chip("chat-leave", "Disconnect").help("Stop reading this chat. Your Twitch sign-in stays").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |s| s.set_twitch_channel("")))));
+        let header = if channel.is_empty() {
+            header.child(chip("chat-accounts", "Accounts").help("Connect or disconnect Restream and YouTube in Settings").on_click(|_, _, cx| crate::settings::request_connections(cx)))
+        } else {
+            header.child(chip("chat-leave", "Disconnect").help("Stop reading this Twitch chat. Your Twitch sign-in stays").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |s| s.set_twitch_channel("")))))
+        };
+        // The other platforms being read, and whether each one is up.
+        let sources = social.then(|| {
+            let mut row = div().flex_shrink_0().flex().flex_wrap().items_center().gap(px(10.)).px(px(8.)).pb(px(4.));
+            for source in &snap.chat_sources {
+                row = row.child(div().flex().items_center().gap(px(4.))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(if source.connected { GREEN } else { AMBER })))
+                    .child(muted_text(source.name)));
+            }
+            row
+        });
         let participants = if own.is_some() { twitch.shared_chat.as_slice() } else { &[] };
         let mut rooms = vec![(String::new(), format!("#{channel}"))];
         for (id, name, host) in participants {
@@ -1515,7 +1596,6 @@ impl LivePanel {
         if !shared || !rooms.iter().any(|(id, _)| Some(id) == self.chat_filter.as_ref()) {
             self.chat_filter = None;
         }
-        let mut controls = div().flex().flex_wrap().items_center().gap(px(4.)).px(px(8.)).pb(px(4.));
         if own.is_some() {
             let url = format!("https://dashboard.twitch.tv/u/{channel}/stream-manager");
             controls = controls.child(chip("shared-dashboard", "Shared Chat ↗").help("Manage the session in Twitch Stream Manager").on_click(move |_, _, cx| cx.open_url(&url)));
@@ -1536,16 +1616,20 @@ impl LivePanel {
         }
         // Newest at the bottom, like a chat window; older lines scroll off the top.
         let mut lines = div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col().justify_end().px(px(8.)).pb(px(6.)).gap(px(5.));
-        let mut visible = snap.chat.iter().filter(|m| self.chat_filter.as_deref().is_none_or(|id| m.origin.as_deref().unwrap_or_default() == id)).peekable();
+        // The room filters are Twitch's: picking one leaves only Twitch's lines.
+        let mut visible = snap.chat.iter().filter(|m| self.chat_filter.as_deref().is_none_or(|id| m.source.is_none() && m.origin.as_deref().unwrap_or_default() == id)).peekable();
         if visible.peek().is_none() {
-            lines = lines.child(div().flex_1().flex().items_center().justify_center().child(muted_text(if snap.chat_connected { "No messages yet" } else { "Connecting\u{2026}" })));
+            lines = lines.child(div().flex_1().flex().items_center().justify_center().child(muted_text(if snap.chat_connected || snap.chat_sources.iter().any(|s| s.connected) { "No messages yet" } else { "Connecting\u{2026}" })));
         }
         for m in visible {
             // The broadcaster cannot be moderated.
             let moderate = twitch.moderation.is_some() && !m.user_id.is_empty() && own.as_ref().is_some_and(|id| *id != m.user_id);
-            lines = lines.child(chat_message(m, m.origin.as_ref().and_then(|id| rooms.iter().find(|(room, _)| room == id).map(|r| r.1.clone())), moderate.then(|| self.engine.clone())));
+            // With several platforms together, each line says where it is from.
+            let from = m.source.or(social.then_some("Twitch")).map(str::to_string);
+            let room = m.origin.as_ref().and_then(|id| rooms.iter().find(|(room, _)| room == id).map(|r| r.1.clone()));
+            lines = lines.child(chat_message(m, room.or(from), moderate.then(|| self.engine.clone())));
         }
-        let mut col = div().size_full().flex().flex_col().child(header).child(controls).child(lines);
+        let mut col = div().size_full().flex().flex_col().child(header).children(sources).child(controls).child(lines);
         if own.is_some() {
             if shared {
                 col = col.child(muted_text("Filters only affect this view. Messages go to shared chat."));
@@ -1635,6 +1719,7 @@ impl Render for LivePanel {
             PanelKind::AudioMixer => self.mixer(window, cx),
             PanelKind::Performance => self.performance(),
             PanelKind::StreamControls => self.stream_controls(window, cx),
+            PanelKind::Connections => self.connections_panel(cx),
             PanelKind::StreamInfo => self.stream_info(window, cx),
             PanelKind::Transitions => self.transitions(window, cx),
             PanelKind::TwitchChat => self.chat(window, cx),

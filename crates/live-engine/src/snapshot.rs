@@ -123,31 +123,12 @@ pub struct PreviewFrame {
     pub items: Vec<(live_scene::ItemId, live_scene::Transform)>,
 }
 
-/// How a stream went, from the first connection to the stop.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct StreamSummary {
-    pub secs: u64,
-    /// `None` if Twitch never told.
-    pub peak_viewers: Option<u32>,
-    pub dropped_encoder: u64,
-    pub dropped_network: u64,
-    pub reconnects: u64,
-}
-
-impl StreamSummary {
-    /// Take in one reading of the running stream. The counts only grow while it lasts; a
-    /// destination that is removed takes its own with it.
-    pub(crate) fn update(&mut self, now: StreamSummary) {
-        self.secs = self.secs.max(now.secs);
-        self.peak_viewers = self.peak_viewers.max(now.peak_viewers);
-        self.dropped_encoder = self.dropped_encoder.max(now.dropped_encoder);
-        self.dropped_network = self.dropped_network.max(now.dropped_network);
-        self.reconnects = self.reconnects.max(now.reconnects);
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    /// Monotonic heartbeat, independent of preview visibility or frame contents.
+    pub updated_at: std::time::Instant,
+    pub loading_scene: bool,
+    pub scene_save_error: Option<String>,
     /// All destinations together: live while any of them is.
     pub stream: StreamState,
     pub destinations: Vec<TargetStatus>,
@@ -177,7 +158,7 @@ pub struct Snapshot {
     /// Why it could not be turned on.
     pub virtual_camera_error: Option<String>,
     /// The last stream that ended, since the application started.
-    pub last_stream: Option<StreamSummary>,
+    pub last_stream: Option<crate::stream_log::StreamReport>,
     pub record_error: Option<String>,
     /// Countdowns currently on screen.
     pub countdowns: Vec<CountdownStatus>,
@@ -186,6 +167,9 @@ pub struct Snapshot {
     /// Channel being read, if any, and whether the connection is up.
     pub chat_channel: Option<String>,
     pub chat_connected: bool,
+    /// Chats read through connected accounts.
+    pub chat_sources: Vec<crate::ChatSource>,
+    /// The messages of every chat.
     pub chat: Arc<Vec<live_stream::ChatMessage>>,
 }
 
@@ -227,6 +211,9 @@ pub struct Recording {
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
+            updated_at: std::time::Instant::now(),
+            loading_scene: false,
+            scene_save_error: None,
             stream: StreamState::Idle,
             destinations: vec![],
             uptime_secs: None,
@@ -251,6 +238,7 @@ impl Default for Snapshot {
             players: vec![],
             chat_channel: None,
             chat_connected: false,
+            chat_sources: vec![],
             chat: Arc::default(),
         }
     }

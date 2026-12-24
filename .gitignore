@@ -2,3 +2,5 @@
 *.bmp
 /captures
 /watch.log
+# The Restream application built into the program.
+/restream.env

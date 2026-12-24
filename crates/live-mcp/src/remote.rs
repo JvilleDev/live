@@ -60,7 +60,7 @@ impl Session for EngineSession {
 
     fn chat(&mut self) -> (bool, Arc<Vec<ChatMessage>>) {
         let snapshot = self.engine.snapshot();
-        (snapshot.chat_connected, snapshot.chat)
+        (snapshot.chat_connected || snapshot.chat_sources.iter().any(|s| s.connected), snapshot.chat)
     }
 
     fn can_moderate(&mut self) -> bool {

@@ -1022,16 +1022,13 @@ impl Sources {
     /// Whether the source is loaded enough to be cut to. A failed one counts: it will not get
     /// better by waiting.
     pub fn ready(&self, id: SourceId) -> bool {
-        self.live.get(&id).is_some_and(|r| match &r.kind {
-            // The preview's silent copy is about to be replaced by the one that goes out.
-            _ if !r.aired && starts_on_air(&r.spec) => false,
-            Kind::Opening { .. } => false,
-            Kind::Capture(c) => c.latest().is_some(),
-            Kind::Video { seen, .. } | Kind::Web { seen, .. } => *seen > 0,
-            Kind::Chat { image, .. } => image.is_some(),
-            Kind::Viewers(v) => v.shown.is_some(),
-            _ => true,
-        })
+        let Some(r) = self.live.get(&id) else { return false };
+        // Empty chat and alerts have no picture by design. A cached video
+        // poster can stand in while the live decoder opens.
+        if !r.aired && starts_on_air(&r.spec) {
+            return false;
+        }
+        !self.loading(id)
     }
 
     /// Whether the source is still going to get its first picture. Unlike `ready`, this is about

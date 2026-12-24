@@ -21,7 +21,7 @@ use windows::{
 const MAX_NESTING: u32 = 8;
 /// The longest the old scene stays while the new one loads, e.g. a minimized window that sends
 /// no picture.
-const LOAD_LIMIT: Duration = Duration::from_secs(2);
+const LOAD_LIMIT: Duration = Duration::from_millis(400);
 /// The same for the preview of studio mode, where a slow change is worse than a source that shows
 /// up late. A minimized window never sends a picture, for one.
 const EDIT_LIMIT: Duration = Duration::from_millis(250);
@@ -244,6 +244,10 @@ impl Stage {
     /// Whether a change to `active` is still under way: loading, mixing or playing its stinger.
     pub fn busy(&self, active: SceneId) -> bool {
         self.shown != active || self.sent || self.loading.is_some() || self.running.is_some() || self.held.is_some() || self.stinger.playing()
+    }
+
+    pub fn loading(&self) -> bool {
+        self.loading.is_some()
     }
 
     /// Start a transition if the active scene changed. Returns true if the set of sources changed.

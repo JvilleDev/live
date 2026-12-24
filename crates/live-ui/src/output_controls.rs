@@ -54,8 +54,12 @@ impl OutputControls {
         cx.notify();
     }
 
+    pub fn stream_active(&self, snap: &Snapshot) -> bool {
+        streaming(&snap.stream) || self.pending.is_some()
+    }
+
     pub fn stream_button(&self, snap: &Snapshot) -> Stateful<Div> {
-        let active = streaming(&snap.stream) || self.pending.is_some();
+        let active = self.stream_active(snap);
         let label = if active { "Stop Streaming" } else { "Start Streaming" };
         let mut button = control_button("toggle-stream", label, !active, active)
             .role(Role::Button)

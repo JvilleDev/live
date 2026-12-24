@@ -1,8 +1,8 @@
-//! Kick and YouTube accounts, used to change the stream's title and category. Sending video to them
-//! needs no account: that is a destination with its stream key.
+//! Kick, YouTube and Restream accounts, used to change the stream's title and category and to read
+//! chat. Sending video to them needs no account: that is a destination with its stream key.
 //!
 //! Each platform wants an application registered by whoever signs in, so the user enters its ID and
-//! secret. They are stored encrypted with the sign-in. Sign-in is OAuth with PKCE: the browser comes
+//! secret, unless the program was built with one (see `build.rs`). What the user enters is stored encrypted with the sign-in. Sign-in is OAuth with PKCE: the browser comes
 //! back to a port of this computer. Tokens and secrets are never logged or put in error messages.
 
 use crate::{Service, secrets};
@@ -19,16 +19,19 @@ use std::{
 };
 
 const PORT: u16 = 47801;
-/// Must be written exactly like this in the Kick application; Google accepts any local port.
+/// Must be written exactly like this in the Kick and Restream applications; Google accepts any local port.
 pub const REDIRECT_URI: &str = "http://localhost:47801/callback";
 const SIGN_IN_TIME: Duration = Duration::from_secs(300);
 const KICK_API: &str = "https://api.kick.com/public";
-const GOOGLE_API: &str = "https://youtube.googleapis.com/youtube/v3";
+pub(crate) const GOOGLE_API: &str = "https://youtube.googleapis.com/youtube/v3";
+const RESTREAM_API: &str = "https://api.restream.io/v2";
 /// YouTube refuses longer titles.
 const YOUTUBE_TITLE: usize = 100;
 
-/// The platforms that can be connected.
-pub const PLATFORMS: [Service; 2] = [Service::Kick, Service::Youtube];
+/// The platforms whose title can be changed.
+pub const PLATFORMS: [Service; 1] = [Service::Youtube];
+/// The accounts that can be connected.
+pub const ACCOUNTS: [Service; 2] = [Service::Youtube, Service::Restream];
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Link {
@@ -52,6 +55,19 @@ pub struct Account {
     pub has_keys: bool,
 }
 
+/// The application the program was built with, as ID and secret.
+fn built_in(service: Service) -> Option<(&'static str, &'static str)> {
+    match service {
+        Service::Restream => option_env!("LIVE_RESTREAM_CLIENT_ID").zip(option_env!("LIVE_RESTREAM_CLIENT_SECRET")),
+        _ => None,
+    }
+}
+
+/// Whether signing in needs no application of the user's own.
+pub fn has_built_in(service: Service) -> bool {
+    built_in(service).is_some()
+}
+
 /// What is kept between runs.
 #[derive(Clone, Default)]
 struct Keys {
@@ -65,12 +81,20 @@ impl Keys {
     fn load(service: Service) -> Option<Self> {
         let v: Value = serde_json::from_str(&secrets::load_account(file(service))?).ok()?;
         let field = |name: &str| v[name].as_str().unwrap_or_default().to_string();
-        let keys = Self { client_id: field("client_id"), client_secret: field("client_secret"), refresh_token: field("refresh_token"), name: field("name") };
+        let mut keys = Self { client_id: field("client_id"), client_secret: field("client_secret"), refresh_token: field("refresh_token"), name: field("name") };
+        // Left empty on disk for the built-in application, so that an update can replace it.
+        if keys.client_id.is_empty() {
+            if let Some((id, secret)) = built_in(service) {
+                (keys.client_id, keys.client_secret) = (id.into(), secret.into());
+            }
+        }
         (!keys.client_id.is_empty()).then_some(keys)
     }
 
     fn save(&self, service: Service) -> Result<(), String> {
-        let v = json!({ "client_id": self.client_id, "client_secret": self.client_secret, "refresh_token": self.refresh_token, "name": self.name });
+        let own = built_in(service) != Some((self.client_id.as_str(), self.client_secret.as_str()));
+        let (id, secret) = if own { (self.client_id.as_str(), self.client_secret.as_str()) } else { ("", "") };
+        let v = json!({ "client_id": id, "client_secret": secret, "refresh_token": self.refresh_token, "name": self.name });
         secrets::save_account(file(service), &v.to_string())
     }
 }
@@ -78,12 +102,13 @@ impl Keys {
 fn file(service: Service) -> &'static str {
     match service {
         Service::Youtube => "youtube.session",
+        Service::Restream => "restream.session",
         _ => "kick.session",
     }
 }
 
 fn index(service: Service) -> Option<usize> {
-    PLATFORMS.iter().position(|p| *p == service)
+    ACCOUNTS.iter().position(|p| *p == service)
 }
 
 struct Slot {
@@ -95,13 +120,13 @@ struct Slot {
 }
 
 pub struct Accounts {
-    slots: [Arc<Slot>; 2],
+    slots: [Arc<Slot>; ACCOUNTS.len()],
 }
 
 impl Accounts {
     /// Stored sign-ins count as connected; what each platform has now is asked in the background.
     pub fn start() -> Self {
-        let slots = PLATFORMS.map(|service| {
+        let slots = ACCOUNTS.map(|service| {
             let keys = Keys::load(service);
             let mut account = Account { has_keys: keys.is_some(), ..Default::default() };
             if let Some(keys) = keys.filter(|k| !k.refresh_token.is_empty()) {
@@ -112,6 +137,10 @@ impl Accounts {
             if connected {
                 let slot = slot.clone();
                 spawn(move || {
+                    // Restream replaces the token on each renewal and its chat renews it at once.
+                    if service == Service::Restream {
+                        return;
+                    }
                     if let Err(e) = access(service, &slot).and_then(|token| read(service, &slot, &token)) {
                         slot.state.lock().unwrap().error = Some(e);
                     }
@@ -126,6 +155,17 @@ impl Accounts {
         index(service).map(|i| self.slots[i].state.lock().unwrap().clone()).unwrap_or_default()
     }
 
+    /// A number that changes with each sign-in; `None` while not connected.
+    pub(crate) fn session(&self, service: Service) -> Option<u64> {
+        let slot = &self.slots[index(service)?];
+        matches!(slot.state.lock().unwrap().link, Link::Connected { .. }).then(|| slot.turn.load(Ordering::SeqCst))
+    }
+
+    /// A fresh access token. May wait on the network.
+    pub(crate) fn token(&self, service: Service) -> Result<String, String> {
+        access(service, &self.slots[index(service).ok_or("that platform cannot be connected")?])
+    }
+
     /// Start signing in and give the address to open in the browser. With both fields empty, the
     /// stored application is used again.
     pub fn connect(&self, service: Service, client_id: &str, client_secret: &str) -> Result<String, String> {
@@ -133,7 +173,9 @@ impl Accounts {
         let (client_id, client_secret) = (client_id.trim(), client_secret.trim());
         let keys = match (client_id.is_empty(), client_secret.is_empty()) {
             (false, false) => Keys { client_id: client_id.into(), client_secret: client_secret.into(), ..Default::default() },
-            (true, true) => Keys::load(service).ok_or("Enter the application's ID and secret.")?,
+            (true, true) => Keys::load(service)
+                .or_else(|| built_in(service).map(|(id, secret)| Keys { client_id: id.into(), client_secret: secret.into(), ..Default::default() }))
+                .ok_or("Enter the application's ID and secret.")?,
             _ => return Err("Enter both the application's ID and its secret.".into()),
         };
         let turn = slot.turn.fetch_add(1, Ordering::SeqCst) + 1;
@@ -219,6 +261,8 @@ fn listen(slot: &Slot, turn: u64) -> Result<TcpListener, String> {
 
 fn authorize_url(service: Service, client_id: &str, state: &str, challenge: &str) -> String {
     let (base, scope, extra) = match service {
+        // What the application may do is chosen in Restream's developer page.
+        Service::Restream => return format!("https://api.restream.io/login?response_type=code&client_id={}&redirect_uri={}&state={state}", encode(client_id), encode(REDIRECT_URI)),
         Service::Youtube => ("https://accounts.google.com/o/oauth2/v2/auth", "https://www.googleapis.com/auth/youtube", "&access_type=offline&prompt=consent"),
         _ => ("https://id.kick.com/oauth/authorize", "channel:read channel:write", ""),
     };
@@ -257,14 +301,20 @@ fn answer(mut stream: TcpStream, state: &str) -> Option<Result<String, String>> 
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line).ok()?;
     let outcome = callback(&line, state);
-    let page = match &outcome {
-        Some(Ok(_)) => "Signed in. You can close this tab and go back to Live.",
-        Some(Err(_)) => "The sign-in did not finish. Go back to Live.",
-        None => "",
-    };
+    let page = outcome.as_ref().map_or_else(String::new, |o| page(o.is_ok()));
     let status = if outcome.is_some() { "200 OK" } else { "404 Not Found" };
-    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
     outcome
+}
+
+/// What the browser shows on its way back.
+fn page(ok: bool) -> String {
+    let (state, title, text) = if ok {
+        ("ok", "Account connected!", "You can close this tab and go back to Live.")
+    } else {
+        ("error", "Could not connect", "Go back to Live and try again.")
+    };
+    include_str!("signed_in.html").replace("{{state}}", state).replace("{{title}}", title).replace("{{text}}", text)
 }
 
 /// The code in the request line of the browser's return, if it belongs to this sign-in.
@@ -281,7 +331,12 @@ fn callback(request: &str, state: &str) -> Option<Result<String, String>> {
 }
 
 fn finish(service: Service, slot: &Slot, turn: u64, mut keys: Keys, code: &str, verifier: &str) -> Result<(), String> {
-    let tokens = token(service, &keys, &[("grant_type", "authorization_code"), ("code", code), ("code_verifier", verifier), ("redirect_uri", REDIRECT_URI)]).map_err(|e| e.message)?;
+    let mut grant = vec![("grant_type", "authorization_code"), ("code", code), ("redirect_uri", REDIRECT_URI)];
+    // Restream has no PKCE.
+    if service != Service::Restream {
+        grant.push(("code_verifier", verifier));
+    }
+    let tokens = token(service, &keys, &grant).map_err(|e| e.message)?;
     keys.refresh_token = tokens["refresh_token"].as_str().ok_or("The platform gave no lasting sign-in.")?.to_string();
     let access = tokens["access_token"].as_str().ok_or("The platform gave no token.")?.to_string();
     let found = read(service, slot, &access)?;
@@ -352,6 +407,7 @@ fn parse(service: Service, result: Result<ureq::Response, ureq::Error>) -> Resul
 fn token(service: Service, keys: &Keys, grant: &[(&str, &str)]) -> Result<Value, Failure> {
     let url = match service {
         Service::Youtube => "https://oauth2.googleapis.com/token",
+        Service::Restream => "https://api.restream.io/oauth/token",
         _ => "https://id.kick.com/oauth/token",
     };
     let mut form = vec![("client_id", keys.client_id.as_str()), ("client_secret", keys.client_secret.as_str())];
@@ -360,7 +416,7 @@ fn token(service: Service, keys: &Keys, grant: &[(&str, &str)]) -> Result<Value,
     parse(service, agent.post(url).send_form(&form))
 }
 
-fn call(service: Service, token: &str, method: &str, url: &str, query: &[(&str, &str)], body: Option<Value>) -> Result<Value, String> {
+pub(crate) fn call(service: Service, token: &str, method: &str, url: &str, query: &[(&str, &str)], body: Option<Value>) -> Result<Value, String> {
     let mut request = agent()?.request(method, url).set("Authorization", &format!("Bearer {token}"));
     for (name, value) in query {
         request = request.query(name, value);
@@ -377,6 +433,11 @@ fn call(service: Service, token: &str, method: &str, url: &str, query: &[(&str, 
 /// Note what the channel has now and give its name.
 fn read(service: Service, slot: &Slot, token: &str) -> Result<String, String> {
     match service {
+        // Only a name to show: an application without the profile scope still works.
+        Service::Restream => {
+            let v = call(service, token, "GET", &format!("{RESTREAM_API}/user/profile"), &[], None);
+            Ok(v.ok().and_then(|v| v["username"].as_str().map(str::to_string)).unwrap_or_else(|| "Restream".into()))
+        }
         Service::Youtube => {
             let v = call(service, token, "GET", &format!("{GOOGLE_API}/channels"), &[("part", "snippet"), ("mine", "true")], None)?;
             Ok(v["items"][0]["snippet"]["title"].as_str().ok_or("This Google account has no YouTube channel.")?.to_string())

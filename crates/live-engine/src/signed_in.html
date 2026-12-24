@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en" class="{{state}}">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live</title>
+<style>
+  * { margin: 0; box-sizing: border-box; }
+  body { min-height: 100vh; display: grid; place-items: center; align-content: center; padding: 24px; background: radial-gradient(circle at 50% 35%, #26272d, #141518 70%); color: #ececee; font: 15px/1.5 "Segoe UI", system-ui, sans-serif; text-align: center; }
+  main { width: min(420px, 100%); padding: 40px 32px 32px; background: #1e1f22; border: 1px solid #3b3c42; border-radius: 16px; box-shadow: 0 24px 60px #0008; animation: rise .45s cubic-bezier(.2,.8,.2,1) both; }
+  .badge { width: 76px; height: 76px; margin: 0 auto 22px; border-radius: 50%; display: grid; place-items: center; color: #3ecf74; background: #3ecf7422; animation: pop .5s .15s cubic-bezier(.3,1.6,.5,1) both; }
+  .error .badge { color: #e5484d; background: #e5484d22; }
+  svg { width: 40px; height: 40px; fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+  .ok .no, .error .yes { display: none; }
+  h1 { font-size: 22px; margin-bottom: 8px; }
+  p { color: #a4a6ae; }
+  .hint { margin-top: 24px; padding-top: 18px; border-top: 1px solid #33343a; font-size: 13px; }
+  kbd { font: 12px inherit; padding: 2px 7px; border: 1px solid #4a4b52; border-bottom-width: 2px; border-radius: 5px; color: #ececee; }
+  .brand { margin-top: 22px; font-size: 12px; font-weight: 700; letter-spacing: .3em; color: #6d6f78; }
+  .brand i { display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: #e5484d; vertical-align: 1px; }
+  @keyframes rise { from { opacity: 0; transform: translateY(18px); } }
+  @keyframes pop { from { opacity: 0; transform: scale(.5); } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+</style>
+<main>
+  <div class="badge">
+    <svg class="yes" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+    <svg class="no" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg>
+  </div>
+  <h1 id="title">{{title}}</h1>
+  <p id="text">{{text}}</p>
+  <p class="hint" id="hint">Close this tab with <kbd>Ctrl</kbd> + <kbd>W</kbd></p>
+</main>
+<div class="brand"><i></i>LIVE</div>
+<script>
+  // The address carries the sign-in's one-time code: take it out of the bar and the history.
+  history.replaceState(null, "", "/callback");
+  if (navigator.language.startsWith("es")) {
+    const ok = document.documentElement.className === "ok";
+    document.documentElement.lang = "es";
+    title_(ok ? "¡Cuenta conectada!" : "No se pudo conectar", ok ? "Ya puedes cerrar esta pestaña y volver a Live." : "Vuelve a Live e inténtalo de nuevo.");
+    document.getElementById("hint").innerHTML = "Cierra esta pestaña con <kbd>Ctrl</kbd> + <kbd>W</kbd>";
+  }
+  function title_(a, b) {
+    document.getElementById("title").textContent = a;
+    document.getElementById("text").textContent = b;
+  }
+</script>
+</html>

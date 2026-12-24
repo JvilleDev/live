@@ -10,7 +10,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::{App,Context, Div, ElementId, Entity, FontWeight, Global, KeyDownEvent, IntoElement, PathPromptOptions, Render, SharedString, Stateful, Subscription, Window, div, prelude::*, px, rgb, rgba};
 use live_engine::discord::Link;
-use live_engine::{Engine, EncoderChoice, Service, StreamState, Studio, Transition, VideoPatch, hotkeys, platforms, secrets, twitch::Login};
+use live_engine::{Destination, Engine, EncoderChoice, Service, StreamState, Studio, Transition, VideoPatch, hotkeys, platforms, secrets, twitch::Login};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -34,18 +34,24 @@ pub fn request_connections(cx: &mut App) {
 #[derive(Clone, Copy, PartialEq)]
 enum Section {
     Video,
-    Output,
+    Streaming,
+    Recording,
     Connections,
+    Commands,
+    Remote,
     Hotkeys,
     General,
 }
 
-const SECTIONS: [(Section, &str, &str); 5] = [
-    (Section::General, "General", "sliders-horizontal"),
-    (Section::Video, "Video", "monitor"),
-    (Section::Output, "Output", "film"),
-    (Section::Connections, "Connections", "radio"),
-    (Section::Hotkeys, "Hotkeys", "keyboard"),
+const SECTIONS: &[(Section, &str, &str, &str)] = &[
+    (Section::General, "General", "sliders-horizontal", "Workspace"),
+    (Section::Hotkeys, "Hotkeys", "keyboard", "Workspace"),
+    (Section::Video, "Video", "monitor", "Broadcast"),
+    (Section::Streaming, "Streaming", "radio", "Broadcast"),
+    (Section::Recording, "Recording", "film", "Broadcast"),
+    (Section::Connections, "Connections", "globe", "Broadcast"),
+    (Section::Commands, "Chat commands", "message-square", "Community"),
+    (Section::Remote, "Remote access", "smartphone", "Advanced"),
 ];
 
 const CANVAS: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (2560, 1440)];
@@ -53,22 +59,66 @@ const OUTPUT: [(u32, u32); 4] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 
 /// The width of the control at the right of a setting.
 const CONTROL: f32 = 320.0;
 
+/// A network, with everything Live can do with it: its account and where it is streamed to.
 #[derive(Clone, Copy, PartialEq)]
-enum Connection {
+enum Network {
     Twitch,
+    Youtube,
+    Restream,
+    Custom,
     Discord,
-    Account(Service),
-    Destination(Service),
+}
+
+impl Network {
+    const ALL: [Network; 5] = [Self::Twitch, Self::Youtube, Self::Restream, Self::Custom, Self::Discord];
+
+    /// The kind of stream destination it takes; Twitch's comes with its account.
+    fn service(self) -> Option<Service> {
+        match self {
+            Self::Youtube => Some(Service::Youtube),
+            Self::Restream => Some(Service::Restream),
+            Self::Custom => Some(Service::Custom),
+            Self::Twitch | Self::Discord => None,
+        }
+    }
+
+    fn account(self) -> Option<Service> {
+        self.service().filter(|s| platforms::ACCOUNTS.contains(s))
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Twitch => "Twitch",
+            Self::Discord => "Discord",
+            Self::Youtube => Service::Youtube.label(),
+            Self::Restream => Service::Restream.label(),
+            Self::Custom => Service::Custom.label(),
+        }
+    }
+
+    fn logo(self) -> gpui_kit::component::Icon {
+        match self.service() {
+            Some(service) => crate::brands::logo(service),
+            None if self == Self::Discord => crate::brands::discord(),
+            None => crate::brands::twitch(),
+        }
+    }
+
+    fn row(self) -> Div {
+        div().w_full().flex().items_center().gap(px(10.)).child(self.logo()).child(div().flex_1().child(self.label()))
+    }
 }
 
 pub struct SettingsDialog {
-    selected_connection: Connection,
-    pending_connections: Vec<Connection>,
+    selected_connection: Network,
+    /// Added while the program runs, newest first: they are listed before the rest.
+    added: Vec<Network>,
     engine: Arc<Engine>,
     updates: Entity<Updates>,
     motion: Motion,
     section: Section,
     /// Name and reply of the chat command being written.
+    command_edit: Option<(String, Entity<InputState>)>,
     command_inputs: Option<(Entity<InputState>, Entity<InputState>)>,
     /// Application ID and client secret.
     discord_inputs: Option<(Entity<InputState>, Entity<InputState>)>,
@@ -101,11 +151,16 @@ struct DestinationInputs {
 
 /// A titled card of settings.
 fn card(title: &'static str, rows: Vec<Div>) -> Div {
-    let mut body = div().flex().flex_col().rounded(px(10.)).bg(rgb(0x25262a)).border_1().border_color(rgb(LINE));
+    let body = panel(rows);
+    div().flex_shrink_0().flex().flex_col().gap(px(8.)).child(heading(title).text_size(px(12.)).text_color(rgb(MUTED))).child(body)
+}
+
+fn panel(rows: Vec<Div>) -> Div {
+    let mut body = div().flex_shrink_0().flex().flex_col().rounded(px(10.)).bg(rgb(0x25262a)).border_1().border_color(rgb(LINE));
     for (i, row) in rows.into_iter().enumerate() {
         body = body.child(if i == 0 { row } else { row.border_t_1().border_color(rgb(LINE)) });
     }
-    div().flex_shrink_0().flex().flex_col().gap(px(8.)).child(heading(title).text_size(px(12.)).text_color(rgb(MUTED))).child(body)
+    body
 }
 
 fn hint(text: impl Into<SharedString>) -> Div {
@@ -185,9 +240,10 @@ impl SettingsDialog {
             updates,
             motion: Motion::default(),
             section: Section::General,
+            command_edit: None,
             command_inputs: None,
-            selected_connection: Connection::Destination(Service::Restream),
-            pending_connections: Vec::new(),
+            selected_connection: Network::Restream,
+            added: Vec::new(),
             discord_inputs: None,
             account_inputs: HashMap::new(),
             title_input: None,
@@ -288,12 +344,12 @@ impl SettingsDialog {
             "Resolution and frame rate",
             vec![
                 setting("Base (canvas) resolution", "Where you place your sources. Changing it does not move them.", canvas),
-                setting("Output resolution", "What your viewers and recordings get.", output),
-                setting("Frame rate", "", fps),
+                setting("Output resolution", "Stream resolution. Recordings use this size unless customized.", output),
+                setting("Frame rate", "Shared by streaming and recording.", fps),
                 setting("Integrated graphics", "Automatic encoder, 3500 kbps and 360p preview. Keeps your canvas size.", low_power),
             ],
         );
-        self.locked_note().into_iter().chain([card]).collect()
+        self.locked_note().into_iter().chain([crate::components::disabled_when(card, self.outputting())]).collect()
     }
 
     fn output(&mut self, studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
@@ -368,6 +424,55 @@ impl SettingsDialog {
                 setting("Adaptive quantization", "Spends more bits where the eye notices. NVENC only.", aq),
             ],
         );
+        let profile = hint(format!("These belong to the profile \"{}\".", studio.profile));
+        let snap = self.engine.snapshot();
+        let gpu = snap.gpu_name.clone().unwrap_or_else(|| "unknown GPU".into());
+        let running = snap.encoder_name.clone().unwrap_or_else(|| format!("H.264 ({})", v.encoder.label()));
+        let hardware = hint(format!("{running} \u{00b7} {gpu} \u{00b7} AAC 48 kHz 160 kbps"));
+        self.locked_note().into_iter().chain([crate::components::disabled_when(encoder, self.outputting()), hardware, profile]).collect()
+    }
+
+    fn change_recording(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut live_core::VideoOutputConfig)) {
+        if self.outputting() {
+            self.error = Some("Stop streaming and recording to change output settings.".into());
+            cx.notify();
+            return;
+        }
+        self.apply(cx, |studio| {
+            change(&mut studio.video);
+            Ok(())
+        });
+    }
+
+    fn recording(&mut self, studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
+        let v = &studio.video;
+        let shared = v.recording.is_none();
+        let toggle = switch("rec-match", shared).on_click(cx.listener(move |this, _, _, cx| {
+            this.change_recording(cx, |video| video.recording = shared.then(|| video.stream_video()));
+        }));
+        let mut rows = vec![setting("Use stream settings", "Follow changes to stream quality automatically.", toggle)];
+        if let Some(custom) = v.recording {
+            let size = |(w, h): (u32, u32)| format!("{w} x {h}");
+            let resolution = self.picker("rec-size", size(custom.size), OUTPUT.map(|s| (size(s), s)).to_vec(), cx, |this, size, cx| {
+                this.change_recording(cx, |v| if let Some(r) = &mut v.recording { r.size = size });
+            });
+            let backend = self.picker("rec-encoder", custom.encoder.label(), EncoderChoice::ALL.map(|e| (e.label().to_string(), e)).to_vec(), cx, |this, encoder, cx| {
+                this.change_recording(cx, |v| if let Some(r) = &mut v.recording { r.encoder = encoder });
+            });
+            let rate = self.slider("rec-bitrate", (500., 50000., 100.), custom.bitrate_kbps as f32, |this, value, cx| {
+                this.change_recording(cx, |v| if let Some(r) = &mut v.recording { r.bitrate_kbps = value.round() as u32 });
+            }, window, cx);
+            rows.push(setting("Resolution", "Scaled from the same canvas.", resolution));
+            rows.push(setting("Video encoder", "H.264", backend));
+            rows.push(setting("Video bitrate", "Higher rates increase file size.", ranged(&rate, format!("{} kbps", custom.bitrate_kbps))));
+        }
+        let quality = v.recording.unwrap_or_else(|| v.stream_video());
+        let mode = if v.separate_recording().is_some() {
+            "Simultaneous streaming and recording will use two video encoders. Audio stays shared."
+        } else {
+            "Streaming and recording share one video encoder and one audio encoder."
+        };
+        rows.push(block().child(about(format!("{} x {}  /  {} fps  /  {} kbps", quality.size.0, quality.size.1, v.fps, quality.bitrate_kbps), mode)));
         let folder = if studio.record_dir.is_empty() { "Videos\\Live (default)".to_string() } else { studio.record_dir.clone() };
         let choose = button("rec-dir", "Choose\u{2026}").help("Pick the folder where recordings are saved").on_click(cx.listener(|_, _, _, cx| {
             let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
@@ -392,68 +497,76 @@ impl SettingsDialog {
                 })
             }))
         });
-        let recording = card(
-            "Recording",
-            vec![setting("Folder for recordings", folder, div().flex().gap(px(8.)).children(reset).child(choose))],
-        );
-        let profile = hint(format!("These belong to the profile \"{}\".", studio.profile));
-        let snap = self.engine.snapshot();
-        let gpu = snap.gpu_name.clone().unwrap_or_else(|| "unknown GPU".into());
-        let running = snap.encoder_name.clone().unwrap_or_else(|| format!("H.264 ({})", v.encoder.label()));
-        let hardware = hint(format!("{running} \u{00b7} {gpu} \u{00b7} AAC 48 kHz 160 kbps"));
-        self.locked_note().into_iter().chain([encoder, recording, hardware, profile]).collect()
+        let file = card("Files", vec![
+            setting("Recording folder", folder, div().flex().gap(px(8.)).children(reset).child(choose)),
+            block().child(hint("Live records to MKV and converts to MP4 without re-encoding when you stop.")),
+        ]);
+        self.locked_note().into_iter().chain([crate::components::disabled_when(card("Recording quality", rows), self.outputting()), file, hint(format!("Profile: {}", studio.profile))]).collect()
     }
 
     fn connections(&mut self, studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
         let discord = self.engine.discord().state();
-        let mut accounts = vec![
-            (Connection::Twitch, "Twitch".to_string(), !matches!(self.engine.twitch().state().login, Login::SignedOut)),
-            (Connection::Discord, "Discord".to_string(), discord.waiting || !matches!(discord.link, Link::Off)),
-        ];
-        for service in platforms::PLATFORMS {
-            let state = self.engine.accounts().state(service);
-            accounts.push((Connection::Account(service), format!("{} account", service.label()), state.has_keys || !matches!(state.link, platforms::Link::Off)));
-        }
-        let mut choices: Vec<_> = accounts.iter()
-            .filter(|(kind, _, active)| !active && !self.pending_connections.contains(kind))
-            .map(|(kind, name, _)| (name.clone(), *kind))
-            .collect();
-        choices.extend(Service::ALL.map(|service| (format!("{} stream", service.label()), Connection::Destination(service))));
-        let (label, selected) = choices.iter().find(|(_, kind)| *kind == self.selected_connection).unwrap_or(&choices[0]).clone();
-        let picker = self.picker("connection-type", label, choices, cx, |this, kind, cx| {
-            this.selected_connection = kind;
-            cx.notify();
+        let signed_out = matches!(self.engine.twitch().state().login, Login::SignedOut);
+        let connected: Vec<Network> = Network::ALL.into_iter().filter(|network| match network {
+            Network::Twitch => !signed_out,
+            Network::Discord => discord.waiting || !matches!(discord.link, Link::Off),
+            _ => network.account().is_some_and(|service| {
+                let state = self.engine.accounts().state(service);
+                state.has_keys || !matches!(state.link, platforms::Link::Off)
+            }),
+        }).collect();
+        let has_stream = |network: Network| network.service().is_some_and(|s| studio.available_destinations().any(|d| d.service == s));
+        let shown = |network: Network| self.added.contains(&network) || connected.contains(&network) || has_stream(network);
+        // Another stream can always be added; an account only once.
+        let choices: Vec<Network> = Network::ALL.into_iter().filter(|n| n.service().is_some() || !shown(*n)).collect();
+        let order: Vec<Network> = self.added.iter().copied().chain(Network::ALL.into_iter().filter(|n| !self.added.contains(n) && shown(*n))).collect();
+
+        let selected = if choices.contains(&self.selected_connection) { self.selected_connection } else { choices[0] };
+        let me = cx.entity().downgrade();
+        let trigger = select("connection-type", selected.row()).w(px(CONTROL)).h(px(34.));
+        let picker = dropdown(trigger, move |_| {
+            choices.iter().copied().map(|network| {
+                let me = me.clone();
+                Entry::Custom(
+                    std::rc::Rc::new(move || network.row()),
+                    std::rc::Rc::new(move |_, cx| {
+                        let _ = me.update(cx, |this, cx| {
+                            this.selected_connection = network;
+                            cx.notify();
+                        });
+                    }),
+                )
+            }).collect()
         });
-        let add = primary_button("connection-add", "Add").on_click(cx.listener(move |this, _, _, cx| {
-            if let Connection::Destination(service) = selected {
+        // A network that is not listed yet opens its card; one that is gets one more stream.
+        let new = !shown(selected);
+        let add = primary_button("connection-add", "Add").help("Show this network at the top, to set it up").on_click(cx.listener(move |this, _, _, cx| {
+            this.added.retain(|n| *n != selected);
+            this.added.insert(0, selected);
+            if let Some(service) = selected.service().filter(|_| !new || selected.account().is_none()) {
                 this.apply(cx, |s| {
                     s.add_destination(service);
                     Ok(())
                 });
-            } else {
-                this.pending_connections.push(selected);
-                this.selected_connection = Connection::Destination(Service::Restream);
-                cx.notify();
             }
+            cx.notify();
         }));
         let mut cards = vec![wrap_row().child(picker).child(add)];
-        if !studio.destinations.is_empty() {
-            cards.extend(self.destinations(studio, window, cx));
+        if studio.available_destinations().next().is_some() {
+            cards.push(hint("Each enabled destination uses upload bandwidth. Changes apply to your next stream."));
         }
-        for (i, (kind, name, active)) in accounts.into_iter().enumerate() {
-            if active {
-                self.pending_connections.retain(|k| *k != kind);
-            } else if !self.pending_connections.contains(&kind) {
-                continue;
-            }
-            let mut header = div().flex().items_center().justify_between().child(heading(name));
-            if !active {
-                header = header.child(button(("connection-cancel", i), "Cancel").on_click(cx.listener(move |this, _, _, cx| {
-                    this.pending_connections.retain(|k| *k != kind);
-                    match kind {
-                        Connection::Discord => this.discord_inputs = None,
-                        Connection::Account(service) => {
-                            this.account_inputs.remove(if service == Service::Youtube { "yt-id" } else { "kick-id" });
+        for (i, network) in order.into_iter().enumerate() {
+            let mut header = div().flex_shrink_0().flex().items_center().gap(px(10.)).child(network.logo()).child(heading(network.label()).flex_1());
+            if !connected.contains(&network) && !has_stream(network) {
+                header = header.child(button(("connection-cancel", i), "Cancel").help("Take this network off the list").on_click(cx.listener(move |this, _, _, cx| {
+                    this.added.retain(|n| *n != network);
+                    match network {
+                        Network::Discord => this.discord_inputs = None,
+                        Network::Youtube => {
+                            this.account_inputs.remove("yt-id");
+                        }
+                        Network::Restream => {
+                            this.account_inputs.remove("rs-id");
                         }
                         _ => {}
                     }
@@ -461,40 +574,56 @@ impl SettingsDialog {
                 })));
             }
             cards.push(header);
-            match kind {
-                Connection::Twitch => {
-                    cards.push(self.twitch_destination(studio, cx));
-                    cards.extend(self.twitch(studio, window, cx));
-                    cards.extend(self.chat_commands(studio, window, cx));
+            match network {
+                Network::Twitch => cards.extend(self.twitch(studio, window, cx)),
+                Network::Discord => cards.extend(self.discord(window, cx)),
+                _ => {}
+            }
+            if let Some(service) = network.service() {
+                for (n, d) in studio.available_destinations().enumerate().filter(|(_, d)| d.service == service) {
+                    cards.push(self.destination(n, d, window, cx));
                 }
-                Connection::Discord => cards.extend(self.discord(window, cx)),
-                Connection::Account(service) => cards.extend(self.account(service, window, cx)),
-                Connection::Destination(_) => unreachable!(),
+                if let Some(service) = network.account() {
+                    if !has_stream(network) {
+                        let stream = button(("connection-stream", i), "Add stream key").help("Send video there too").on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply(cx, |s| {
+                                s.add_destination(service);
+                                Ok(())
+                            })
+                        }));
+                        cards.push(panel(vec![setting("Stream", "Not streaming there yet.", stream)]));
+                    }
+                    cards.extend(self.account(service, window, cx));
+                }
             }
         }
         cards
     }
 
-    /// A Kick or YouTube account, for changing the title and category from Stream Info.
+    /// A Kick or YouTube account, for changing the title and category from Stream Info, or the
+    /// Restream one, for reading its chat.
     fn account(&mut self, service: Service, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
         let account = self.engine.accounts().state(service);
         let name = service.label();
-        let youtube = service == Service::Youtube;
-        let (id_key, secret_key, connect_key, off_key, portal_key) = if youtube {
-            ("yt-id", "yt-secret", "yt-connect", "yt-off", "yt-portal")
-        } else {
-            ("kick-id", "kick-secret", "kick-connect", "kick-off", "kick-portal")
+        let (id_key, secret_key, connect_key, off_key, portal_key) = match service {
+            Service::Youtube => ("yt-id", "yt-secret", "yt-connect", "yt-off", "yt-portal"),
+            Service::Restream => ("rs-id", "rs-secret", "rs-connect", "rs-off", "rs-portal"),
+            _ => ("kick-id", "kick-secret", "kick-connect", "kick-off", "kick-portal"),
         };
-        let mut cards = vec![hint(format!("Lets Stream Info change what {name} shows. To send video there, add it above with its stream key."))];
+        let mut cards = vec![hint(match service {
+            Service::Restream => "Shows the chat of the channels connected in Restream in the Chat panel. Streaming there is set up with its stream key, not with this account.".to_string(),
+            Service::Youtube => "Lets Stream Info change what YouTube shows, and brings its live chat to the Chat panel. Streaming there is set up with its stream key, not with this account.".to_string(),
+            _ => format!("Lets Stream Info change what {name} shows. Streaming there is set up with its stream key, not with this account."),
+        })];
         let forget = |label: &'static str, cx: &mut Context<Self>| button(off_key, label).help("Forget the sign-in and your application's ID and secret").on_click(cx.listener(move |this, _, _, cx| {
             this.engine.accounts().disconnect(service);
             cx.notify();
         }));
         match account.link {
-            platforms::Link::Connected { name } => cards.push(card("Account", vec![setting(name, "Connected", forget("Disconnect", cx))])),
+            platforms::Link::Connected { name } => cards.push(panel(vec![setting(name, "Connected", forget("Disconnect", cx))])),
             platforms::Link::Waiting { url } => {
                 let open = button(connect_key, "Open again").help("Open the sign-in page in your browser again").on_click(move |_, _, cx| cx.open_url(&url));
-                cards.push(card("Account", vec![setting("Waiting", "Accept in the browser window that opened.", div().flex().gap(px(8.)).child(open).child(forget("Cancel", cx)))]));
+                cards.push(panel(vec![setting("Waiting", "Accept in the browser window that opened.", div().flex().gap(px(8.)).child(open).child(forget("Cancel", cx)))]));
             }
             platforms::Link::Off => {
                 let (id, secret) = self
@@ -519,7 +648,13 @@ impl SettingsDialog {
                     }
                     cx.notify();
                 }));
-                let (address, steps): (&str, Vec<String>) = if youtube {
+                let (address, steps): (&str, Vec<String>) = if service == Service::Restream {
+                    ("https://developers.restream.io/apps", vec![
+                        "1. In Restream's developer page, open your application or create one.".into(),
+                        format!("2. Add {} to its Redirect URIs and select the scopes chat.read, channels.read and profile.read.", platforms::REDIRECT_URI),
+                        "3. Copy its Client ID and Client Secret here, then accept in the browser.".into(),
+                    ])
+                } else if service == Service::Youtube {
                     ("https://console.cloud.google.com/apis/credentials", vec![
                         "1. In Google Cloud, create a project and enable \"YouTube Data API v3\".".into(),
                         "2. Set up the consent screen as External and add your account as a test user.".into(),
@@ -533,7 +668,7 @@ impl SettingsDialog {
                         "3. Copy its Client ID and Client Secret here, then accept in the browser.".into(),
                     ])
                 };
-                let portal = button(portal_key, "Open developer page").on_click(move |_, _, cx| cx.open_url(address));
+                let portal = button(portal_key, "Open developer page").help("Open the platform's developer page in your browser").on_click(move |_, _, cx| cx.open_url(address));
                 let mut help = block();
                 for step in steps {
                     help = help.child(hint(step));
@@ -543,6 +678,12 @@ impl SettingsDialog {
                     block().child(about("Client ID", "")).child(Input::new(&id)),
                     block().child(about("Client secret", "")).child(Input::new(&secret)),
                 ];
+                if platforms::has_built_in(service) {
+                    // The program brings its own application: there is nothing to type.
+                    cards.push(panel(vec![setting(name, "Accept in the browser window that opens.", connect)]));
+                    cards.extend(account.error.map(error_text));
+                    return cards;
+                }
                 if account.has_keys {
                     rows.push(block().child(hint("The application is saved: leave both empty to sign in with it again.")));
                 }
@@ -563,59 +704,61 @@ impl SettingsDialog {
                 Ok(())
             })
         }));
-        let about_twitch = if signed_in { "Uses the connected account's key." } else { "Connect the account below to use it." };
-        card("Stream output", vec![setting("Stream to Twitch", about_twitch, toggle)])
+        let about_twitch = if signed_in { "Uses the connected account's key." } else { "Sign in to send video here." };
+        setting("Direct stream", about_twitch, toggle)
     }
 
-    fn destinations(&mut self, studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
-        let mut cards = vec![
-            heading("Stream to"),
-            hint("Every destination that is on receives the stream at once, and each one needs its own share of your upload speed. Changes apply the next time you start streaming."),
-        ];
-        for (i, d) in studio.destinations.iter().enumerate() {
-            let (id, on) = (d.id, d.enabled);
-            let inputs = self.destination_inputs.entry(id).or_insert_with(|| {
-                let server = cx.new(|cx| InputState::new(window, cx).placeholder("rtmps://server/app"));
-                server.update(cx, |s, cx| s.set_value(d.server.clone(), window, cx));
-                let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Paste the stream key"));
-                let watch_server = cx.subscribe(&server, move |this, input, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                        let typed = input.read(cx).value().to_string();
-                        this.apply(cx, |s| s.set_destination_server(id, &typed));
-                    }
-                });
-                let watch_key = cx.subscribe_in(&key, window, move |this, input, event, window, cx| {
-                    let typed = input.read(cx).value().trim().to_string();
-                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) && !typed.is_empty() {
-                        this.error = secrets::save_destination_key(id, &typed).err();
-                        if this.error.is_none() {
-                            input.update(cx, |s, cx| s.set_value("", window, cx));
-                        }
-                        cx.notify();
-                    }
-                });
-                DestinationInputs { server, key, _watch: [watch_server, watch_key] }
-            });
-            let (server, key) = (inputs.server.clone(), inputs.key.clone());
-            let toggle = switch(("dest-on", i), on).help(if on { "On: the stream is sent here. Click to leave it out" } else { "Off. Click to send the stream here too" }).on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.set_destination_enabled(id, !on))));
-            let remove = button(("dest-remove", i), "Remove").help("Delete this destination and its saved stream key").on_click(cx.listener(move |this, _, _, cx| {
-                this.apply(cx, |s| s.remove_destination(id));
-                if this.error.is_none() {
-                    secrets::delete_destination_key(id);
-                    this.destination_inputs.remove(&id);
+    /// Where one stream goes: its server, its key and whether it is on.
+    fn destination(&mut self, i: usize, d: &Destination, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        const SAVED_KEY: &str = "************************";
+        let (id, on) = (d.id, d.enabled);
+        let inputs = self.destination_inputs.entry(id).or_insert_with(|| {
+            let server = cx.new(|cx| InputState::new(window, cx).placeholder("rtmps://server/app"));
+            server.update(cx, |s, cx| s.set_value(d.server.clone(), window, cx));
+            let placeholder = if secrets::has_destination_key(id) { SAVED_KEY } else { "Paste the stream key" };
+            let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(placeholder));
+            let watch_server = cx.subscribe(&server, move |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let typed = input.read(cx).value().to_string();
+                    this.apply(cx, |s| s.set_destination_server(id, &typed));
                 }
-            }));
-            let key_help = if secrets::has_destination_key(id) { "A key is saved. Paste another to replace it." } else { "No key saved yet." };
-            cards.push(card(
-                d.service.label(),
-                vec![
-                    setting(d.name.clone(), d.service.help(), div().flex().items_center().gap(px(10.)).child(remove).child(toggle)),
-                    block().child(about("Server URL", "")).child(Input::new(&server)),
-                    block().child(about("Stream key", key_help)).child(Input::new(&key)),
-                ],
-            ));
-        }
-        cards
+            });
+            let watch_key = cx.subscribe_in(&key, window, move |this, input, event, window, cx| {
+                let typed = input.read(cx).value().trim().to_string();
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) && !typed.is_empty() {
+                    this.error = secrets::save_destination_key(id, &typed).err();
+                    if this.error.is_none() {
+                        input.update(cx, |s, cx| {
+                            s.set_placeholder(SAVED_KEY, window, cx);
+                            s.set_value("", window, cx);
+                        });
+                    }
+                    cx.notify();
+                }
+            });
+            DestinationInputs { server, key, _watch: [watch_server, watch_key] }
+        });
+        let (server, key) = (inputs.server.clone(), inputs.key.clone());
+        let toggle = switch(("dest-on", i), on).help(if on { "On: the stream is sent here. Click to leave it out" } else { "Off. Click to send the stream here too" }).on_click(cx.listener(move |this, _, _, cx| this.apply(cx, |s| s.set_destination_enabled(id, !on))));
+        let remove = button(("dest-remove", i), "Remove").help("Delete this destination and its saved stream key").on_click(cx.listener(move |this, _, _, cx| {
+            this.apply(cx, |s| s.remove_destination(id));
+            if this.error.is_none() {
+                secrets::delete_destination_key(id);
+                this.destination_inputs.remove(&id);
+            }
+        }));
+        let header = div().flex().items_center().gap(px(10.)).px(px(16.)).py(px(12.))
+            .child(crate::brands::logo(d.service))
+            .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(d.name.clone()))
+            .child(remove).child(toggle);
+        let fields = block()
+            .child(div().flex().gap(px(14.))
+                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(6.))
+                    .child(hint("Server URL")).child(Input::new(&server)))
+                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(6.))
+                    .child(hint("Stream key")).child(Input::new(&key))))
+            .child(hint(d.service.help()));
+        panel(vec![header, fields])
     }
 
     /// Replies the connected account writes when a viewer asks with `!name`.
@@ -630,35 +773,84 @@ impl SettingsDialog {
             .clone();
         let mut rows = Vec::new();
         for (i, command) in studio.chat_commands.iter().enumerate() {
-            let gone = command.name.clone();
-            let remove = button(("command-remove", i), "Remove").help("Delete this chat command").on_click(cx.listener(move |this, _, _, cx| {
-                this.apply(cx, |s| {
-                    s.remove_chat_command(&gone);
-                    Ok(())
-                })
-            }));
-            rows.push(setting(format!("!{}", command.name), command.reply.clone(), remove));
+            let key = command.name.clone();
+            let label = code_text(format!("!{key}")).text_color(rgb(0xd1b8ff));
+            let mut row = div().flex().items_center().px(px(16.)).py(px(12.)).gap(px(10.));
+            if let Some((_, input)) = self.command_edit.as_ref().filter(|(editing, _)| editing == &key) {
+                let save = primary_button(("command-save", i), "Save").on_click(cx.listener(|this, _, _, cx| {
+                    let Some((key, input)) = this.command_edit.clone() else { return };
+                    let reply = input.read(cx).value().to_string();
+                    this.apply(cx, |s| s.set_chat_command(&key, &reply));
+                    if this.error.is_none() {
+                        this.command_edit = None;
+                    }
+                }));
+                let cancel = button(("command-cancel", i), "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                    this.command_edit = None;
+                    this.error = None;
+                    cx.notify();
+                }));
+                row = row.child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(6.)).child(label).child(Input::new(input)))
+                    .child(cancel).child(save);
+            } else {
+                let current = command.reply.clone();
+                let edit = button(("command-edit", i), "Edit").on_click(cx.listener(move |this, _, window, cx| {
+                    let input = cx.new(|cx| InputState::new(window, cx));
+                    input.update(cx, |s, cx| s.set_value(current.clone(), window, cx));
+                    this.command_edit = Some((key.clone(), input));
+                    this.error = None;
+                    cx.notify();
+                }));
+                let gone = command.name.clone();
+                let remove = button(("command-remove", i), "Remove").on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply(cx, |s| {
+                        s.remove_chat_command(&gone);
+                        Ok(())
+                    })
+                }));
+                row = row.child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(4.)).child(label).child(command.reply.clone()))
+                    .child(edit).child(remove);
+            }
+            rows.push(row);
         }
-        let add = button("command-add", "Save command").on_click(cx.listener(|this, _, window, cx| {
+        let add = primary_button("command-add", "Add command").on_click(cx.listener(|this, _, window, cx| {
             let Some((name, reply)) = this.command_inputs.clone() else { return };
             let (typed_name, typed_reply) = (name.read(cx).value().to_string(), reply.read(cx).value().to_string());
-            this.apply(cx, |s| s.set_chat_command(&typed_name, &typed_reply));
+            this.apply(cx, |s| {
+                let normalized = typed_name.trim().trim_start_matches('!').to_lowercase();
+                if s.chat_commands.iter().any(|c| c.name == normalized) {
+                    return Err("This command already exists. Use Edit to change its reply.".into());
+                }
+                s.set_chat_command(&typed_name, &typed_reply)
+            });
             if this.error.is_none() {
                 name.update(cx, |s, cx| s.set_value("", window, cx));
                 reply.update(cx, |s, cx| s.set_value("", window, cx));
             }
         }));
-        rows.push(
-            block()
-                .child(about("New command", "Answered in your own chat, at most once every 10 s. A name that exists is replaced."))
-                .child(Input::new(&name))
-                .child(Input::new(&reply))
-                .child(div().flex().justify_end().child(add)),
-        );
-        vec![card("Chat commands", rows)]
+        let composer = block()
+            .child(div().flex().items_center().gap(px(8.)).child(crate::brands::twitch()).child(heading("New command")))
+            .child(hint("Live replies in your Twitch chat at most once every 10 seconds."))
+            .child(div().flex().items_end().gap(px(12.))
+                .child(div().w(px(150.)).flex().flex_col().gap(px(6.)).child(hint("Command"))
+                    .child(div().flex().items_center().gap(px(6.)).child(code_text("!")).child(div().flex_1().min_w(px(0.)).child(Input::new(&name)))))
+                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(6.)).child(hint("Reply")).child(Input::new(&reply))))
+            .child(div().flex().items_center().justify_between().child(hint("Up to 500 characters")).child(add));
+        let mut cards = vec![panel(vec![composer])];
+        if !matches!(self.engine.twitch().state().login, Login::SignedIn(_)) {
+            cards.push(hint("Connect Twitch in Connections to activate your commands."));
+        }
+        if rows.is_empty() {
+            cards.push(block().items_center().child(icon("message-square").size(px(22.)).text_color(rgb(MUTED)))
+                .child(hint("Your saved commands will appear here.")));
+        } else {
+            cards.push(heading(format!("Saved commands ({})", rows.len())));
+            cards.push(panel(rows));
+        }
+        cards
     }
 
-    fn twitch(&mut self, _studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
+    fn twitch(&mut self, studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
         let twitch = self.engine.twitch().state();
         let signed_in = matches!(twitch.login, Login::SignedIn(_));
         let channel = twitch.channel.filter(|_| signed_in);
@@ -678,7 +870,7 @@ impl SettingsDialog {
             ),
             Login::SignedIn(user) => setting(user.name, "Connected", button("set-out", "Sign out").on_click(cx.listener(|this, _, _, _| this.engine.twitch().sign_out()))),
         };
-        let mut cards = vec![card("Twitch account (RTMPS)", vec![account])];
+        let mut cards = vec![panel(vec![account, self.twitch_destination(studio, cx)])];
         if let Some(e) = twitch.error {
             cards.push(error_text(e));
         }
@@ -726,7 +918,7 @@ impl SettingsDialog {
         let forget = |label: &'static str, cx: &mut Context<Self>| button("dc-off", label).help("Forget the sign-in and your Discord application").on_click(cx.listener(|this, _, _, _| this.engine.discord().disconnect()));
         match &state.link {
             Link::Connected(user) => {
-                cards.push(card("Account", vec![setting(user.clone(), "Connected", forget("Disconnect", cx))]));
+                cards.push(panel(vec![setting(user.clone(), "Connected", forget("Disconnect", cx))]));
                 let channel = state.channel.clone().unwrap_or_else(|| "Not in a voice channel".into());
                 let mut rows = vec![block().child(about(channel, ""))];
                 for m in &state.members {
@@ -735,12 +927,12 @@ impl SettingsDialog {
                 }
                 cards.push(card("Voice channel", rows));
             }
-            Link::Connecting => cards.push(card("Account", vec![setting("Connecting\u{2026}", "", forget("Cancel", cx))])),
-            Link::Approve => cards.push(card("Account", vec![setting("Waiting", "Accept the permission window in Discord.", forget("Cancel", cx))])),
+            Link::Connecting => cards.push(panel(vec![setting("Connecting\u{2026}", "", forget("Cancel", cx))])),
+            Link::Approve => cards.push(panel(vec![setting("Waiting", "Accept the permission window in Discord.", forget("Cancel", cx))])),
             // The application is already set up: just say what is missing.
             Link::Off if state.waiting => {
                 let why = state.error.clone().unwrap_or_else(|| "Discord is not running.".into());
-                cards.push(card("Account", vec![setting(why, "Live connects by itself when it is back.", forget("Forget application", cx))]));
+                cards.push(panel(vec![setting(why, "Live connects by itself when it is back.", forget("Forget application", cx))]));
             }
             Link::Off => {
                 let (i, s) = (id.clone(), secret.clone());
@@ -879,6 +1071,23 @@ impl SettingsDialog {
             let length = self.slider("fade", (50.0, 5000.0, 50.0), t.duration_ms as f32, |this, ms, cx| this.apply(cx, |s| s.set_duration(ms.round() as u32)), window, cx);
             transition.push(setting("Fade duration", "", ranged(&length, format!("{} ms", t.duration_ms))));
         }
+        let library = button("set-library", "Open\u{2026}").on_click(cx.listener(|this, _, _, cx| {
+            this.dismiss(cx);
+            crate::library::request(cx);
+        }));
+        vec![
+            card("Updates", vec![setting(
+                concat!("Live v", env!("CARGO_PKG_VERSION")),
+                "Stable releases from GitHub",
+                div().children(Updates::controls(&self.updates, false, cx)),
+            )]),
+            card("Preview", vec![setting("Preview quality", "Only what you see here, not the stream. Full costs more.", preview)]),
+            card("Scenes", transition),
+            card("Library", vec![setting("Scene collections, profiles and OBS import", "", library)]),
+        ]
+    }
+
+    fn remote_access(&self, studio: &Studio, cx: &mut Context<Self>) -> Vec<Div> {
         let agent = studio.allow_agent_stream_control;
         let allow = switch("set-agent", agent).on_click(cx.listener(move |this, _, _, cx| {
             this.apply(cx, |s| {
@@ -891,27 +1100,13 @@ impl SettingsDialog {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url.clone()));
             }
         });
-        let library = button("set-library", "Open\u{2026}").on_click(cx.listener(|this, _, _, cx| {
-            this.dismiss(cx);
-            crate::library::request(cx);
-        }));
-        let remote = self.remote_control(cx);
         let mut cards = vec![
-            card("Updates", vec![setting(
-                concat!("Live v", env!("CARGO_PKG_VERSION")),
-                "Stable releases from GitHub",
-                div().children(Updates::controls(&self.updates, false, cx)),
-            )]),
-            card("Preview", vec![setting("Preview quality", "Only what you see here, not the stream. Full costs more.", preview)]),
-            card("Scenes", transition),
             card("Agent (MCP)", vec![
                 setting("Address", MCP_URL.get().cloned().unwrap_or_else(|| "Not running".into()), copy),
                 setting("May start and stop the stream", "For agents and paired phones.", allow),
             ]),
-            card("Library", vec![setting("Scene collections, profiles and OBS import", "", library)]),
         ];
-        // Next to the other way in from outside.
-        cards.splice(4..4, remote);
+        cards.extend(self.remote_control(cx));
         cards
     }
 
@@ -961,13 +1156,16 @@ impl Render for SettingsDialog {
             return div().into_any_element();
         }
         let studio = self.engine.studio();
-        let mut menu = div().w(px(210.)).flex_shrink_0().flex().flex_col().gap(px(2.)).p(px(10.)).border_r_1().border_color(rgb(LINE)).bg(rgb(0x1a1b1e)).text_size(px(13.));
-        for (i, (section, label, glyph)) in SECTIONS.into_iter().enumerate() {
+        let mut menu = div().id("settings-nav").min_h(px(0.)).overflow_y_scroll().w(px(190.)).flex_shrink_0().flex().flex_col().gap(px(2.)).p(px(10.)).border_r_1().border_color(rgb(LINE)).bg(rgb(0x1a1b1e)).text_size(px(13.));
+        for (i, &(section, label, glyph, group)) in SECTIONS.iter().enumerate() {
+            if i == 0 || SECTIONS[i - 1].3 != group {
+                menu = menu.child(hint(group.to_uppercase()).text_size(px(10.)).px(px(12.)).pt(px(14.)).pb(px(5.)));
+            }
             let on = self.section == section;
             menu = menu.child(
                 div()
                     .id(("set-section", i))
-                    .h(px(38.))
+                    .flex_shrink_0().h(px(34.))
                     .px(px(12.))
                     .flex()
                     .items_center()
@@ -988,8 +1186,11 @@ impl Render for SettingsDialog {
         }
         let cards = match self.section {
             Section::Video => self.video(&studio, cx),
-            Section::Output => self.output(&studio, window, cx),
+            Section::Streaming => self.output(&studio, window, cx),
+            Section::Recording => self.recording(&studio, window, cx),
             Section::Connections => self.connections(&studio, window, cx),
+            Section::Commands => self.chat_commands(&studio, window, cx),
+            Section::Remote => self.remote_access(&studio, cx),
             Section::Hotkeys => self.hotkeys(&studio, cx),
             Section::General => self.general(&studio, window, cx),
         };

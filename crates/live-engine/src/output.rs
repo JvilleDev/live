@@ -158,18 +158,18 @@ impl Output {
     }
 
     /// `ts_ms` is on the output timeline (since `t0`).
-    pub fn send_audio(&self, aac: Vec<u8>, ts_ms: u64) {
+    pub fn send_audio(&self, aac: &[u8], ts_ms: u64) {
         let mut sinks = self.sinks.lock().unwrap();
         let fps = self.fps as u64;
         let local = |base: Option<u64>| base.and_then(|b| ts_ms.checked_sub(b * 1000 / fps));
         if let Some(r) = &sinks.record {
             if let Some(ts) = local(r.base) {
-                r.recorder.send_audio(aac.clone(), ts);
+                r.recorder.send_audio(aac.to_vec(), ts);
             }
         }
         for s in &mut sinks.streams {
             if let Some(ts) = local(s.base) {
-                s.publisher.send_audio(aac.clone(), ts);
+                s.publisher.send_audio(aac.to_vec(), ts);
             }
         }
     }

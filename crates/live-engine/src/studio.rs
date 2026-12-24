@@ -59,6 +59,12 @@ pub struct Studio {
     /// Where the stream goes besides Twitch. Their keys are kept apart, encrypted.
     #[serde(default)]
     pub destinations: Vec<crate::destinations::Destination>,
+    /// Destinations this version does not understand, written back untouched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_destinations: Vec<serde_json::Value>,
+    /// Why the saved document was not opened, to tell the user.
+    #[serde(skip)]
+    pub load_warning: Option<String>,
     #[serde(default)]
     pub chat_commands: Vec<crate::chat_commands::ChatCommand>,
     /// Leave Twitch out even while its account is connected.
@@ -239,6 +245,8 @@ impl Default for Studio {
             preview_height: default_preview(),
             program: None,
             destinations: Vec::new(),
+            unread_destinations: Vec::new(),
+            load_warning: None,
             chat_commands: Vec::new(),
             twitch_off: false,
             revision: 0,
@@ -266,33 +274,63 @@ impl Studio {
         self.preview_height = 360;
     }
 
-    /// Load the saved document; a missing or corrupt file yields the default (corrupt is kept aside).
+    /// Load the saved document; a missing or unreadable file yields the default. An unreadable one
+    /// is kept aside under its own name, which nothing writes over.
     pub fn load() -> Self {
         let Some(path) = config_dir().map(|d| d.join("studio.json")) else { return Self::fresh(live_capture::D3dContext::prefer_low_power()) };
         let Ok(bytes) = std::fs::read(&path) else { return Self::fresh(live_capture::D3dContext::prefer_low_power()) };
-        match serde_json::from_slice::<Self>(&bytes) {
-            Ok(mut s) if s.collection.format_version == live_scene::COLLECTION_FORMAT_VERSION && s.collection.scenes.iter().any(|x| x.id == s.active_scene) => {
-                s.migrate_sound();
-                s.migrate_mic_filters();
-                if s.program.as_ref().is_some_and(|p| !p.collection.scenes.iter().any(|x| x.id == p.active_scene)) {
-                    s.program = None;
-                }
-                s
-            }
-            _ => {
-                tracing::warn!("studio.json is unreadable or from another version; keeping a .bak copy");
-                let _ = std::fs::copy(&path, path.with_extension("json.bak"));
-                Self::fresh(live_capture::D3dContext::prefer_low_power())
+        Self::read(&bytes).unwrap_or_else(|| {
+            let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let name = format!("studio-unreadable-{seconds}.json");
+            let kept = std::fs::copy(&path, path.with_file_name(&name)).is_ok();
+            tracing::warn!("studio.json is unreadable or from another version; copy kept: {kept}");
+            let mut fresh = Self::fresh(live_capture::D3dContext::prefer_low_power());
+            fresh.load_warning = Some(if kept {
+                format!("Your scenes could not be opened, so this is an empty studio. They are saved as {name} in %APPDATA%\\Live.")
+            } else {
+                "Your scenes could not be opened, so this is an empty studio.".into()
+            });
+            fresh
+        })
+    }
+
+    /// The document in `bytes`, if this version can open it. A destination of a service it does not
+    /// know is set aside rather than losing everything else with it.
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let mut document: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let object = document.as_object_mut()?;
+        let mut all = Vec::new();
+        for key in ["destinations", "unread_destinations"] {
+            if let Some(serde_json::Value::Array(list)) = object.remove(key) {
+                all.extend(list);
             }
         }
+        let (known, unknown): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| serde_json::from_value::<crate::destinations::Destination>(d.clone()).is_ok());
+        object.insert("destinations".into(), known.into());
+        object.insert("unread_destinations".into(), unknown.into());
+        let mut s: Self = serde_json::from_value(document).ok()?;
+        if s.collection.format_version != live_scene::COLLECTION_FORMAT_VERSION || !s.collection.scenes.iter().any(|x| x.id == s.active_scene) {
+            return None;
+        }
+        s.migrate_sound();
+        s.migrate_mic_filters();
+        if s.program.as_ref().is_some_and(|p| !p.collection.scenes.iter().any(|x| x.id == p.active_scene)) {
+            s.program = None;
+        }
+        Some(s)
     }
 
     pub fn save(&self) -> Result<(), String> {
+        let (tmp, path) = self.stage_save("studio.json.tmp")?;
+        std::fs::rename(tmp, path).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn stage_save(&self, name: &str) -> Result<(PathBuf, PathBuf), String> {
         let dir = config_dir().ok_or("no configuration directory")?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let tmp = dir.join("studio.json.tmp");
+        let tmp = dir.join(name);
         std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, dir.join("studio.json")).map_err(|e| e.to_string())
+        Ok((tmp, dir.join("studio.json")))
     }
 
     /// Old files mixed fixed devices and applications everywhere: make them sources of every scene.
@@ -1020,6 +1058,25 @@ fn same_sound(a: &SourceKind, b: &SourceKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_destination_does_not_lose_the_document() {
+        let mut saved = Studio::default();
+        saved.add_scene("Kept").unwrap();
+        saved.add_destination(crate::Service::Restream);
+        let mut document = serde_json::to_value(&saved).unwrap();
+        let mut newer = document["destinations"][0].clone();
+        newer["service"] = "from_the_future".into();
+        document["destinations"].as_array_mut().unwrap().push(newer.clone());
+        let opened = Studio::read(&serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(opened.collection.scenes.len(), 2);
+        assert_eq!(opened.destinations.len(), 1);
+        assert_eq!(opened.unread_destinations, [newer]);
+        // Saving keeps it for the version that knows it.
+        let again = Studio::read(&serde_json::to_vec(&opened).unwrap()).unwrap();
+        assert_eq!(again.unread_destinations, opened.unread_destinations);
+        assert!(Studio::read(b"not json").is_none());
+    }
 
     #[test]
     fn edit_items_and_drop_orphans() {

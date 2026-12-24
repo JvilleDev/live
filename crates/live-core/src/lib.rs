@@ -43,6 +43,8 @@ pub struct VideoOutputConfig {
     #[serde(default)]
     pub stream_delay_secs: u32,
     pub bitrate_kbps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<RecordingVideo>,
     pub codec: Codec,
     pub rate_control: RateControl,
     pub keyframe_interval_secs: u32,
@@ -53,6 +55,35 @@ pub struct VideoOutputConfig {
     pub adaptive_quantization: bool,
     #[serde(default)]
     pub encoder: EncoderChoice,
+}
+
+/// Independent recording options. The canvas, frame clock and audio mix stay shared.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RecordingVideo {
+    pub size: (u32, u32),
+    pub bitrate_kbps: u32,
+    pub encoder: EncoderChoice,
+}
+
+impl VideoOutputConfig {
+    pub fn stream_video(&self) -> RecordingVideo {
+        RecordingVideo {
+            size: (self.output_width, self.output_height),
+            bitrate_kbps: self.bitrate_kbps,
+            encoder: self.encoder,
+        }
+    }
+
+    /// An explicit profile identical to streaming still uses the same packets.
+    pub fn separate_recording(&self) -> Option<Self> {
+        let recording = self.recording.filter(|r| *r != self.stream_video())?;
+        let mut cfg = self.clone();
+        (cfg.output_width, cfg.output_height) = recording.size;
+        cfg.bitrate_kbps = recording.bitrate_kbps;
+        cfg.encoder = recording.encoder;
+        cfg.recording = None;
+        Some(cfg)
+    }
 }
 
 /// Which H.264 encoder to use.
@@ -92,6 +123,7 @@ impl Default for VideoOutputConfig {
             fps: 60,
             stream_delay_secs: 0,
             bitrate_kbps: 6500,
+            recording: None,
             codec: Codec::H264,
             rate_control: RateControl::Cbr,
             keyframe_interval_secs: 2,
@@ -129,6 +161,32 @@ pub enum LiveError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_recording_shares_video_even_with_stream_delay() {
+        let mut cfg = VideoOutputConfig::default();
+        cfg.stream_delay_secs = 30;
+        assert!(cfg.separate_recording().is_none());
+        cfg.recording = Some(cfg.stream_video());
+        assert!(cfg.separate_recording().is_none());
+    }
+
+    #[test]
+    fn custom_recording_changes_only_its_own_video() {
+        let mut cfg = VideoOutputConfig::default();
+        let stream = cfg.stream_video();
+        for custom in [
+            RecordingVideo { size: (1280, 720), ..stream },
+            RecordingVideo { bitrate_kbps: 15000, ..stream },
+            RecordingVideo { encoder: EncoderChoice::Software, ..stream },
+        ] {
+            cfg.recording = Some(custom);
+            let recording = cfg.separate_recording().unwrap();
+            assert_eq!(recording.stream_video(), custom);
+            assert_eq!(recording.fps, cfg.fps);
+            assert_eq!(cfg.stream_video(), stream);
+        }
+    }
 
     #[test]
     fn defaults_match_spec() {

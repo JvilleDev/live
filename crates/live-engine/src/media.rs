@@ -188,7 +188,9 @@ fn play(path: &str, from: f64, tx: &Producer, control: &Control) -> Played {
             played = Played::Ended(true);
         }
     }
-    if let Some(mut child) = control.child.lock().unwrap().take() {
+    // Never hold the player lock across a process wait: the render thread drops players.
+    let child = control.child.lock().unwrap().take();
+    if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
     }

@@ -15,7 +15,7 @@ use std::{
 };
 
 /// Give up on a clip that does not deliver its first frame in this time.
-const START_TIMEOUT: Duration = Duration::from_secs(3);
+const START_TIMEOUT: Duration = Duration::from_millis(500);
 const LONGEST: Duration = Duration::from_secs(30);
 
 struct Clip {
@@ -80,6 +80,7 @@ struct Play {
     asked: Instant,
     /// When the first frame appeared.
     started: Option<Instant>,
+    last_frame: Instant,
     taken: u64,
     frame: Option<Vec<u8>>,
     fresh: bool,
@@ -128,6 +129,7 @@ impl Player {
             clip: None,
             asked: Instant::now(),
             started: None,
+            last_frame: Instant::now(),
             taken: 0,
             frame: None,
             fresh: false,
@@ -164,6 +166,7 @@ impl Player {
                 Ok(frame) => {
                     play.frame = Some(frame);
                     play.fresh = true;
+                    play.last_frame = Instant::now();
                     play.taken += 1;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -186,7 +189,12 @@ impl Player {
             }
         }
         let elapsed = play.started.map(|s| s.elapsed());
-        let stuck = elapsed.is_none() && play.asked.elapsed() >= START_TIMEOUT;
+        // If FFmpeg stops producing frames mid-clip, release the scene lock too.
+        let stuck = if elapsed.is_none() {
+            play.asked.elapsed() >= START_TIMEOUT
+        } else {
+            play.taken < due && play.last_frame.elapsed() > Duration::from_secs_f64(0.75 + 1.0 / clip.fps)
+        };
         if ended || stuck || elapsed.is_some_and(|e| e >= LONGEST) {
             self.play = None;
             return Step::Done;
