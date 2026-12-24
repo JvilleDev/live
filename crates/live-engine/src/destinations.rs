@@ -47,7 +47,7 @@ impl Service {
             Self::Youtube => "Copy the stream key from YouTube Studio > Go live.",
             Self::Tiktok => "Needs an account TikTok gives a stream key to. Copy the server and key from TikTok LIVE; they can change each time. The picture is sent as it is, not turned vertical.",
             Self::Facebook => "Copy the stream key from Facebook Live Producer.",
-            Self::Restream => "Paste your Restream stream key. Choose the channels to broadcast to in Restream.",
+            Self::Restream => "Connect your Restream account above and Live takes the key by itself, or paste it here.",
             Self::Custom => "Any RTMP or RTMPS server.",
         }
     }
@@ -90,6 +90,12 @@ impl Studio {
         self.destinations.iter().filter(|d| Service::AVAILABLE.contains(&d.service))
     }
 
+
+    /// The destination that takes its key from the connected account: the first Restream one. Any
+    /// other is for another account, with a typed key.
+    pub fn account_destination(&self) -> Option<Uuid> {
+        self.available_destinations().find(|d| d.service == Service::Restream).map(|d| d.id)
+    }
 
     pub fn add_destination(&mut self, service: Service) -> Uuid {
         let label = service.label();

@@ -1281,7 +1281,7 @@ impl LivePanel {
             for d in studio.available_destinations() {
                 let (word, color) = if !d.enabled {
                     ("Off", MUTED)
-                } else if d.server.is_empty() || !secrets::has_destination_key(d.id) {
+                } else if d.server.is_empty() || !(secrets::has_destination_key(d.id) || self.engine.key_from_account(&studio, d.id)) {
                     ("Not set up", AMBER)
                 } else {
                     ("Ready", MUTED)

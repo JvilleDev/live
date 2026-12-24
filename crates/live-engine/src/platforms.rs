@@ -53,6 +53,8 @@ pub struct Account {
     pub result: Option<Result<String, String>>,
     /// The application's ID and secret are stored, so connecting again needs no typing.
     pub has_keys: bool,
+    /// Why the stream key could not be taken from the account (Restream).
+    pub key_error: Option<String>,
 }
 
 /// The application the program was built with, as ID and secret.
@@ -137,10 +139,6 @@ impl Accounts {
             if connected {
                 let slot = slot.clone();
                 spawn(move || {
-                    // Restream replaces the token on each renewal and its chat renews it at once.
-                    if service == Service::Restream {
-                        return;
-                    }
                     if let Err(e) = access(service, &slot).and_then(|token| read(service, &slot, &token)) {
                         slot.state.lock().unwrap().error = Some(e);
                     }
@@ -164,6 +162,16 @@ impl Accounts {
     /// A fresh access token. May wait on the network.
     pub(crate) fn token(&self, service: Service) -> Result<String, String> {
         access(service, &self.slots[index(service).ok_or("that platform cannot be connected")?])
+    }
+
+    /// The stream key of the connected Restream account; `None` while not connected. May wait on
+    /// the network. The key is not kept and never logged.
+    pub(crate) fn stream_key(&self) -> Option<Result<String, String>> {
+        self.session(Service::Restream)?;
+        let slot = &self.slots[index(Service::Restream)?];
+        let key = access(Service::Restream, slot).and_then(|token| restream_key(&token));
+        slot.state.lock().unwrap().key_error = key.as_ref().err().cloned();
+        Some(key)
     }
 
     /// Start signing in and give the address to open in the browser. With both fields empty, the
@@ -435,6 +443,9 @@ fn read(service: Service, slot: &Slot, token: &str) -> Result<String, String> {
     match service {
         // Only a name to show: an application without the profile scope still works.
         Service::Restream => {
+            // Asked now so that Settings can say it before going live.
+            let key_error = restream_key(token).err();
+            slot.state.lock().unwrap().key_error = key_error;
             let v = call(service, token, "GET", &format!("{RESTREAM_API}/user/profile"), &[], None);
             Ok(v.ok().and_then(|v| v["username"].as_str().map(str::to_string)).unwrap_or_else(|| "Restream".into()))
         }
@@ -452,6 +463,12 @@ fn read(service: Service, slot: &Slot, token: &str) -> Result<String, String> {
             Ok(name)
         }
     }
+}
+
+/// Needs the `stream.read` scope.
+fn restream_key(token: &str) -> Result<String, String> {
+    let v = call(Service::Restream, token, "GET", &format!("{RESTREAM_API}/user/streamKey"), &[], None)?;
+    v["streamKey"].as_str().filter(|k| !k.is_empty()).map(str::to_string).ok_or_else(|| "Restream returned no stream key".into())
 }
 
 fn update_kick(token: &str, title: Option<&str>, category: Option<&str>) -> Result<String, String> {

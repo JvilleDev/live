@@ -580,21 +580,26 @@ impl SettingsDialog {
                 _ => {}
             }
             if let Some(service) = network.service() {
+                let (mut rows, error) = match network.account() {
+                    Some(account) => self.account(account, window, cx),
+                    None => (Vec::new(), None),
+                };
                 for (n, d) in studio.available_destinations().enumerate().filter(|(_, d)| d.service == service) {
-                    cards.push(self.destination(n, d, window, cx));
+                    rows.push(self.destination(studio, n, d, window, cx));
                 }
-                if let Some(service) = network.account() {
-                    if !has_stream(network) {
-                        let stream = button(("connection-stream", i), "Add stream key").help("Send video there too").on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply(cx, |s| {
-                                s.add_destination(service);
-                                Ok(())
-                            })
-                        }));
-                        cards.push(panel(vec![setting("Stream", "Not streaming there yet.", stream)]));
-                    }
-                    cards.extend(self.account(service, window, cx));
+                if network.account().is_some() && !has_stream(network) {
+                    let stream = button(("connection-stream", i), "Add").help("Send video there too").on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply(cx, |s| {
+                            s.add_destination(service);
+                            Ok(())
+                        })
+                    }));
+                    rows.push(setting("Direct stream", "Not streaming there yet.", stream));
                 }
+                if !rows.is_empty() {
+                    cards.push(panel(rows));
+                }
+                cards.extend(error.map(error_text));
             }
         }
         cards
@@ -602,28 +607,29 @@ impl SettingsDialog {
 
     /// A Kick or YouTube account, for changing the title and category from Stream Info, or the
     /// Restream one, for reading its chat.
-    fn account(&mut self, service: Service, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
+    ///
+    /// Gives the rows of its card, and why the sign-in failed.
+    fn account(&mut self, service: Service, window: &mut Window, cx: &mut Context<Self>) -> (Vec<Div>, Option<String>) {
         let account = self.engine.accounts().state(service);
-        let name = service.label();
         let (id_key, secret_key, connect_key, off_key, portal_key) = match service {
             Service::Youtube => ("yt-id", "yt-secret", "yt-connect", "yt-off", "yt-portal"),
             Service::Restream => ("rs-id", "rs-secret", "rs-connect", "rs-off", "rs-portal"),
             _ => ("kick-id", "kick-secret", "kick-connect", "kick-off", "kick-portal"),
         };
-        let mut cards = vec![hint(match service {
-            Service::Restream => "Shows the chat of the channels connected in Restream in the Chat panel. Streaming there is set up with its stream key, not with this account.".to_string(),
-            Service::Youtube => "Lets Stream Info change what YouTube shows, and brings its live chat to the Chat panel. Streaming there is set up with its stream key, not with this account.".to_string(),
-            _ => format!("Lets Stream Info change what {name} shows. Streaming there is set up with its stream key, not with this account."),
-        })];
         let forget = |label: &'static str, cx: &mut Context<Self>| button(off_key, label).help("Forget the sign-in and your application's ID and secret").on_click(cx.listener(move |this, _, _, cx| {
             this.engine.accounts().disconnect(service);
             cx.notify();
         }));
-        match account.link {
-            platforms::Link::Connected { name } => cards.push(panel(vec![setting(name, "Connected", forget("Disconnect", cx))])),
+        let does = match service {
+            Service::Restream => "Shows the chat of your Restream channels and takes its stream key.",
+            Service::Youtube => "Changes the title from Stream Info and shows the live chat.",
+            _ => "Changes the title and category from Stream Info.",
+        };
+        let rows = match account.link {
+            platforms::Link::Connected { name } => vec![setting(name, "Connected", forget("Disconnect", cx))],
             platforms::Link::Waiting { url } => {
                 let open = button(connect_key, "Open again").help("Open the sign-in page in your browser again").on_click(move |_, _, cx| cx.open_url(&url));
-                cards.push(panel(vec![setting("Waiting", "Accept in the browser window that opened.", div().flex().gap(px(8.)).child(open).child(forget("Cancel", cx)))]));
+                vec![setting("Waiting", "Accept in the browser window that opened.", div().flex().gap(px(8.)).child(open).child(forget("Cancel", cx)))]
             }
             platforms::Link::Off => {
                 let (id, secret) = self
@@ -651,7 +657,7 @@ impl SettingsDialog {
                 let (address, steps): (&str, Vec<String>) = if service == Service::Restream {
                     ("https://developers.restream.io/apps", vec![
                         "1. In Restream's developer page, open your application or create one.".into(),
-                        format!("2. Add {} to its Redirect URIs and select the scopes chat.read, channels.read and profile.read.", platforms::REDIRECT_URI),
+                        format!("2. Add {} to its Redirect URIs and select the scopes chat.read, channels.read, profile.read and stream.read.", platforms::REDIRECT_URI),
                         "3. Copy its Client ID and Client Secret here, then accept in the browser.".into(),
                     ])
                 } else if service == Service::Youtube {
@@ -669,7 +675,11 @@ impl SettingsDialog {
                     ])
                 };
                 let portal = button(portal_key, "Open developer page").help("Open the platform's developer page in your browser").on_click(move |_, _, cx| cx.open_url(address));
-                let mut help = block();
+                if platforms::has_built_in(service) {
+                    // The program brings its own application: there is nothing to type.
+                    return (vec![setting("Not connected", does, connect)], account.error);
+                }
+                let mut help = block().child(about("Your application (once)", does));
                 for step in steps {
                     help = help.child(hint(step));
                 }
@@ -678,21 +688,14 @@ impl SettingsDialog {
                     block().child(about("Client ID", "")).child(Input::new(&id)),
                     block().child(about("Client secret", "")).child(Input::new(&secret)),
                 ];
-                if platforms::has_built_in(service) {
-                    // The program brings its own application: there is nothing to type.
-                    cards.push(panel(vec![setting(name, "Accept in the browser window that opens.", connect)]));
-                    cards.extend(account.error.map(error_text));
-                    return cards;
-                }
                 if account.has_keys {
                     rows.push(block().child(hint("The application is saved: leave both empty to sign in with it again.")));
                 }
                 rows.push(block().items_end().child(connect));
-                cards.push(card("Your application (once)", rows));
+                rows
             }
-        }
-        cards.extend(account.error.map(error_text));
-        cards
+        };
+        (rows, account.error)
     }
 
     fn twitch_destination(&self, studio: &Studio, cx: &mut Context<Self>) -> Div {
@@ -709,7 +712,7 @@ impl SettingsDialog {
     }
 
     /// Where one stream goes: its server, its key and whether it is on.
-    fn destination(&mut self, i: usize, d: &Destination, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn destination(&mut self, studio: &Studio, i: usize, d: &Destination, window: &mut Window, cx: &mut Context<Self>) -> Div {
         const SAVED_KEY: &str = "************************";
         let (id, on) = (d.id, d.enabled);
         let inputs = self.destination_inputs.entry(id).or_insert_with(|| {
@@ -747,18 +750,23 @@ impl SettingsDialog {
                 this.destination_inputs.remove(&id);
             }
         }));
-        let header = div().flex().items_center().gap(px(10.)).px(px(16.)).py(px(12.))
-            .child(crate::brands::logo(d.service))
-            .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(d.name.clone()))
-            .child(remove).child(toggle);
-        let fields = block()
+        // The card already carries the network's logo and name.
+        let title = if d.name == d.service.label() { "Direct stream".to_string() } else { d.name.clone() };
+        let from_account = self.engine.key_from_account(studio, id);
+        let about_stream = if from_account { "Uses the connected account's key." } else { d.service.help() };
+        let row = setting(title, about_stream, div().flex().items_center().gap(px(10.)).child(remove).child(toggle));
+        let stream = div().flex().flex_col().child(row);
+        if from_account {
+            return stream;
+        }
+        let key_error = (studio.account_destination() == Some(id)).then(|| self.engine.accounts().state(d.service).key_error).flatten();
+        stream.child(block().pt(px(0.))
             .child(div().flex().gap(px(14.))
                 .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(6.))
                     .child(hint("Server URL")).child(Input::new(&server)))
                 .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(6.))
                     .child(hint("Stream key")).child(Input::new(&key))))
-            .child(hint(d.service.help()));
-        panel(vec![header, fields])
+            .children(key_error.map(|e| error_text(format!("{e}. Allow the stream.read scope in your Restream application, then disconnect and connect again.")))))
     }
 
     /// Replies the connected account writes when a viewer asks with `!name`.

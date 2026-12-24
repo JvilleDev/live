@@ -177,6 +177,12 @@ impl Engine {
         (!studio.twitch_off && matches!(self.twitch.state().login, Login::SignedIn(_))) || studio.available_destinations().any(|d| d.enabled)
     }
 
+    /// Whether the connected account gives this destination its stream key.
+    pub fn key_from_account(&self, studio: &Studio, id: uuid::Uuid) -> bool {
+        let account = self.accounts.state(crate::Service::Restream);
+        studio.account_destination() == Some(id) && matches!(account.link, crate::platforms::Link::Connected { .. }) && account.key_error.is_none()
+    }
+
     /// Where to publish: Twitch's ingest for the signed-in account and every destination that is
     /// turned on. May wait on the network.
     pub fn stream_targets(&self) -> Result<Vec<Target>, String> {
@@ -187,7 +193,14 @@ impl Engine {
             targets.push(Target { name: "Twitch".into(), url: format!("{}/{key}", crate::secrets::TWITCH_INGEST) });
         }
         for d in studio.available_destinations().filter(|d| d.enabled) {
-            let key = crate::secrets::load_destination_key(d.id).ok_or_else(|| format!("{}: save its stream key first", d.name))?;
+            let saved = crate::secrets::load_destination_key(d.id);
+            let account = (studio.account_destination() == Some(d.id)).then(|| self.accounts.stream_key()).flatten();
+            let key = match account {
+                Some(Ok(key)) => key,
+                // A typed key still works when the account does not give one.
+                Some(Err(e)) => saved.ok_or_else(|| format!("{}: {e}", d.name))?,
+                None => saved.ok_or_else(|| format!("{}: save its stream key first", d.name))?,
+            };
             let url = d.publish_url(&key).map_err(|e| format!("{}: {e}", d.name))?;
             targets.push(Target { name: d.name.clone(), url });
         }
