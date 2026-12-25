@@ -3718,7 +3718,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "live-app"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "embed-resource",
  "live-ui",
@@ -3728,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "live-audio"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "nnnoiseless",
  "thiserror 2.0.21",
@@ -3738,7 +3738,7 @@ dependencies = [
 
 [[package]]
 name = "live-cam"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "openh264",
  "rcgen",
@@ -3751,7 +3751,7 @@ dependencies = [
 
 [[package]]
 name = "live-capture"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -3761,7 +3761,7 @@ dependencies = [
 
 [[package]]
 name = "live-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -3769,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "live-discord"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "native-tls",
  "serde_json",
@@ -3780,7 +3780,7 @@ dependencies = [
 
 [[package]]
 name = "live-encoder"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "live-capture",
  "live-core",
@@ -3793,7 +3793,7 @@ dependencies = [
 
 [[package]]
 name = "live-engine"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "image",
  "live-audio",
@@ -3822,7 +3822,7 @@ dependencies = [
 
 [[package]]
 name = "live-mcp"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "image",
  "live-cam",
@@ -3840,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "live-renderer"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "thiserror 2.0.21",
  "windows 0.62.2",
@@ -3848,7 +3848,7 @@ dependencies = [
 
 [[package]]
 name = "live-scene"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3858,7 +3858,7 @@ dependencies = [
 
 [[package]]
 name = "live-setup"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "embed-resource",
  "futures",
@@ -3875,7 +3875,7 @@ dependencies = [
 
 [[package]]
 name = "live-stream"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "live-audio",
  "live-capture",
@@ -3891,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "live-twitch"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "native-tls",
  "serde_json",
@@ -3902,7 +3902,7 @@ dependencies = [
 
 [[package]]
 name = "live-ui"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "futures",
  "gpui-kit",
@@ -3925,7 +3925,7 @@ dependencies = [
 
 [[package]]
 name = "live-vcam"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -3933,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "live-web"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "image",
  "serde_json",
