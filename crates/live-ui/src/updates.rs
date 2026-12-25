@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -309,12 +309,13 @@ impl Updates {
             }
             return Some(
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .items_end()
                     .gap(px(4.))
                     .child(row)
-                    .child(div().text_color(rgb(AMBER)).child(error.to_owned())),
+                    .child(div().w_full().text_right().whitespace_normal().text_color(rgb(AMBER)).child(error.to_owned())),
             );
         }
         Some(row)
@@ -375,6 +376,15 @@ fn latest() -> Result<Option<Update>, String> {
             .into_json()
             .map_err(|_| "GitHub returned unreadable release data.")?,
         Err(ureq::Error::Status(404, _)) => return Ok(None),
+        // GitHub allows each address 60 anonymous requests an hour.
+        Err(ureq::Error::Status(403 | 429, response)) => {
+            let wait = response
+                .header("x-ratelimit-reset")
+                .and_then(|reset| reset.parse::<u64>().ok())
+                .zip(SystemTime::now().duration_since(UNIX_EPOCH).ok())
+                .map_or(60, |(reset, now)| reset.saturating_sub(now.as_secs()).div_ceil(60).max(1));
+            return Err(format!("GitHub is limiting update checks from your network. Try again in {wait} min."));
+        }
         Err(error) => return Err(format!("Could not check for updates: {error}")),
     };
     let tag = release
