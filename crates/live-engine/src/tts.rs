@@ -6,6 +6,7 @@ use crate::{
     media::AudioPlayer,
     speech_model,
 };
+use live_audio::SAMPLE_RATE;
 use live_stream::ChatMessage;
 use serde::{Deserialize, Serialize};
 use sherpa_onnx::{GenerationConfig, OfflineTts, OfflineTtsConfig, OfflineTtsModelConfig, OfflineTtsSupertonicModelConfig};
@@ -103,10 +104,14 @@ impl Tts {
         }
     }
 
-    /// Say something to hear how the chosen voice sounds.
+    /// Say something now to hear how the chosen voice sounds, cutting off what is being said.
     pub fn test(&self) {
         let mut q = self.shared.queue.lock().unwrap();
-        q.lines.push_back(Line { id: 0, user: "Live".into(), text: "Hola, así suena esta voz leyendo el chat.".into() });
+        if q.current.is_some() {
+            self.shared.skip.store(true, Relaxed);
+        }
+        q.lines.retain(|l| l.id != 0);
+        q.lines.push_front(Line { id: 0, user: "Live".into(), text: "Hola, así suena mi voz.".into() });
         self.shared.arrived.notify_one();
     }
 
@@ -118,7 +123,11 @@ impl Tts {
                 self.shared.skip.store(true, Relaxed);
             }
         }
+        let turned_on = settings.enabled && !q.settings.enabled;
         q.settings = settings;
+        if turned_on {
+            self.shared.arrived.notify_one();
+        }
     }
 
     /// Queue the new `!tts` lines of the chat, and drop those a moderator deleted.
@@ -196,8 +205,8 @@ fn open() -> Result<OfflineTts, String> {
     OfflineTts::create(&config).ok_or_else(|| "Could not start the voice.".to_owned())
 }
 
-/// Generate `text` as a WAV file at `path`, and tell how long it lasts.
-fn generate(voice: &OfflineTts, sid: u32, text: &str, path: &str) -> Result<Duration, String> {
+/// Generate `text` as the mixer takes it.
+fn generate(voice: &OfflineTts, sid: u32, text: &str) -> Result<Vec<f32>, String> {
     let config = GenerationConfig {
         sid: (sid % voice.num_speakers().max(1) as u32) as i32,
         num_steps: 8,
@@ -205,23 +214,47 @@ fn generate(voice: &OfflineTts, sid: u32, text: &str, path: &str) -> Result<Dura
         ..Default::default()
     };
     let audio = voice.generate_with_config(text, &config, None::<fn(&[f32], f32) -> bool>).ok_or("The voice could not say this.")?;
-    if audio.samples().is_empty() || !audio.save(path) {
+    if audio.samples().is_empty() {
         return Err("The voice could not say this.".into());
     }
-    Ok(Duration::from_secs_f64(audio.samples().len() as f64 / f64::from(audio.sample_rate().max(1))))
+    Ok(stereo(audio.samples(), audio.sample_rate().max(1) as u32))
+}
+
+/// Mono at `rate` to stereo at the mixer's rate.
+fn stereo(mono: &[f32], rate: u32) -> Vec<f32> {
+    let step = f64::from(rate) / f64::from(SAMPLE_RATE);
+    let frames = (mono.len() as f64 / step) as usize;
+    let at = |i: usize| mono.get(i).copied().unwrap_or(0.0);
+    (0..frames)
+        .flat_map(|frame| {
+            let position = frame as f64 * step;
+            let (i, between) = (position as usize, position.fract() as f32);
+            let sample = at(i) + (at(i + 1) - at(i)) * between;
+            [sample, sample]
+        })
+        .collect()
 }
 
 fn speak(shared: &Shared, audio: &AudioShared) {
-    let path = std::env::temp_dir().join(format!("live-tts-{}.wav", std::process::id()));
-    let Some(path) = path.to_str() else { return };
     let mut voice = None;
+    // The voice could not be loaded: not tried again until there is something to say.
+    let mut failed = false;
     loop {
         let (line, sid) = {
             let mut q = shared.queue.lock().unwrap();
             while q.lines.is_empty() {
+                // Loaded as soon as reading is on, so that the first message does not wait for it.
+                if q.settings.enabled && voice.is_none() && !failed && speech_model::voice_installed().is_some() {
+                    drop(q);
+                    let opened = open();
+                    failed = opened.is_err();
+                    voice = opened.ok();
+                    q = shared.queue.lock().unwrap();
+                    continue;
+                }
                 let (next, timeout) = shared.arrived.wait_timeout(q, IDLE).unwrap();
                 q = next;
-                if timeout.timed_out() {
+                if timeout.timed_out() && !q.settings.enabled {
                     voice = None;
                 }
             }
@@ -231,7 +264,8 @@ fn speak(shared: &Shared, audio: &AudioShared) {
             q.state.speaking = Some(line.user.clone());
             (line, q.settings.voice)
         };
-        let result = say(shared, audio, &mut voice, sid, &line, path);
+        let result = say(shared, audio, &mut voice, sid, &line);
+        failed = voice.is_none();
         let mut q = shared.queue.lock().unwrap();
         q.current = None;
         q.state.speaking = None;
@@ -239,20 +273,21 @@ fn speak(shared: &Shared, audio: &AudioShared) {
     }
 }
 
-fn say(shared: &Shared, audio: &AudioShared, voice: &mut Option<OfflineTts>, sid: u32, line: &Line, path: &str) -> Result<(), String> {
+fn say(shared: &Shared, audio: &AudioShared, voice: &mut Option<OfflineTts>, sid: u32, line: &Line) -> Result<(), String> {
     if voice.is_none() {
         *voice = Some(open()?);
     }
     let Some(voice) = voice else { return Ok(()) };
     let text = if line.id == 0 { line.text.clone() } else { format!("{} dice: {}", line.user.replace('_', " "), line.text) };
-    let length = generate(voice, sid, &text, path)?;
+    let samples = generate(voice, sid, &text)?;
     if shared.skip.load(Relaxed) {
         return Ok(());
     }
-    let (player, feed) = AudioPlayer::start(vec![path.to_string()], false)?;
+    let length = Duration::from_secs_f64(samples.len() as f64 / 2.0 / f64::from(SAMPLE_RATE));
+    let (player, feed) = AudioPlayer::from_samples(samples)?;
     audio.play(PlayerKey::Tts, feed);
-    // A little longer than the sound, for FFmpeg to start and the mixer to empty.
-    let end = Instant::now() + length + Duration::from_millis(600);
+    // A little longer than the sound, for the mixer to empty.
+    let end = Instant::now() + length + Duration::from_millis(300);
     while Instant::now() < end && !shared.skip.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -271,6 +306,12 @@ mod tests {
         assert_eq!(command("!tts", 200), None);
         assert_eq!(command("!tts 😀 ...", 200), None);
         assert_eq!(command("di !tts hola", 200), None);
+    }
+
+    #[test]
+    fn samples_are_doubled_and_resampled() {
+        assert_eq!(stereo(&[0.0, 1.0], SAMPLE_RATE), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(stereo(&[0.0, 1.0], SAMPLE_RATE / 2), [0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 0.5, 0.5]);
     }
 
     #[test]
@@ -295,10 +336,10 @@ mod tests {
     #[ignore]
     fn real_voice() {
         let voice = open().unwrap();
-        let path = std::env::temp_dir().join("live-tts-test.wav");
         let began = Instant::now();
-        let length = generate(&voice, 0, "Jville dice: hola, ¿cómo va el directo? Tengo veinte años.", path.to_str().unwrap()).unwrap();
-        println!("{} voices, {length:?} of sound in {:?}: {}", voice.num_speakers(), began.elapsed(), path.display());
+        let samples = generate(&voice, 0, "Jville dice: hola, ¿cómo va el directo? Tengo veinte años.").unwrap();
+        let length = Duration::from_secs_f64(samples.len() as f64 / 2.0 / f64::from(SAMPLE_RATE));
+        println!("{} voices, {length:?} of sound in {:?}", voice.num_speakers(), began.elapsed());
         assert!(length > Duration::from_secs(1));
     }
 }

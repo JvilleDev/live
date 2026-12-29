@@ -255,6 +255,32 @@ impl AudioPlayer {
         Ok((Self { control, files, _token: token }, feed))
     }
 
+    /// Play stereo samples already in memory, at once: no file and no FFmpeg.
+    pub fn from_samples(samples: Vec<f32>) -> Result<(Self, Feed), String> {
+        let (tx, rx) = ring(SAMPLE_RATE as usize * 2 * 2);
+        let control = Arc::new(Control { stop: AtomicBool::new(false), child: Mutex::default(), transport: Mutex::new(Transport::new()) });
+        let token = Arc::new(());
+        let shared = control.clone();
+        std::thread::Builder::new()
+            .name("live-media".into())
+            .spawn(move || {
+                live_audio::prioritize_audio_thread();
+                let began = Instant::now();
+                // 10 ms at a time, ahead of the clock as a file is.
+                for (i, block) in samples.chunks(480 * 2).enumerate() {
+                    let due = began + Duration::from_secs_f64((i as f64 * 0.01 - LEAD_SECS).max(0.0));
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    if shared.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    tx.push(block);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let feed = Feed { rx, alive: Arc::downgrade(&token) };
+        Ok((Self { control, files: Vec::new(), _token: token }, feed))
+    }
+
     pub fn control(&self, action: MediaAction) {
         self.control.transport.lock().unwrap().apply(action, self.files.len());
     }

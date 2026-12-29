@@ -73,7 +73,12 @@ impl Responder {
                 continue;
             }
             self.answered.insert(word, now);
-            out.push(command.reply.clone());
+            // Whoever asked from another platform reads the answer in this one, so it says whom
+            // it is for.
+            out.push(match line.source {
+                Some(platform) if platform != "Twitch" => format!("({platform}, {}) {}", line.user, command.reply).chars().take(500).collect(),
+                _ => command.reply.clone(),
+            });
         }
         out
     }
@@ -82,6 +87,14 @@ impl Responder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_platform_is_named_in_the_answer() {
+        let mut studio = Studio::default();
+        studio.set_chat_command("discord", "discord.gg/live").unwrap();
+        let line = ChatMessage { id: 1, user: "Ana".into(), source: Some("TikTok"), text: "!discord".into(), ..Default::default() };
+        assert_eq!(Responder::default().replies(&studio.chat_commands, &[line], true, Instant::now()), ["(TikTok, Ana) discord.gg/live"]);
+    }
 
     #[test]
     fn answers_each_command_once_in_a_while() {

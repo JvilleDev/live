@@ -849,7 +849,8 @@ impl SettingsDialog {
             };
             let previous = pick("tts-voice-previous", "chevron-left", (settings.voice + VOICES - 1) % VOICES, "Previous voice", cx);
             let next = pick("tts-voice-next", "chevron-right", (settings.voice + 1) % VOICES, "Next voice", cx);
-            let test = button("tts-test", "Test").help("Say a sentence with this voice").on_click(cx.listener(|this, _, _, _| this.engine.tts().test()));
+            let label = if self.engine.tts().state().speaking.is_some() { "Speaking\u{2026}" } else { "Test" };
+            let test = button("tts-test", label).help("Say a sentence with this voice").on_click(cx.listener(|this, _, _, _| this.engine.tts().test()));
             let voice = div().flex().items_center().gap(px(10.)).child(stepper(previous, format!("Voice {}", settings.voice % VOICES + 1), next)).child(test);
             rows.push(setting("Voice", "", voice));
         }

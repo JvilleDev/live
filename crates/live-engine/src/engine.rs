@@ -691,11 +691,6 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                 chat_seen = c.revision();
                 twitch_lines = c.messages();
                 social_seen = u64::MAX;
-                // Only in the connected account's own chat: that is where it writes.
-                let own = account.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&c.channel));
-                for reply in responder.replies(&doc.chat_commands, &twitch_lines, own, Instant::now()) {
-                    twitch.send_chat(&reply);
-                }
             }
         }
         // ---- every chat together, in order of arrival
@@ -707,6 +702,11 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             chat_lines = Arc::new(crate::social_chat::merge(&twitch_lines, others));
             sources.set_chat(&chat_lines);
             tts.read(&chat_lines);
+            // Answered from any chat, in the connected account's own one: that is where it writes.
+            let own = account.as_deref().is_some_and(|a| chat.as_ref().is_some_and(|c| a.eq_ignore_ascii_case(&c.channel)));
+            for reply in responder.replies(&doc.chat_commands, &chat_lines, own, Instant::now()) {
+                twitch.send_chat(&reply);
+            }
         }
         let mic_db = audio.mic_peak().map(|p| 20.0 * p.max(1e-5).log10());
         // ---- Twitch account: new alerts, and its own chat after signing in
