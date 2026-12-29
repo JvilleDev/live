@@ -265,7 +265,7 @@ private fun AirBadges(state: StudioState) {
 
 @Composable
 private fun Viewers(feed: Feed, modifier: Modifier) {
-    feed.stats?.viewers?.let { Box(modifier) { Badge("$it viewers") } }
+    feed.stats?.viewersText()?.let { Box(modifier) { Badge(it) } }
 }
 
 /** How far into studio mode the picture is, from 0 to 1. */

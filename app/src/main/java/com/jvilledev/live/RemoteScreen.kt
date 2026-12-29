@@ -234,8 +234,8 @@ private fun Preview(state: StudioState, model: RemoteViewModel) {
             state.recordingSecs?.let { Badge("REC " + DateUtils.formatElapsedTime(it), mono = true) }
         }
         PreviewQuality(feed.height, model::setPreviewHeight, Modifier.align(Alignment.TopEnd).padding(4.dp))
-        feed.stats?.viewers?.let {
-            Box(Modifier.align(Alignment.BottomEnd).padding(10.dp)) { Badge("$it viewers") }
+        feed.stats?.viewersText()?.let {
+            Box(Modifier.align(Alignment.BottomEnd).padding(10.dp)) { Badge(it) }
         }
     }
 }

@@ -20,8 +20,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -48,6 +50,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -154,9 +158,13 @@ private fun Lines(model: RemoteViewModel, inset: Dp, onReply: (ChatLine) -> Unit
         reverseLayout = true,
         contentPadding = PaddingValues(vertical = 6.dp),
     ) {
-        items(lines.asReversed(), key = { it.id }) { line -> Line(model, line, inset, onReply, ask) }
+        // Lines are marked only once there is more than one place they come from.
+        val mixed = lines.any { it.platform != null }
+        items(lines.asReversed(), key = { it.id }) { line -> Line(model, line, mixed, inset, onReply, ask) }
     }
 }
+
+private const val MARK = "platform"
 
 /** Sent to the viewer who is warned, so in the language of the channel. The same as on the PC. */
 private val Warnings = listOf("Sin spam, por favor", "Respeta a los dem\u00e1s", "Sigue las reglas del chat")
@@ -164,7 +172,7 @@ private val Warnings = listOf("Sin spam, por favor", "Respeta a los dem\u00e1s",
 private val Timeouts = listOf("1m" to 60, "10m" to 600, "1h" to 3_600, "24h" to 86_400)
 
 @Composable
-private fun Line(model: RemoteViewModel, line: ChatLine, inset: Dp, onReply: (ChatLine) -> Unit, ask: (Sure) -> Unit) {
+private fun Line(model: RemoteViewModel, line: ChatLine, mixed: Boolean, inset: Dp, onReply: (ChatLine) -> Unit, ask: (Sure) -> Unit) {
     val feed = model.feed
     var open by remember { mutableStateOf(false) }
     var warning by remember { mutableStateOf(false) }
@@ -172,18 +180,30 @@ private fun Line(model: RemoteViewModel, line: ChatLine, inset: Dp, onReply: (Ch
     val moderable = feed.canModerate && !line.broadcaster
     val delete = moderable && line.messageId != null
     val user = line.userId.takeIf { moderable }
+    val canReply = feed.canSend && line.answerable
+    val platform = if (mixed) line.platform ?: "Twitch" else null
+    val mark = platform?.let(::brand)
     Box {
         Text(
             buildAnnotatedString {
+                if (platform != null) {
+                    if (mark != null) appendInlineContent(MARK, platform) else append(platform)
+                    append(" ")
+                }
                 withStyle(SpanStyle(color = authorColor(line.color), fontWeight = FontWeight.SemiBold)) { append(line.author) }
                 append("  ")
                 append(line.text)
             },
             color = Bright,
             fontSize = 15.sp,
+            inlineContent = mark?.let { (image, color) ->
+                mapOf(MARK to InlineTextContent(Placeholder(14.sp, 14.sp, PlaceholderVerticalAlign.TextCenter)) {
+                    Icon(image, contentDescription = platform, tint = color, modifier = Modifier.fillMaxSize())
+                })
+            }.orEmpty(),
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(enabled = feed.canSend || delete || user != null, onClickLabel = "Message options") {
+                .clickable(enabled = canReply || delete || user != null, onClickLabel = "Message options") {
                     warning = false
                     open = true
                 }
@@ -203,8 +223,8 @@ private fun Line(model: RemoteViewModel, line: ChatLine, inset: Dp, onReply: (Ch
                 Warnings.forEach { reason -> Choice(reason) { model.moderate(Moderation("warn", userId = user, reason = reason)) } }
                 return@DropdownMenu
             }
-            Heading(line.author)
-            if (feed.canSend) Choice("Reply") { onReply(line) }
+            Heading(listOfNotNull(line.author, platform).joinToString(" \u00b7 "))
+            if (canReply) Choice("Reply") { onReply(line) }
             if (delete) Choice("Delete message") { model.moderate(Moderation("delete", messageId = line.messageId)) }
             if (user == null) return@DropdownMenu
             Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {

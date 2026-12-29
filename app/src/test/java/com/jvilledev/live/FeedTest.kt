@@ -68,4 +68,12 @@ class FeedTest {
         assertEquals(FeedMessage.Chat(true, listOf(ChatLine("1", "a", null, "hi"))), message)
         assertNull(parseFeed("nonsense"))
     }
+
+    @Test
+    fun `viewers say where they are once TikTok tells`() {
+        val stats = Stats(null, null, null, null, null, null, null, null, null, null, null, viewers = 12)
+        assertEquals("12 viewers", stats.viewersText())
+        assertEquals("Twitch 9 \u00b7 TikTok 3", stats.copy(twitchViewers = 9, tiktokViewers = 3).viewersText())
+        assertEquals("TikTok 3", stats.copy(tiktokViewers = 3).viewersText())
+    }
 }

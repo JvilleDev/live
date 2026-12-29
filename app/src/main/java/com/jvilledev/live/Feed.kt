@@ -33,7 +33,16 @@ data class Stats(
     val fps: Double?,
     val droppedNetwork: Long?,
     val viewers: Long?,
+    /** The same, apart; a PC older than this sends neither. */
+    val twitchViewers: Long? = null,
+    val tiktokViewers: Long? = null,
 )
+
+/** Who is watching, saying where once there is more than Twitch; `null` when the PC does not know. */
+fun Stats.viewersText(): String? = when (tiktokViewers) {
+    null -> viewers?.let { "$it viewers" }
+    else -> listOfNotNull(twitchViewers?.let { "Twitch $it" }, "TikTok $tiktokViewers").joinToString(" \u00b7 ")
+}
 
 /** [userId] and [messageId] are Twitch's, what moderating asks for; `null` where there is none. */
 data class ChatLine(
@@ -46,7 +55,12 @@ data class ChatLine(
     val broadcaster: Boolean = false,
     val moderator: Boolean = false,
     val vip: Boolean = false,
-)
+    /** Where it was written; `null` for Twitch's own chat. */
+    val platform: String? = null,
+) {
+    /** What is written from the phone goes to Twitch, so only a line from there can be answered. */
+    val answerable get() = platform == null || platform == "Twitch"
+}
 
 /** What restricts the whole chat, by the name the PC knows it by. */
 enum class ChatMode(val wire: String, val title: String) {
@@ -99,6 +113,8 @@ fun parseFeed(json: String): FeedMessage? = try {
                     fps = stream.number("fps"),
                     droppedNetwork = stream.number("dropped_network")?.toLong(),
                     viewers = stream.number("viewers")?.toLong(),
+                    twitchViewers = stream.number("twitch_viewers")?.toLong(),
+                    tiktokViewers = stream.number("tiktok_viewers")?.toLong(),
                 ),
             )
         }
@@ -128,6 +144,7 @@ fun parseFeed(json: String): FeedMessage? = try {
                         broadcaster = line.optBoolean("broadcaster"),
                         moderator = line.optBoolean("moderator"),
                         vip = line.optBoolean("vip"),
+                        platform = line.id("platform"),
                     )
                 },
                 canSend = root.optBoolean("can_send"),
