@@ -914,7 +914,7 @@ impl LivePanel {
                 (None, false, true) => "-\u{221e} dB".to_string(),
                 _ => format!("{db:.0} dB"),
             };
-            let glyph = source.map_or(if a.name == live_engine::ALERTS { "bell" } else { "film" }, |s| source_icon(&s.kind));
+            let glyph = source.map_or(if a.name == live_engine::ALERTS { "bell" } else if a.name == live_engine::TTS { "message-square" } else { "film" }, |s| source_icon(&s.kind));
             let name = a.name.clone();
             let volume = gain_to_db(level.gain);
             let volume = if volume <= FLOOR_DB { "off".to_string() } else { format!("{volume:+.0} dB") };
@@ -1462,9 +1462,9 @@ impl LivePanel {
             col = col.child(list);
         }
         // What has come in; trying one out is in Settings.
-        if !twitch.alerts.is_empty() {
+        if !snap.alerts.is_empty() {
             let mut alerts = components::section("Recent alerts");
-            for (_, alert) in twitch.alerts.iter().rev().take(5) {
+            for (_, alert) in snap.alerts.iter().rev().take(5) {
                 let line = div().px(px(8.)).py(px(5.)).rounded(px(5.)).bg(rgb(0x1b1c1f)).border_l_2().border_color(rgb(ACCENT));
                 alerts = alerts.child(line.child(alert.text().replace('\n', " \u{00b7} ")));
             }
@@ -1561,6 +1561,19 @@ impl LivePanel {
                     crate::settings::request_connections(cx);
                 })),
             });
+        }
+        if let Some(count) = snap.tiktok_viewers {
+            header = header.child(
+                div().id("chat-tiktok-viewers").flex_shrink_0().flex().items_center().gap(px(5.))
+                    .px(px(8.)).py(px(3.)).rounded(px(6.)).bg(rgb(0x25262a))
+                    .child(crate::brands::logo(Service::Tiktok)).child(count.to_string()).help("Current TikTok LIVE viewers"),
+            );
+        }
+        if let Some(user) = self.engine.tts().state().speaking {
+            controls = controls.child(chip("chat-tts-skip", "Skip TTS").help(format!("Stop reading {user}'s message aloud")).on_click(cx.listener(|this, _, _, cx| {
+                this.engine.tts().skip();
+                cx.notify();
+            })));
         }
         let header = if channel.is_empty() {
             header.child(chip("chat-accounts", "Accounts").help("Connect or disconnect Restream and YouTube in Settings").on_click(|_, _, cx| crate::settings::request_connections(cx)))

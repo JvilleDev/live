@@ -13,7 +13,7 @@
 use crate::{
     media::Feed,
     output::SessionSlot,
-    studio::{ALERTS, Level, STINGER, Studio, WEB_AUDIO},
+    studio::{ALERTS, Level, STINGER, Studio, TTS, WEB_AUDIO},
     transitions::Effect,
 };
 use live_scene::{FilterKind, Source, SourceId, SourceKind};
@@ -60,6 +60,8 @@ pub(crate) enum PlayerKey {
     Source(SourceId),
     Alerts,
     Stinger,
+    /// The voice that reads the chat.
+    Tts,
 }
 
 /// The mixer channel of a player.
@@ -133,6 +135,9 @@ fn players(doc: &Studio, on_air: &[SourceId]) -> Vec<PlayerChannel> {
     }
     if matches!(doc.current_custom().map(|c| &c.effect), Some(Effect::Stinger { .. })) {
         out.push(channel(PlayerKey::Stinger, STINGER, true));
+    }
+    if doc.tts.enabled {
+        out.push(channel(PlayerKey::Tts, TTS, true));
     }
     out
 }

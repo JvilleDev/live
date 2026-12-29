@@ -119,15 +119,17 @@ Live sends:
 - binary: one JPEG of what is on air (or of the edited scene, see `edit`).
 - every second: `{"type":"stats","pc":{"cpu_pct","ram_used_mb","ram_total_mb","gpu_pct"},`
   `"live":{"cpu_pct","ram_mb","render_fps","dropped_encoder"},`
-  `"stream":{"kbps","fps","dropped_network","viewers"}}`. `pc` is the whole computer (`gpu_pct` is its
+  `"stream":{"kbps","fps","dropped_network","viewers","twitch_viewers","tiktok_viewers"}}`. `pc` is the whole computer (`gpu_pct` is its
   busiest 3D engine), `live` this program. `null` means not measured: `stream` while not streaming,
-  `dropped_encoder` while nothing is encoding, `viewers` without a connected Twitch channel.
+  `dropped_encoder` while nothing is encoding, `viewers` (Twitch and TikTok LIVE together) while neither platform tells.
 - `{"type":"chat","connected":true,"can_moderate":true,"can_send":true,"messages":[{"id","author","color","text",`
-  `"user_id","message_id","moderator","vip","broadcaster"}],"deleted":["12"]}`: up to 50 recent lines on connecting,
+  `"user_id","message_id","moderator","vip","broadcaster","platform"}],"deleted":["12"]}`: up to 50 recent lines on connecting,
   then only new ones, and again when `can_moderate` or `can_send` changes or a line is deleted. `deleted` holds
   the `id` of every line a moderator took out. `color` is `#RRGGBB` or `null`.
   `can_moderate` means the chat is the channel of the Twitch account signed in on the PC, with
-  moderation granted.
+  moderation granted. `platform` is `null` for Twitch's own lines and names the others (`"TikTok"`,
+  `"YouTube"`…). A line with an empty `user_id` and `message_id`, such as TikTok's, cannot be moderated:
+  offer no moderation for it.
 
 While `can_send` (the chat is the channel of the account signed in on the PC), a client may send
 `{"type":"chat_send","text":"hello"}` and the PC says it there. Each ends in
@@ -214,6 +216,11 @@ Every request is one connection, sends `Content-Length` and gets `Connection: cl
 - Ctrl+Z / Ctrl+Y (or the title bar) undo and redo.
 - Settings > Hotkeys: system-wide shortcuts for streaming, recording, mute and scenes.
 - `cargo run -p live-audio --example audio_probe` lists devices and applications with sound.
+- Settings > Chat commands > Text to speech reads `!tts message` aloud, from any
+  chat. It is off by default. The voice (Supertonic 3, about 145 MB, downloaded
+  on request) runs on this PC. Each viewer waits between messages, at most five
+  wait their turn, links are left out, and **Skip TTS** in the chat panel cuts
+  the current one. Its volume and mute are the `TTS` channel of the mixer.
 
 ## External Cam (phone camera)
 

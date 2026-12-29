@@ -1,7 +1,10 @@
 //! OBS-style Settings: sections on the left, their options on the right. Changes apply at once.
 //! Only settings the engine really honors are listed.
 
-use crate::components::{Help as _, ACCENT, LINE,MUTED, chip, code_text, error_text, heading, icon, primary_button, select, switch, wrap_row};
+use crate::components::{Help as _, ACCENT, LINE,MUTED, chip, code_text, error_text, heading, icon, primary_button, select, step_button, stepper, switch, wrap_row};
+/// How many voices the text-to-speech model has.
+const VOICES: u32 = 10;
+use live_engine::SpeechModel;
 use crate::menu::{Entry, dropdown, item};
 use crate::modal::{self, Frame, Modal, Motion};
 use crate::panels::{LAN, MCP_URL};
@@ -67,10 +70,12 @@ enum Network {
     Restream,
     Custom,
     Discord,
+    /// Only its sign-in, to read a LIVE; Live does not stream there by itself.
+    Tiktok,
 }
 
 impl Network {
-    const ALL: [Network; 5] = [Self::Twitch, Self::Youtube, Self::Restream, Self::Custom, Self::Discord];
+    const ALL: [Network; 6] = [Self::Twitch, Self::Youtube, Self::Restream, Self::Custom, Self::Discord, Self::Tiktok];
 
     /// The kind of stream destination it takes; Twitch's comes with its account.
     fn service(self) -> Option<Service> {
@@ -78,7 +83,7 @@ impl Network {
             Self::Youtube => Some(Service::Youtube),
             Self::Restream => Some(Service::Restream),
             Self::Custom => Some(Service::Custom),
-            Self::Twitch | Self::Discord => None,
+            Self::Twitch | Self::Discord | Self::Tiktok => None,
         }
     }
 
@@ -90,6 +95,7 @@ impl Network {
         match self {
             Self::Twitch => "Twitch",
             Self::Discord => "Discord",
+            Self::Tiktok => Service::Tiktok.label(),
             Self::Youtube => Service::Youtube.label(),
             Self::Restream => Service::Restream.label(),
             Self::Custom => Service::Custom.label(),
@@ -100,6 +106,7 @@ impl Network {
         match self.service() {
             Some(service) => crate::brands::logo(service),
             None if self == Self::Discord => crate::brands::discord(),
+            None if self == Self::Tiktok => crate::brands::logo(Service::Tiktok),
             None => crate::brands::twitch(),
         }
     }
@@ -510,6 +517,7 @@ impl SettingsDialog {
         let connected: Vec<Network> = Network::ALL.into_iter().filter(|network| match network {
             Network::Twitch => !signed_out,
             Network::Discord => discord.waiting || !matches!(discord.link, Link::Off),
+            Network::Tiktok => self.engine.tiktok().state().link != live_engine::TikTokLink::Off,
             _ => network.account().is_some_and(|service| {
                 let state = self.engine.accounts().state(service);
                 state.has_keys || !matches!(state.link, platforms::Link::Off)
@@ -577,6 +585,7 @@ impl SettingsDialog {
             match network {
                 Network::Twitch => cards.extend(self.twitch(studio, window, cx)),
                 Network::Discord => cards.extend(self.discord(window, cx)),
+                Network::Tiktok => cards.extend(self.tiktok(cx)),
                 _ => {}
             }
             if let Some(service) = network.service() {
@@ -602,6 +611,33 @@ impl SettingsDialog {
                 cards.extend(error.map(error_text));
             }
         }
+        cards
+    }
+
+    /// The TikTok sign-in, only for reading the chat and viewers of a LIVE.
+    fn tiktok(&mut self, cx: &mut Context<Self>) -> Vec<Div> {
+        use live_engine::TikTokLink::*;
+        let tiktok = self.engine.tiktok().state();
+        let forget = |label: &'static str, help: &'static str, cx: &mut Context<Self>| button("tiktok-off", label).help(help).on_click(cx.listener(|this, _, _, cx| {
+            this.engine.tiktok().disconnect();
+            cx.notify();
+        }));
+        let row = match tiktok.link {
+            Off => {
+                let connect = primary_button("tiktok-connect", "Connect").help("Open TikTok's sign-in page in a window").on_click(cx.listener(|this, _, _, cx| {
+                    this.engine.tiktok().sign_in();
+                    cx.notify();
+                }));
+                setting("Chat and viewers", "Reads them from your LIVE monitor page. Unofficial: it can stop working, and TikTok's terms may not allow it.", connect)
+            }
+            SigningIn => setting("Waiting", "Sign in to TikTok in the window that opened. It closes by itself.", forget("Cancel", "Close the sign-in window", cx)),
+            Connected => {
+                let about = if tiktok.receiving { "Reading your LIVE." } else { "Connected. Waiting for your LIVE." };
+                setting("Chat and viewers", about, forget("Disconnect", "Stop reading and forget the TikTok sign-in", cx))
+            }
+        };
+        let mut cards = vec![panel(vec![row])];
+        cards.extend(tiktok.error.map(error_text));
         cards
     }
 
@@ -769,6 +805,79 @@ impl SettingsDialog {
             .children(key_error.map(|e| error_text(format!("{e}. Allow the stream.read scope in your Restream application, then disconnect and connect again.")))))
     }
 
+    /// `!tts`: whether the chat is read aloud, with which voice and how often.
+    fn tts(&mut self, studio: &Studio, cx: &mut Context<Self>) -> Div {
+        let settings = studio.tts;
+        let toggle = switch("tts-on", settings.enabled).help("Read aloud what viewers write after !tts").on_click(cx.listener(move |this, _, _, cx| {
+            this.apply(cx, |s| {
+                s.tts.enabled = !settings.enabled;
+                s.revision += 1;
+                Ok(())
+            })
+        }));
+        let mut rows = vec![setting("Read !tts aloud", "Anyone in any chat can write !tts followed by a message. Its volume is the TTS channel of the mixer.", toggle)];
+        let download = |label: &'static str, cx: &mut Context<Self>| {
+            primary_button("tts-download", label).help("Download the voice, about 145 MB, once").on_click(cx.listener(|_, _, _, cx| {
+                live_engine::download_voice_model();
+                cx.notify();
+            }))
+        };
+        let installed = match live_engine::voice_model() {
+            SpeechModel::Installed => true,
+            SpeechModel::Missing => {
+                rows.push(setting("Voice", "It is generated on this PC. Download it once, about 145 MB.", download("Download voice", cx)));
+                false
+            }
+            SpeechModel::Downloading { done, total } => {
+                rows.push(setting("Voice", "You can close this window.", hint(format!("Downloading\u{2026} {}%", done * 100 / total.max(1)))));
+                false
+            }
+            SpeechModel::Failed(error) => {
+                rows.push(setting("Voice", error, download("Try again", cx)));
+                false
+            }
+        };
+        if installed {
+            let pick = |id: &'static str, glyph: &'static str, voice: u32, tip: &'static str, cx: &mut Context<Self>| {
+                step_button(id, glyph).help(tip).on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply(cx, |s| {
+                        s.tts.voice = voice;
+                        s.revision += 1;
+                        Ok(())
+                    })
+                }))
+            };
+            let previous = pick("tts-voice-previous", "chevron-left", (settings.voice + VOICES - 1) % VOICES, "Previous voice", cx);
+            let next = pick("tts-voice-next", "chevron-right", (settings.voice + 1) % VOICES, "Next voice", cx);
+            let test = button("tts-test", "Test").help("Say a sentence with this voice").on_click(cx.listener(|this, _, _, _| this.engine.tts().test()));
+            let voice = div().flex().items_center().gap(px(10.)).child(stepper(previous, format!("Voice {}", settings.voice % VOICES + 1), next)).child(test);
+            rows.push(setting("Voice", "", voice));
+        }
+        let choices = |id: &'static str, values: [u32; 3], chosen: u32, unit: &'static str, tip: &'static str, set: fn(&mut Studio, u32), cx: &mut Context<Self>| {
+            let mut row = div().flex().gap(px(6.));
+            for (i, value) in values.into_iter().enumerate() {
+                row = row.child(button((id, i), format!("{value}{unit}")).when(value == chosen, |d| d.bg(rgb(ACCENT))).help(tip).on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply(cx, |s| {
+                        set(s, value);
+                        s.revision += 1;
+                        Ok(())
+                    })
+                })));
+            }
+            row
+        };
+        rows.push(setting("Wait per viewer", "How long before the same person is read again.", choices("tts-wait", [10, 30, 60], settings.cooldown_secs, " s", "Set the wait between one viewer's messages", |s, v| s.tts.cooldown_secs = v, cx)));
+        rows.push(setting("Longest message", "In characters. Longer ones are cut.", choices("tts-length", [100, 200, 300], settings.max_chars, "", "Set how much of a message is read", |s, v| s.tts.max_chars = v, cx)));
+        let state = self.engine.tts().state();
+        if let Some(user) = state.speaking {
+            let skip = button("tts-skip", "Skip").help("Stop this message").on_click(cx.listener(|this, _, _, _| this.engine.tts().skip()));
+            rows.push(setting(format!("Reading {user}"), format!("{} waiting", state.waiting), skip));
+        } else if let Some(error) = state.error {
+            rows.push(block().child(error_text(error)));
+        }
+        card("Text to speech", rows)
+    }
+
     /// Replies the connected account writes when a viewer asks with `!name`.
     fn chat_commands(&mut self, studio: &Studio, window: &mut Window, cx: &mut Context<Self>) -> Vec<Div> {
         let (name, reply) = self
@@ -844,7 +953,7 @@ impl SettingsDialog {
                     .child(div().flex().items_center().gap(px(6.)).child(code_text("!")).child(div().flex_1().min_w(px(0.)).child(Input::new(&name)))))
                 .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(6.)).child(hint("Reply")).child(Input::new(&reply))))
             .child(div().flex().items_center().justify_between().child(hint("Up to 500 characters")).child(add));
-        let mut cards = vec![panel(vec![composer])];
+        let mut cards = vec![self.tts(studio, cx), panel(vec![composer])];
         if !matches!(self.engine.twitch().state().login, Login::SignedIn(_)) {
             cards.push(hint("Connect Twitch in Connections to activate your commands."));
         }

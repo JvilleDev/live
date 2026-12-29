@@ -96,7 +96,7 @@ fn summary(r: &StreamReport, before: Option<&StreamReport>) -> Div {
             .child(stat("Average viewers", or_dash(r.average_viewers), viewers(r.average_viewers, |r| r.average_viewers)))
             .child(stat("Chat messages", r.total_messages().to_string(), change(r.total_messages(), StreamReport::total_messages))),
     );
-    let (community, row) = group("Twitch community");
+    let (community, row) = group("Community");
     let community = community.child(
         row.child(stat("Follows", r.follows.to_string(), change(r.follows, |r| r.follows)))
             .child(stat("Subscriptions", r.subscriptions.to_string(), change(r.subscriptions, |r| r.subscriptions)))
@@ -104,6 +104,9 @@ fn summary(r: &StreamReport, before: Option<&StreamReport>) -> Div {
             .child(stat("Bits", r.bits.to_string(), change(r.bits, |r| r.bits))),
     );
     let mut body = div().flex().flex_col().gap(px(14.)).child(audience).child(community);
+    if r.tiktok_gifts > 0 || r.shares > 0 {
+        body = body.child(muted_text(format!("TikTok: {} gifts, {} shares", r.tiktok_gifts, r.shares)));
+    }
     if r.raids > 0 {
         body = body.child(muted_text(format!("{} raids, {} viewers", r.raids, r.raid_viewers)));
     }

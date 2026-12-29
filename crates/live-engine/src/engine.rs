@@ -120,6 +120,8 @@ pub struct Engine {
     twitch: Arc<Twitch>,
     accounts: Arc<crate::platforms::Accounts>,
     discord: Arc<live_discord::Discord>,
+    tiktok: Arc<crate::tiktok::TikTok>,
+    tts: Arc<crate::tts::Tts>,
     tx: Sender<Command>,
     feed: Arc<Feed>,
     snap: Arc<Mutex<Snapshot>>,
@@ -141,9 +143,14 @@ impl Engine {
         let fd2 = feed.clone();
         let accounts = Arc::new(crate::platforms::Accounts::start());
         let ac2 = accounts.clone();
+        let tiktok = Arc::new(crate::tiktok::TikTok::start(crate::studio::config_dir().unwrap_or_else(std::env::temp_dir).join("tiktok-browser")));
+        let tk2 = tiktok.clone();
+        let audio = Arc::new(AudioShared::default());
+        let tts = crate::tts::Tts::start(audio.clone());
+        let tts2 = tts.clone();
         let thread = std::thread::Builder::new()
             .name("live-engine".into())
-            .spawn(move || run(rx, s2, st2, tw2, dc2, fd2, ac2))
+            .spawn(move || run(rx, s2, st2, tw2, dc2, fd2, ac2, tk2, tts2, audio))
             .expect("spawn engine thread");
         let (save_scene, requests) = std::sync::mpsc::sync_channel(1);
         let (document, status) = (studio.clone(), snap.clone());
@@ -153,7 +160,7 @@ impl Engine {
                 status.lock().unwrap().scene_save_error = error;
             }
         }).expect("spawn scene writer");
-        Self { save_scene: Some(save_scene), scene_writer: Some(scene_writer), history: Mutex::default(), hotkey_failures: Mutex::default(), studio, twitch, accounts, discord, tx, feed, snap, thread: Some(thread) }
+        Self { save_scene: Some(save_scene), scene_writer: Some(scene_writer), history: Mutex::default(), hotkey_failures: Mutex::default(), studio, twitch, accounts, discord, tiktok, tts, tx, feed, snap, thread: Some(thread) }
     }
 
     /// The connection to the Discord app on this PC.
@@ -164,6 +171,15 @@ impl Engine {
     /// The Kick, YouTube and Restream accounts.
     pub fn accounts(&self) -> &crate::platforms::Accounts {
         &self.accounts
+    }
+
+    /// The TikTok sign-in that reads its LIVE chat and viewers.
+    pub fn tts(&self) -> &crate::tts::Tts {
+        &self.tts
+    }
+
+    pub fn tiktok(&self) -> &crate::tiktok::TikTok {
+        &self.tiktok
     }
 
     /// The Twitch account connection.
@@ -345,11 +361,19 @@ impl Drop for Engine {
     }
 }
 
+/// Everybody watching, from whichever platforms tell.
+pub fn audience(twitch: Option<u32>, tiktok: Option<u32>) -> Option<u32> {
+    match (twitch, tiktok) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn db(x: f32) -> Metric<f32> {
     Metric::Value((20.0 * x.max(1e-5).log10()).max(-96.0))
 }
 
-fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Studio>>, twitch: Arc<Twitch>, discord: Arc<live_discord::Discord>, feed: Arc<Feed>, accounts: Arc<crate::platforms::Accounts>) {
+fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Studio>>, twitch: Arc<Twitch>, discord: Arc<live_discord::Discord>, feed: Arc<Feed>, accounts: Arc<crate::platforms::Accounts>, tiktok: Arc<crate::tiktok::TikTok>, tts: Arc<crate::tts::Tts>, audio: Arc<AudioShared>) {
     let mut cfg: VideoOutputConfig = studio.lock().unwrap().video.clone();
     let d3d = match D3dContext::new_preferring_nvidia() {
         Ok(d) => Arc::new(d),
@@ -385,7 +409,6 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
     let slot: SessionSlot = Arc::new(Mutex::new(None));
     let record_slot: SessionSlot = Arc::new(Mutex::new(None));
     let stop_audio = Arc::new(AtomicBool::new(false));
-    let audio = Arc::new(AudioShared::default());
     let audio_thread = audio::start(audio.clone(), [slot.clone(), record_slot.clone()], stop_audio.clone());
 
     let mut sources = Sources::new(crate::studio::config_dir().unwrap_or_else(std::env::temp_dir).join("browser"), audio.clone());
@@ -403,10 +426,14 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
     let mut chat_lines = Arc::new(Vec::new());
     let social = crate::social_chat::SocialChat::start(accounts);
     let mut social_seen = u64::MAX;
+    let mut tiktok_seen = u64::MAX;
     let mut twitch_lines = Vec::new();
     let mut responder = Responder::default();
     let mut shots = Vec::new();
     let mut alerts_seen = 0u64;
+    // Twitch's alerts and TikTok's together, numbered in order of arrival.
+    let mut alerts: Vec<(u64, crate::twitch::Alert)> = Vec::new();
+    let mut alerts_made = 0u64;
     let mut account: Option<String> = None;
     let mut enc: Option<VideoEncoder> = None;
     let mut record_enc: Option<VideoEncoder> = None;
@@ -625,6 +652,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             let mut sound = audio::plan(&doc, &sources.on_air);
             sound.call = camera.as_ref().and_then(|c| c.microphone.as_ref().ok()).map(|m| m.id.clone());
             audio.apply(&sound);
+            tts.apply(doc.tts);
             // Web pages stay loaded while other scenes are on screen, so widgets keep their
             // connection and an alert is not lost by switching scenes. Avatars and images stay too:
             // loading their pictures during a scene change would be seen as a hitch.
@@ -671,23 +699,30 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             }
         }
         // ---- every chat together, in order of arrival
-        let social_revision = social.revision();
-        if social_revision != social_seen {
-            social_seen = social_revision;
-            chat_lines = Arc::new(crate::social_chat::merge(&twitch_lines, social.messages()));
+        let (social_revision, tiktok_revision) = (social.revision(), tiktok.revision());
+        if social_revision != social_seen || tiktok_revision != tiktok_seen {
+            (social_seen, tiktok_seen) = (social_revision, tiktok_revision);
+            let mut others = social.messages();
+            others.extend(tiktok.messages());
+            chat_lines = Arc::new(crate::social_chat::merge(&twitch_lines, others));
             sources.set_chat(&chat_lines);
+            tts.read(&chat_lines);
         }
         let mic_db = audio.mic_peak().map(|p| 20.0 * p.max(1e-5).log10());
         // ---- Twitch account: new alerts, and its own chat after signing in
         if tick % 6 == 0 {
             let state = twitch.state();
-            for (seq, alert) in &state.alerts {
-                if *seq > alerts_seen {
-                    alerts_seen = *seq;
-                    sources.push_alert(alert.clone());
+            let fresh: Vec<_> = state.alerts.iter().filter(|(seq, _)| *seq > alerts_seen).collect();
+            alerts_seen = fresh.iter().map(|a| a.0).max().unwrap_or(alerts_seen);
+            for alert in fresh.into_iter().map(|a| a.1.clone()).chain(tiktok.take_alerts()) {
+                sources.push_alert(alert.clone());
+                alerts_made += 1;
+                alerts.push((alerts_made, alert));
+                if alerts.len() > 50 {
+                    alerts.remove(0);
                 }
             }
-            sources.set_viewers(state.channel.as_ref().and_then(|c| c.viewers));
+            sources.set_viewers(audience(state.channel.as_ref().and_then(|c| c.viewers), tiktok.state().viewers));
             let login = match state.login {
                 Login::SignedIn(user) => Some(user.login),
                 _ => None,
@@ -997,17 +1032,17 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                         names.push("Twitch".to_string());
                     }
                     names.extend(doc.available_destinations().filter(|d| d.enabled).map(|d| d.name.clone()));
-                    Tracker::new(names, &chat_lines, &account.alerts)
+                    Tracker::new(names, &chat_lines, &alerts)
                 });
                 let sample = Sample {
                     secs: streams.iter().map(|(_, since)| since.elapsed().as_secs()).max().unwrap_or(0),
-                    viewers: account.channel.as_ref().and_then(|c| c.viewers),
+                    viewers: audience(account.channel.as_ref().and_then(|c| c.viewers), tiktok.state().viewers),
                     dropped_encoder: dropped_enc,
                     dropped_network: metrics.dropped_network_video,
                     reconnects: metrics.reconnects,
                     recording: independent.as_ref().or(session).and_then(|x| x.recording()).map(|r| r.path),
                 };
-                tracker.sample(sample, &chat_lines, &account.alerts);
+                tracker.sample(sample, &chat_lines, &alerts);
             }
             // Collect potentially blocking source and audio data before locking
             // the snapshot shared by all UI panels.
@@ -1053,6 +1088,12 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             s.chat_channel = chat.as_ref().map(|c| c.channel.clone());
             s.chat_connected = chat.as_ref().is_some_and(|c| c.connected());
             s.chat_sources = social.sources();
+            let tiktok = tiktok.state();
+            if tiktok.link == crate::tiktok::TikTokLink::Connected {
+                s.chat_sources.push(crate::ChatSource { name: "TikTok", connected: tiktok.receiving });
+            }
+            s.tiktok_viewers = tiktok.viewers;
+            s.alerts = alerts.clone();
             s.chat = chat_lines.clone();
             s.sources = status;
             s.audio = meters;

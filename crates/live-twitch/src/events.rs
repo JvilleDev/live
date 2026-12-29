@@ -23,6 +23,10 @@ pub enum AlertKind {
     GiftSubs { count: u64 },
     Raid { viewers: u64 },
     Cheer { bits: u64 },
+    /// These three come from TikTok LIVE, not from Twitch.
+    TikTokFollow,
+    TikTokShare,
+    TikTokGift { name: String, count: u64 },
     /// Triggered by the user to position the alert on screen.
     Test,
 }
@@ -44,6 +48,10 @@ impl Alert {
             AlertKind::GiftSubs { count } => format!("\u{00a1}Regal\u{00f3} {count} suscripciones!"),
             AlertKind::Raid { viewers } => format!("\u{00a1}Raid con {viewers} personas!"),
             AlertKind::Cheer { bits } => format!("\u{00a1}{bits} bits!"),
+            AlertKind::TikTokFollow => "\u{00a1}Nuevo seguidor en TikTok!".to_string(),
+            AlertKind::TikTokShare => "\u{00a1}Comparti\u{00f3} el live!".to_string(),
+            AlertKind::TikTokGift { name, count: 1 } => format!("\u{00a1}Regal\u{00f3} {name}!"),
+            AlertKind::TikTokGift { name, count } => format!("\u{00a1}Regal\u{00f3} {count} \u{00d7} {name}!"),
             AlertKind::Test => "Alerta de prueba".to_string(),
         };
         format!("{headline}\n{}", self.user)

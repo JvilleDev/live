@@ -70,6 +70,9 @@ pub struct Studio {
     /// Leave Twitch out even while its account is connected.
     #[serde(default)]
     pub twitch_off: bool,
+    /// Reading `!tts` lines aloud.
+    #[serde(default)]
+    pub tts: crate::tts::TtsSettings,
     #[serde(skip)]
     pub revision: u64,
 }
@@ -122,6 +125,8 @@ pub const WEB_AUDIO: &str = "web";
 pub const ALERTS: &str = "Alerts";
 /// Mixer channel of the sound of the stinger transition.
 pub const STINGER: &str = "Stinger";
+/// Mixer channel of the voice that reads the chat.
+pub const TTS: &str = "TTS";
 /// The one channel every video, playlist, alert and stinger shared before each had its own. Its
 /// saved level is what theirs start from.
 const SHARED_MEDIA: &str = "Media";
@@ -251,6 +256,7 @@ impl Default for Studio {
             load_warning: None,
             chat_commands: Vec::new(),
             twitch_off: false,
+            tts: Default::default(),
             revision: 0,
         }
     }
@@ -385,7 +391,8 @@ impl Studio {
         if let Some(level) = self.audio.levels.get(channel) {
             return *level;
         }
-        let alerts = channel == ALERTS;
+        // The streamer hears what answers the chat.
+        let alerts = channel == ALERTS || channel == TTS;
         let player = alerts || channel == STINGER || self.collection.sources.values().any(|s| s.kind.plays_file() && s.name == channel);
         if !player {
             return Level::default();
@@ -401,13 +408,13 @@ impl Studio {
         let mut names: Vec<String> = self.collection.sources.values().filter(|s| s.kind.has_sound() || s.kind.plays_file()).map(|s| s.name.clone()).collect();
         names.sort();
         names.dedup();
-        names.extend([ALERTS.to_string(), STINGER.to_string()]);
+        names.extend([ALERTS.to_string(), STINGER.to_string(), TTS.to_string()]);
         names
     }
 
     /// A name no other audio source has: volumes and shortcuts go by name.
     fn free_sound_name(&self, wanted: &str, except: Option<live_scene::SourceId>) -> String {
-        let taken = |n: &str| [SHARED_MEDIA, ALERTS, STINGER].contains(&n) || self.collection.sources.values().any(|s| (s.kind.has_sound() || s.kind.plays_file()) && Some(s.id) != except && s.name == n);
+        let taken = |n: &str| [SHARED_MEDIA, ALERTS, STINGER, TTS].contains(&n) || self.collection.sources.values().any(|s| (s.kind.has_sound() || s.kind.plays_file()) && Some(s.id) != except && s.name == n);
         std::iter::once(wanted.to_string()).chain((2..).map(|i| format!("{wanted} {i}"))).find(|n| !taken(n)).unwrap_or_else(|| wanted.to_string())
     }
 

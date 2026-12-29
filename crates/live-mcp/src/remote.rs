@@ -45,8 +45,13 @@ impl Session for EngineSession {
 
     fn stats(&mut self) -> Value {
         let snapshot = self.engine.snapshot();
-        let viewers = self.engine.twitch().state().channel.as_ref().and_then(|c| c.viewers);
-        ws::stats_message(&self.pc.sample(), &snapshot.metrics, viewers)
+        let twitch = self.engine.twitch().state().channel.as_ref().and_then(|c| c.viewers);
+        let viewers = live_engine::audience(twitch, snapshot.tiktok_viewers);
+        let mut message = ws::stats_message(&self.pc.sample(), &snapshot.metrics, viewers);
+        // Apart too, to say where the audience is.
+        message["stream"]["twitch_viewers"] = twitch.into();
+        message["stream"]["tiktok_viewers"] = snapshot.tiktok_viewers.into();
+        message
     }
 
     fn audio(&mut self) -> Value {

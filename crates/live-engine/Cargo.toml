@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 image.workspace = true
+flate2 = "1"
 sherpa-onnx = "=2.0.4"
 # Kick and YouTube accounts; the same versions the other crates already build.
 native-tls = "0.2"

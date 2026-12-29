@@ -25,7 +25,7 @@ pub struct StreamReport {
     pub date: String,
     pub secs: u64,
     pub destinations: Vec<String>,
-    /// Twitch's viewers; `None` if it never told.
+    /// Viewers on Twitch and TikTok together; `None` if neither told.
     pub peak_viewers: Option<u32>,
     pub average_viewers: Option<u32>,
     /// Chat messages by platform, bots left out.
@@ -39,6 +39,9 @@ pub struct StreamReport {
     pub raids: u64,
     pub raid_viewers: u64,
     pub bits: u64,
+    /// TikTok LIVE's gifts, and times it was shared.
+    pub tiktok_gifts: u64,
+    pub shares: u64,
     pub dropped_encoder: u64,
     pub dropped_network: u64,
     pub reconnects: u64,
@@ -115,7 +118,9 @@ impl Tracker {
             }
             self.last_alert = *seq;
             match alert.kind {
-                AlertKind::Follow => r.follows += 1,
+                AlertKind::Follow | AlertKind::TikTokFollow => r.follows += 1,
+                AlertKind::TikTokShare => r.shares += 1,
+                AlertKind::TikTokGift { count, .. } => r.tiktok_gifts += count,
                 AlertKind::Subscribe | AlertKind::Resubscribe { .. } => r.subscriptions += 1,
                 AlertKind::GiftSubs { count } => r.gifted += count,
                 AlertKind::Raid { viewers } => {

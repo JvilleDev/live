@@ -74,9 +74,9 @@ impl Cards {
     fn of(&self, kind: &AlertKind) -> Option<&Bitmap> {
         match kind {
             // The test alert is there to place and check the design.
-            AlertKind::Follow | AlertKind::Test => self.follow.as_ref(),
+            AlertKind::Follow | AlertKind::TikTokFollow | AlertKind::TikTokShare | AlertKind::Test => self.follow.as_ref(),
             AlertKind::Subscribe | AlertKind::Resubscribe { .. } | AlertKind::GiftSubs { .. } => self.subscribe.as_ref(),
-            AlertKind::Cheer { .. } => self.bits.as_ref(),
+            AlertKind::Cheer { .. } | AlertKind::TikTokGift { .. } => self.bits.as_ref(),
             AlertKind::Raid { .. } => self.raid.as_ref(),
         }
     }
@@ -90,7 +90,7 @@ fn card_line(alert: &Alert) -> String {
         AlertKind::GiftSubs { count } => format!("{user} \u{00b7} {count} de regalo"),
         AlertKind::Cheer { bits } => format!("{user} \u{00b7} {bits}"),
         AlertKind::Raid { viewers } => format!("{user} \u{00b7} {viewers}"),
-        AlertKind::Follow | AlertKind::Subscribe | AlertKind::Test => user.clone(),
+        AlertKind::Follow | AlertKind::Subscribe | AlertKind::TikTokFollow | AlertKind::TikTokShare | AlertKind::TikTokGift { .. } | AlertKind::Test => user.clone(),
     }
 }
 
@@ -240,7 +240,7 @@ pub fn frame(shot: &Shot, age: f32, total: f32) -> Vec<u8> {
     out.2
 }
 
-/// A dark pill with a red dot, the number and "VIEWERS". A dash while Twitch reports no number.
+/// A dark pill with a red dot, the number and "VIEWERS". A dash while no platform reports a number.
 pub fn viewers(count: Option<u32>, style: &TextStyle, width: u32, height: u32) -> Result<Bitmap, String> {
     let (w, h) = (width as f32, height as f32);
     let radius = h / 5.0;

@@ -188,7 +188,7 @@ fn decode(data: &str, width: u32, height: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn base64(data: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64(data: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() / 4 * 3);
     let (mut acc, mut bits) = (0u32, 0);
     for c in data.bytes() {
@@ -212,14 +212,14 @@ fn base64(data: &str) -> Option<Vec<u8>> {
 }
 
 /// A DevTools protocol connection.
-struct Cdp {
+pub(crate) struct Cdp {
     socket: WebSocket<TcpStream>,
     next_id: u64,
-    events: std::collections::VecDeque<Value>,
+    pub(crate) events: std::collections::VecDeque<Value>,
 }
 
 impl Cdp {
-    fn connect(endpoint: &str) -> Result<Self, String> {
+    pub(crate) fn connect(endpoint: &str) -> Result<Self, String> {
         let address = endpoint.strip_prefix("ws://").and_then(|r| r.split('/').next()).ok_or("bad browser address")?;
         let tcp = TcpStream::connect(address).map_err(|e| format!("browser connection: {e}"))?;
         tcp.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
@@ -228,7 +228,7 @@ impl Cdp {
         Ok(Self { socket, next_id: 0, events: Default::default() })
     }
 
-    fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<u64, String> {
+    pub(crate) fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<u64, String> {
         self.next_id += 1;
         let mut message = json!({ "id": self.next_id, "method": method, "params": params });
         if let Some(s) = session {
@@ -239,7 +239,7 @@ impl Cdp {
     }
 
     /// The next message, or `None` if nothing arrived in time.
-    fn read(&mut self) -> Result<Option<Value>, String> {
+    pub(crate) fn read(&mut self) -> Result<Option<Value>, String> {
         match self.socket.read() {
             Ok(Message::Text(t)) => Ok(serde_json::from_str(t.as_str()).ok()),
             Ok(_) => Ok(None),
@@ -248,7 +248,7 @@ impl Cdp {
         }
     }
 
-    fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
         let id = self.send(session, method, params)?;
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {

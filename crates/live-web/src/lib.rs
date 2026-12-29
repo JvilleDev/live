@@ -7,6 +7,8 @@
 
 mod host;
 mod page;
+mod visit;
 
 pub use host::Host;
 pub use page::{Page, PageSpec};
+pub use visit::{Site, Visit, VisitError, sign_in, watch};

@@ -169,6 +169,9 @@ pub struct Snapshot {
     pub chat_connected: bool,
     /// Chats read through connected accounts.
     pub chat_sources: Vec<crate::ChatSource>,
+    pub tiktok_viewers: Option<u32>,
+    /// The latest follows, gifts and the like from every platform, oldest first.
+    pub alerts: Vec<(u64, crate::twitch::Alert)>,
     /// The messages of every chat.
     pub chat: Arc<Vec<live_stream::ChatMessage>>,
 }
@@ -239,6 +242,8 @@ impl Default for Snapshot {
             chat_channel: None,
             chat_connected: false,
             chat_sources: vec![],
+            tiktok_viewers: None,
+            alerts: vec![],
             chat: Arc::default(),
         }
     }

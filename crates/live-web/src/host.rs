@@ -1,4 +1,4 @@
-//! The one headless browser process shared by all pages.
+//! A browser process: the headless one shared by all pages, or one visiting a signed-in site.
 
 use std::{
     os::windows::{io::AsRawHandle, process::CommandExt},
@@ -61,6 +61,8 @@ impl Drop for Running {
 
 pub struct Host {
     profile: PathBuf,
+    /// With a window the user can see and type in.
+    visible: bool,
     running: Mutex<Option<Running>>,
 }
 
@@ -78,7 +80,22 @@ fn executable() -> Option<PathBuf> {
 impl Host {
     /// `profile` is the browser's own data folder, separate from the user's everyday browser.
     pub fn new(profile: PathBuf) -> Self {
-        Self { profile, running: Mutex::new(None) }
+        Self { profile, visible: false, running: Mutex::new(None) }
+    }
+
+    /// Like `new`, but showing a window.
+    pub(crate) fn windowed(profile: PathBuf) -> Self {
+        Self { visible: true, ..Self::new(profile) }
+    }
+
+    /// Give the browser this long to end by itself; dropping the host ends it anyway.
+    pub(crate) fn wait(&self, time: Duration) {
+        let mut running = self.running.lock().unwrap();
+        let Some(r) = running.as_mut() else { return };
+        let until = Instant::now() + time;
+        while Instant::now() < until && matches!(r.child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// The DevTools address, starting the browser if it is not running.
@@ -108,21 +125,23 @@ impl Host {
         if std::env::var_os("LIVE_BROWSER_MUTE").is_some() {
             command.arg("--mute-audio");
         }
+        if self.visible {
+            command.args(["--app=about:blank", "--window-size=520,780"]);
+        } else {
+            command.args(["--headless=new", "--hide-scrollbars", "about:blank"]);
+        }
         let child = command
-            .arg("--headless=new")
             .arg("--remote-debugging-port=0")
             .arg(user_data)
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-extensions",
-                "--hide-scrollbars",
                 // Alert sounds must play without a click, and idle pages must keep running.
                 "--autoplay-policy=no-user-gesture-required",
                 "--disable-background-timer-throttling",
                 "--disable-renderer-backgrounding",
                 "--disable-backgrounding-occluded-windows",
-                "about:blank",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
