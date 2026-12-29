@@ -150,12 +150,59 @@ pub fn offer(normalized: &str) -> Offer {
     }
 }
 
+/// Attacks on people: hate slurs, sexual harassment and telling someone to die. Words that are
+/// friendly talk in some places are left out.
+pub const SLURS: &[&str] = &[
+    "nigger", "niggers", "nigga", "niggas", "faggot", "faggots", "fag", "retard", "retarded", "tranny", "kys", "kill yourself", "go die",
+    "maricon", "maricones", "mongolico", "mongolica", "sudaca", "sudacas", "travelo", "negro de mierda", "negra de mierda",
+    "puta de mierda", "eres una puta", "eres una zorra", "zorra", "matate", "suicidate", "ojala te mueras", "te voy a violar",
+    "manda nudes", "pasa nudes", "pasa pack", "manda pack",
+];
+
+/// Plain swearing, removed only if the channel asks for it.
+pub const PROFANITY: &[&str] = &[
+    "puta", "puto", "putas", "putos", "mierda", "hijueputa", "hijueputas", "hijo de puta", "hpta", "malparido", "malparida",
+    "gonorrea", "pirobo", "piroba", "carechimba", "chimba", "verga", "culo", "pene", "pinche", "pendejo", "pendeja", "cabron", "conchetumare",
+    "ctm", "joder", "cono", "gilipollas", "marica", "guevon", "huevon", "fuck", "fucking", "shit", "bitch", "asshole", "dick", "pussy", "cunt",
+];
+
+/// The same text with letters held down, like `puuuta`, shortened to `keep`.
+fn squeeze(text: &str, keep: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    for run in chars.chunk_by(|a, b| a == b) {
+        out.extend(run.iter().take(if run.len() >= 3 { keep } else { run.len() }));
+    }
+    out
+}
+
 /// The banned phrase the message contains, matched on whole words.
-pub fn banned<'a>(normalized: &str, phrases: &'a [String]) -> Option<&'a str> {
-    let padded = format!(" {normalized} ");
-    phrases.iter().map(String::as_str).find(|p| {
+pub fn banned<'a>(normalized: &str, phrases: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let padded = [format!(" {normalized} "), format!(" {} ", squeeze(normalized, 1)), format!(" {} ", squeeze(normalized, 2))];
+    phrases.into_iter().find(|p| {
         let p = normalize(p);
-        !p.is_empty() && padded.contains(&format!(" {p} "))
+        !p.is_empty() && padded.iter().any(|text| text.contains(&format!(" {p} ")))
+    })
+}
+
+/// What two copies of a message have in common when a letter or a number is changed to get
+/// around the repeat limit.
+pub fn repeat_key(normalized: &str) -> String {
+    let letters: String = normalized.chars().filter(|c| !c.is_ascii_digit()).collect();
+    squeeze(&letters.split_whitespace().collect::<Vec<_>>().join(" "), 1)
+}
+
+/// One key held down, or one word over and over.
+pub fn padding(text: &str, max_word_repeats: usize) -> bool {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.chunk_by(|a, b| a == b).any(|run| run.len() >= 25) {
+        return true;
+    }
+    let mut words: std::collections::HashMap<String, usize> = Default::default();
+    text.split_whitespace().filter(|w| w.chars().count() >= 3).any(|w| {
+        let n = words.entry(w.to_lowercase()).or_default();
+        *n += 1;
+        *n > max_word_repeats
     })
 }
 
@@ -203,11 +250,26 @@ mod tests {
     }
 
     #[test]
+    fn built_in_words_are_found_in_disguise() {
+        for text in ["KYS", "m a r i c ó n", "n1ggaaaa", "eres una zorrrra", "Mátate ya"] {
+            assert!(banned(&normalize(text), SLURS.iter().copied()).is_some(), "{text}");
+        }
+        for text in ["marica qué buena jugada", "el perro come", "me maté de risa", "un pack de texturas"] {
+            assert!(banned(&normalize(text), SLURS.iter().copied()).is_none(), "{text}");
+        }
+        assert!(banned(&normalize("puuuuta vida"), PROFANITY.iter().copied()).is_some());
+        assert_eq!(repeat_key("holaaaa 1"), repeat_key("hola 2"));
+        assert!(padding(&"a".repeat(30), 6));
+        assert!(padding(&"compra ".repeat(8), 6));
+        assert!(!padding("jajajajaja que buena esa jugada", 6));
+    }
+
+    #[test]
     fn excess() {
         assert!(shouting("ESTO ES UN GRITO ENORME", 0.7));
         assert!(!shouting("JAJAJA", 0.7));
         assert!(symbols("!!!!!!!!!!??????????", 0.6));
-        assert_eq!(banned("eres un bobo total", &["b0bo".into()]), Some("b0bo"));
-        assert_eq!(banned("bobina", &["bobo".into()]), None);
+        assert_eq!(banned("eres un bobo total", ["b0bo"]), Some("b0bo"));
+        assert_eq!(banned("bobina", ["bobo"]), None);
     }
 }

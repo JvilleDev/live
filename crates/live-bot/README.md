@@ -22,6 +22,8 @@ Chat moderation bot for one Twitch channel. It only makes outgoing connections.
 | `!permit user` | Allow one link for 2 minutes |
 | `!pardon user` | Lift the ban or timeout and forget the strikes |
 | `!strikes user` | Show the strikes |
+| `!palabra add ...` / `!palabra del ...` | Ban or allow a word or phrase |
+| `!groserias on` / `!groserias off` | Remove plain swearing, or allow it |
 
 ## Going live
 
@@ -34,15 +36,18 @@ in `config.toml`.
 ## Rules
 
 - Advertising viewers or followers, with a link or as a first message: ban at once.
-- Links, floods, repeats, banned phrases, capitals, symbols, emotes: warning, 1 minute,
-  10 minutes, ban. Strikes are forgotten after 7 days.
+- Insults and attacks, banned words, links, quick bursts, floods, repeats, held keys, long
+  messages, capitals, symbols, emotes: warning, 1 minute, 10 minutes, ban. Strikes are
+  forgotten after 7 days.
+- Plain swearing is allowed unless turned on; then the message is removed, with no strike.
+- Every removal is explained in the chat (`notices = false` turns that off).
 - Broadcaster, moderators and VIPs are exempt. Subscribers may flood a bit more and use
   capitals, symbols and emotes freely.
 - Several newcomers posting the same message: they are timed out and slow and
   followers-only mode go on until 5 quiet minutes.
 
-Edit `/data/config.toml` to change the limits, allowed domains and `banned_phrases` (empty
-by default). Changes apply within seconds.
+Edit `/data/config.toml` to change the limits, allowed domains and `banned_phrases` (your own
+list, on top of the built-in one). Changes apply within seconds.
 
 `/data` also holds `actions.log` (every action with its message), `state.json` and
 `session.json`. The last one is the bot's sign-in in plain text: keep the volume private.

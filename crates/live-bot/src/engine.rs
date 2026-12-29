@@ -51,6 +51,10 @@ pub struct Memory {
     pub enabled: Vec<String>,
     /// The last stream seen, so that it is announced only once.
     pub stream_id: String,
+    /// Banned words added from the chat with `!palabra`.
+    pub words: Vec<String>,
+    /// Set from the chat with `!groserias`; `None` follows the rules file.
+    pub profanity: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -87,6 +91,18 @@ pub enum Effect {
 impl Effect {
     pub fn is_sanction(&self) -> bool {
         matches!(self, Self::Delete { .. } | Self::Warn { .. } | Self::Timeout { .. } | Self::Ban { .. } | Self::Notice(_) | Self::Protect)
+    }
+}
+
+/// What a message did wrong. Without a `strike` it is only removed.
+struct Offence {
+    reason: &'static str,
+    strike: bool,
+}
+
+impl Offence {
+    fn new(reason: &'static str) -> Self {
+        Self { reason, strike: true }
     }
 }
 
@@ -157,74 +173,98 @@ impl Engine {
             return wave;
         }
         match self.offence(cfg, m, &normalized, foreign, now) {
-            Some(reason) => self.sanction(cfg, m, reason, now),
+            Some(offence) => self.sanction(cfg, m, offence, now),
             None => Vec::new(),
         }
     }
 
-    fn offence(&mut self, cfg: &Config, m: &Message, normalized: &str, foreign: bool, now: u64) -> Option<&'static str> {
+    fn offence(&mut self, cfg: &Config, m: &Message, normalized: &str, foreign: bool, now: u64) -> Option<Offence> {
         let recent = self.recent.entry(m.user_id.clone()).or_default();
         recent.times.push_back(now);
-        while recent.times.front().is_some_and(|t| now.saturating_sub(*t) >= cfg.flood_seconds) {
+        while recent.times.front().is_some_and(|t| now.saturating_sub(*t) >= cfg.flood_seconds.max(cfg.burst_seconds)) {
             recent.times.pop_front();
         }
         while recent.texts.front().is_some_and(|(t, _)| now.saturating_sub(*t) >= 60) || recent.texts.len() >= 20 {
             recent.texts.pop_front();
         }
-        recent.texts.push_back((now, normalized.to_string()));
-        let limit = if m.subscriber { cfg.flood_messages * 3 / 2 } else { cfg.flood_messages };
-        let flood = recent.times.len() > limit;
-        let repeated = normalized.len() >= 4 && recent.texts.iter().filter(|(_, t)| t == normalized).count() >= cfg.repeat_limit;
+        let key = filter::repeat_key(normalized);
+        recent.texts.push_back((now, key.clone()));
+        let limit = |n: usize| if m.subscriber { n * 3 / 2 } else { n };
+        let within = |seconds: u64| recent.times.iter().filter(|t| now.saturating_sub(**t) < seconds).count();
+        let flood = within(cfg.flood_seconds) > limit(cfg.flood_messages) || within(cfg.burst_seconds) > limit(cfg.burst_messages);
+        let repeated = key.len() >= 4 && recent.texts.iter().filter(|(_, t)| *t == key).count() >= cfg.repeat_limit;
 
-        if filter::banned(normalized, &cfg.banned_phrases).is_some() {
-            return Some("palabra o frase prohibida");
+        let own = cfg.banned_phrases.iter().chain(&self.memory.words).map(String::as_str);
+        if filter::banned(normalized, own).is_some() {
+            return Some(Offence::new("usar una palabra o frase prohibida"));
+        }
+        if cfg.block_slurs && filter::banned(normalized, filter::SLURS.iter().copied()).is_some() {
+            return Some(Offence::new("insultos o ataques"));
         }
         if cfg.links && foreign {
             match self.permits.remove(&m.login) {
                 Some(until) if until >= now => {}
-                _ => return Some("enlaces no permitidos"),
+                _ => return Some(Offence::new("enlaces no permitidos")),
             }
         }
         if flood {
-            return Some("demasiados mensajes seguidos");
+            return Some(Offence::new("mandar mensajes muy rápido"));
         }
         if repeated {
-            return Some("mensaje repetido");
+            return Some(Offence::new("repetir el mismo mensaje"));
+        }
+        if filter::padding(&m.plain, cfg.max_word_repeats) {
+            return Some(Offence::new("spam de letras o palabras"));
+        }
+        // Swearing alone never gets anyone silenced.
+        if self.memory.profanity.unwrap_or(cfg.block_profanity) && filter::banned(normalized, filter::PROFANITY.iter().copied()).is_some() {
+            return Some(Offence { reason: "groserías", strike: false });
         }
         if m.subscriber {
             return None;
         }
+        if cfg.max_chars > 0 && m.text.chars().count() > cfg.max_chars {
+            return Some(Offence::new("un mensaje demasiado largo"));
+        }
         if m.emotes > cfg.max_emotes {
-            return Some("demasiados emotes");
+            return Some(Offence::new("demasiados emotes"));
         }
         if filter::shouting(&m.plain, cfg.caps_ratio) {
-            return Some("demasiadas mayúsculas");
+            return Some(Offence::new("demasiadas mayúsculas"));
         }
-        filter::symbols(&m.plain, cfg.symbol_ratio).then_some("demasiados símbolos")
+        filter::symbols(&m.plain, cfg.symbol_ratio).then(|| Offence::new("demasiados símbolos"))
     }
 
-    fn sanction(&mut self, cfg: &Config, m: &Message, reason: &str, now: u64) -> Vec<Effect> {
+    fn sanction(&mut self, cfg: &Config, m: &Message, offence: Offence, now: u64) -> Vec<Effect> {
         let delete = Effect::Delete { message_id: m.id.clone() };
         let recent = self.recent.entry(m.user_id.clone()).or_default();
         if recent.sanctioned != 0 && now.saturating_sub(recent.sanctioned) < GRACE_SECONDS {
             return vec![delete];
         }
         recent.sanctioned = now;
+        let reason = offence.reason;
+        let notice = |after: String| cfg.notices.then(|| Effect::Notice(format!("@{}, tu mensaje fue eliminado por {reason}.{after}", m.login)));
+        if !offence.strike {
+            return std::iter::once(delete).chain(notice(String::new())).collect();
+        }
         let strikes = self.memory.strikes.entry(m.user_id.clone()).or_default();
         strikes.retain(|s| now.saturating_sub(s.at) < cfg.strike_days * 86_400);
         strikes.push(Strike { at: now, reason: reason.into() });
         self.dirty = true;
         let user_id = m.user_id.clone();
         let reason = reason.to_string();
-        match strikes.len() {
-            1 => {
-                let notice = Effect::Notice(format!("@{}, {reason}. Es un aviso.", m.login));
-                vec![delete, Effect::Warn { user_id, reason }, notice]
-            }
-            2 => vec![delete, Effect::Timeout { user_id, seconds: cfg.timeout_first, reason }],
-            3 => vec![delete, Effect::Timeout { user_id, seconds: cfg.timeout_second, reason }],
-            _ => vec![delete, Effect::Ban { user_id, reason }],
-        }
+        let minutes = |seconds: u32| match seconds {
+            0..60 => format!("{seconds} segundos"),
+            60..120 => "1 minuto".into(),
+            _ => format!("{} minutos", seconds / 60),
+        };
+        let (action, after) = match strikes.len() {
+            1 => (Effect::Warn { user_id, reason }, " Es un aviso.".to_string()),
+            2 => (Effect::Timeout { user_id, seconds: cfg.timeout_first, reason }, format!(" Silenciado {}.", minutes(cfg.timeout_first))),
+            3 => (Effect::Timeout { user_id, seconds: cfg.timeout_second, reason }, format!(" Silenciado {}.", minutes(cfg.timeout_second))),
+            _ => (Effect::Ban { user_id, reason }, " Van varias faltas: baneado.".to_string()),
+        };
+        [delete, action].into_iter().chain(notice(after)).collect()
     }
 
     /// Several newcomers posting the same long message.
@@ -260,6 +300,9 @@ impl Engine {
             .collect();
         if self.memory.protected_since.is_none() {
             effects.insert(0, Effect::Protect);
+            if cfg.notices {
+                effects.push(Effect::Notice("Detecté una oleada de spam: el chat queda en modo protegido unos minutos.".into()));
+            }
         }
         self.memory.protected_since = Some(now);
         self.dirty = true;
@@ -303,6 +346,36 @@ impl Engine {
                 self.memory.mode = mode;
                 self.dirty = true;
                 say(format!("Modo: {}.", mode.label()))
+            }
+            "!palabra" => {
+                let phrase = filter::normalize(&m.text.split_whitespace().skip(2).collect::<Vec<_>>().join(" "));
+                // The words are never written back: the reply is on screen.
+                match arg.as_deref() {
+                    Some("add") if !phrase.is_empty() => {
+                        if !self.memory.words.contains(&phrase) {
+                            self.memory.words.push(phrase);
+                            self.dirty = true;
+                        }
+                        say(format!("Palabra bloqueada. Hay {} en tu lista.", self.memory.words.len()))
+                    }
+                    Some("del") if !phrase.is_empty() => {
+                        let before = self.memory.words.len();
+                        self.memory.words.retain(|w| *w != phrase);
+                        self.dirty = true;
+                        say(if before == self.memory.words.len() { "Esa palabra no estaba en tu lista.".into() } else { "Palabra desbloqueada.".to_string() })
+                    }
+                    _ => say("Uso: !palabra add <palabra o frase>, o !palabra del <palabra o frase>.".into()),
+                }
+            }
+            "!groserias" => {
+                let on = match arg.as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return say("Uso: !groserias on (bloquearlas) u off (permitirlas).".into()),
+                };
+                self.memory.profanity = Some(on);
+                self.dirty = true;
+                say(if on { "Las groserías ahora se eliminan.".into() } else { "Las groserías ahora se permiten.".to_string() })
             }
             "!permit" => {
                 let Some(user) = user else { return say("Uso: !permit usuario".into()) };
@@ -380,6 +453,38 @@ mod tests {
     }
 
     #[test]
+    fn every_removal_is_explained() {
+        let (mut e, cfg) = (Engine::default(), Config::default());
+        let notice = |out: &[Effect]| out.iter().find_map(|x| if let Effect::Notice(t) = x { Some(t.clone()) } else { None }).unwrap();
+        assert!(notice(&e.handle(&cfg, &msg("u", "eres un maricon"), 100)).contains("insultos o ataques. Es un aviso"));
+        assert!(notice(&e.handle(&cfg, &msg("u", "mira sitio.com"), 200)).contains("enlaces no permitidos. Silenciado 1 minuto"));
+    }
+
+    #[test]
+    fn words_added_from_the_chat_and_swearing() {
+        let (mut e, cfg) = (Engine::default(), Config::default());
+        let mut boss = msg("boss", "!palabra add spoiler final");
+        boss.moderator = true;
+        e.handle(&cfg, &boss, 100);
+        assert!(!e.handle(&cfg, &msg("a", "ahi va un SPOILER final"), 101).is_empty());
+        assert!(e.handle(&cfg, &msg("b", "que mierda de partida"), 101).is_empty());
+        boss.text = "!groserias on".into();
+        e.handle(&cfg, &boss, 102);
+        let out = e.handle(&cfg, &msg("b", "que mierda"), 120);
+        assert!(matches!(out[..], [Effect::Delete { .. }, Effect::Notice(_)]));
+        assert!(!e.memory.strikes.contains_key("b"));
+    }
+
+    #[test]
+    fn a_quick_burst_is_stopped() {
+        let (mut e, cfg) = (Engine::default(), Config::default());
+        let texts = ["uno", "dos", "tres", "cuatro", "cinco"];
+        let out: Vec<_> = texts.iter().enumerate().map(|(i, t)| e.handle(&cfg, &msg("f", t), 100 + i as u64)).collect();
+        assert!(out[..4].iter().all(Vec::is_empty));
+        assert!(!out[4].is_empty());
+    }
+
+    #[test]
     fn flood_and_repeats() {
         let (mut e, cfg) = (Engine::default(), Config::default());
         let flooded = (0..7).map(|i| e.handle(&cfg, &msg("f", &format!("mensaje {}", "x".repeat(i + 1))), 100)).last().unwrap();
@@ -419,7 +524,7 @@ mod tests {
         }
         let out = e.handle(&cfg, &msg("n4", text), 105);
         assert_eq!(out[0], Effect::Protect);
-        assert_eq!(out.len(), 11);
+        assert_eq!(out.len(), 12);
         assert_eq!(e.handle(&cfg, &msg("n5", text), 106).len(), 2);
         assert!(e.tick(&cfg, 200).is_empty());
         assert_eq!(e.tick(&cfg, 106 + 300), [Effect::Unprotect]);

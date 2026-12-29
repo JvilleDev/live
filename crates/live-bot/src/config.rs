@@ -10,9 +10,22 @@ pub struct Config {
     pub allowed_domains: Vec<String>,
     pub banned_phrases: Vec<String>,
     pub links: bool,
+    /// Remove the built-in list of attacks on people.
+    pub block_slurs: bool,
+    /// Remove plain swearing too. `!groserias on` does the same from the chat.
+    pub block_profanity: bool,
     /// Messages allowed in `flood_seconds`; subscribers get half as many more.
     pub flood_messages: usize,
     pub flood_seconds: u64,
+    /// The same for a quick burst.
+    pub burst_messages: usize,
+    pub burst_seconds: u64,
+    /// Longer messages from non-subscribers are removed; 0 allows any length.
+    pub max_chars: usize,
+    /// One word this many times in a message is still fine.
+    pub max_word_repeats: usize,
+    /// Tell viewers in the chat why their message was removed.
+    pub notices: bool,
     /// The same message this many times within a minute.
     pub repeat_limit: usize,
     /// Share of capital letters (0 to 1) in a long message.
@@ -102,6 +115,13 @@ impl Default for Config {
             allowed_domains: ["twitch.tv", "youtube.com", "youtu.be"].map(String::from).into(),
             banned_phrases: Vec::new(),
             links: true,
+            block_slurs: true,
+            block_profanity: false,
+            burst_messages: 4,
+            burst_seconds: 6,
+            max_chars: 400,
+            max_word_repeats: 6,
+            notices: true,
             flood_messages: 6,
             flood_seconds: 10,
             repeat_limit: 3,
@@ -131,7 +151,16 @@ links = true
 allowed_domains = ["twitch.tv", "youtube.com", "youtu.be"]
 # Words or phrases that are never allowed, in any spelling.
 banned_phrases = []
+# Built-in lists: attacks on people, and plain swearing.
+block_slurs = true
+block_profanity = false
+# Say in the chat why a message was removed.
+notices = true
 
+burst_messages = 4
+burst_seconds = 6
+max_chars = 400
+max_word_repeats = 6
 flood_messages = 6
 flood_seconds = 10
 repeat_limit = 3
