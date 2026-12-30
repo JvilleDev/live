@@ -48,6 +48,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     /** What is being written in the chat; here so that turning the phone keeps it. */
     var draft by mutableStateOf("")
     private var lastSaid = ""
+    /** The platform chosen to write in. */
+    var chatTo by mutableStateOf<String?>(null)
 
     /** Something that went well and is worth saying. */
     var notice by mutableStateOf<String?>(null)
@@ -60,7 +62,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun sendChat() {
         val text = draft.trim()
         if (text.isEmpty()) return
-        if (feed.say(text)) {
+        val to = chatTarget(feed.targets, chatTo) ?: return
+        if (feed.say(text, to)) {
             lastSaid = text
             draft = ""
         } else {

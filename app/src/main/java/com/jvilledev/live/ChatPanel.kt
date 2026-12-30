@@ -84,14 +84,16 @@ internal fun ChatPanel(model: RemoteViewModel, inset: Dp = 20.dp) {
                 model,
                 inset,
                 onReply = { line ->
-                    val rest = model.draft.replace(Regex("^@\\S+\\s*"), "")
-                    model.draft = "@${line.author} $rest"
+                    model.draft = answering(line.author, model.draft)
+                    model.chatTo = line.platform ?: "Twitch"
                     replying++
                 },
                 ask = { asking = it },
             )
         }
-        if (feed.canSend) {
+        // Where what is typed goes; only worth asking once there is more than one place.
+        if (feed.targets.size > 1) TargetPicker(model, inset)
+        if (chatTarget(feed.targets, model.chatTo) != null) {
             Composer(model, inset, focus)
             LaunchedEffect(replying) {
                 if (replying > 0) focus.requestFocus()
@@ -180,7 +182,8 @@ private fun Line(model: RemoteViewModel, line: ChatLine, mixed: Boolean, inset: 
     val moderable = feed.canModerate && !line.broadcaster
     val delete = moderable && line.messageId != null
     val user = line.userId.takeIf { moderable }
-    val canReply = feed.canSend && line.answerable
+    val source = line.platform ?: "Twitch"
+    val canReply = feed.targets.any { it.platform == source && it.blocked == null }
     val platform = if (mixed) line.platform ?: "Twitch" else null
     val mark = platform?.let(::brand)
     Box {
@@ -203,7 +206,7 @@ private fun Line(model: RemoteViewModel, line: ChatLine, mixed: Boolean, inset: 
             }.orEmpty(),
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(enabled = canReply || delete || user != null, onClickLabel = "Message options") {
+                .clickable(enabled = canReply || line.platform != null || delete || user != null, onClickLabel = "Message options") {
                     warning = false
                     open = true
                 }
@@ -224,7 +227,7 @@ private fun Line(model: RemoteViewModel, line: ChatLine, mixed: Boolean, inset: 
                 return@DropdownMenu
             }
             Heading(listOfNotNull(line.author, platform).joinToString(" \u00b7 "))
-            if (canReply) Choice("Reply") { onReply(line) }
+            if (canReply) Choice("Reply") { onReply(line) } else Heading("Replying on $source is not available yet")
             if (delete) Choice("Delete message") { model.moderate(Moderation("delete", messageId = line.messageId)) }
             if (user == null) return@DropdownMenu
             Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -258,6 +261,33 @@ private fun Line(model: RemoteViewModel, line: ChatLine, mixed: Boolean, inset: 
             Choice(if (line.vip) "Remove VIP" else "Add VIP") { model.moderate(Moderation(if (line.vip) "unvip" else "vip", userId = user)) }
             Choice("Shoutout") { model.moderate(Moderation("shoutout", userId = user)) }
         }
+    }
+}
+
+@Composable
+private fun TargetPicker(model: RemoteViewModel, inset: Dp) {
+    val targets = model.feed.targets
+    val to = chatTarget(targets, model.chatTo)
+    Column(Modifier.fillMaxWidth().padding(horizontal = inset)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Write in", color = Muted, fontSize = 12.sp)
+            targets.forEach { target ->
+                TextButton(onClick = { model.chatTo = target.platform }, enabled = target.blocked == null) {
+                    Text(
+                        target.platform,
+                        color = when {
+                            target.blocked != null -> Muted
+                            target.platform == to -> Accent
+                            else -> Bright
+                        },
+                        fontWeight = if (target.platform == to) FontWeight.SemiBold else null,
+                        fontSize = 13.sp,
+                    )
+                }
+            }
+        }
+        // A phone has no hover, so why one is off is written out.
+        targets.filter { it.blocked != null }.forEach { Text("${it.platform}: ${it.blocked}", color = Muted, fontSize = 11.sp) }
     }
 }
 

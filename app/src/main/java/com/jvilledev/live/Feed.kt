@@ -57,10 +57,19 @@ data class ChatLine(
     val vip: Boolean = false,
     /** Where it was written; `null` for Twitch's own chat. */
     val platform: String? = null,
-) {
-    /** What is written from the phone goes to Twitch, so only a line from there can be answered. */
-    val answerable get() = platform == null || platform == "Twitch"
+)
+
+/** A chat the PC can write in; [blocked] says why it cannot now. */
+data class ChatTarget(val platform: String, val blocked: String? = null)
+
+/** The chosen platform while it can be written to, else the first that can. */
+fun chatTarget(targets: List<ChatTarget>, chosen: String?): String? {
+    val ready = targets.filter { it.blocked == null }
+    return (ready.firstOrNull { it.platform == chosen } ?: ready.firstOrNull())?.platform
 }
+
+/** What is typed, turned into an answer to [user]. */
+fun answering(user: String, draft: String) = "@$user " + draft.replace(Regex("^@\\S+\\s*"), "")
 
 /** What restricts the whole chat, by the name the PC knows it by. */
 enum class ChatMode(val wire: String, val title: String) {
@@ -82,6 +91,8 @@ sealed interface FeedMessage {
         val canSend: Boolean = false,
         val canModerate: Boolean = false,
         val deleted: Set<String> = emptySet(),
+        /** `null` with a Live from before there was a choice: it only writes in Twitch. */
+        val targets: List<ChatTarget>? = null,
     ) : FeedMessage
     /** How the chat is restricted and who cannot write; `null` where Twitch has not answered. */
     data class Channel(val modes: Set<ChatMode>?, val shield: Boolean?, val banned: List<Banned>?) : FeedMessage
@@ -150,6 +161,9 @@ fun parseFeed(json: String): FeedMessage? = try {
                 canSend = root.optBoolean("can_send"),
                 canModerate = root.optBoolean("can_moderate"),
                 deleted = deleted?.let { ids -> (0 until ids.length()).map(ids::getString).toSet() }.orEmpty(),
+                targets = root.optJSONArray("targets")?.let { list ->
+                    (0 until list.length()).map { list.getJSONObject(it) }.map { ChatTarget(it.getString("platform"), it.id("blocked")) }
+                },
             )
         }
         "channel" -> {
@@ -185,7 +199,8 @@ private const val CHAT_KEPT = 100
 /** The longest message Twitch takes. */
 const val CHAT_MAX = 500
 
-internal fun chatRequest(text: String) = JSONObject().put("type", "chat_send").put("text", text).toString()
+internal fun chatRequest(text: String, platform: String = "Twitch") =
+    JSONObject().put("type", "chat_send").put("text", text).put("platform", platform).toString()
 
 /** One thing asked of Twitch; [action] is what the PC calls it. */
 data class Moderation(
@@ -227,6 +242,8 @@ class Feed(height: Int? = null) {
         private set
     var canModerate by mutableStateOf(false)
         private set
+    var targets by mutableStateOf(emptyList<ChatTarget>())
+        private set
 
     /** `null` until the PC says, and with a Live too old to. */
     var channel by mutableStateOf<FeedMessage.Channel?>(null)
@@ -235,7 +252,7 @@ class Feed(height: Int? = null) {
     var onResult: (FeedMessage.Result) -> Unit = {}
 
     /** Writes in the chat; `false` when there is no connection to send it on. */
-    fun say(text: String) = socket?.send(chatRequest(text)) == true
+    fun say(text: String, platform: String) = socket?.send(chatRequest(text, platform)) == true
 
     fun moderate(request: Moderation) = socket?.send(moderationRequest(request)) == true
 
@@ -285,6 +302,7 @@ class Feed(height: Int? = null) {
                 levels = emptyMap()
                 chatConnected = false
                 canSend = false
+                targets = emptyList()
                 canModerate = false
                 channel = null
                 delay(3_000)
@@ -297,6 +315,7 @@ class Feed(height: Int? = null) {
             chat = emptyList()
             chatConnected = false
             canSend = false
+            targets = emptyList()
             canModerate = false
             channel = null
             socket = null
@@ -332,6 +351,7 @@ class Feed(height: Int? = null) {
                         is FeedMessage.Chat -> {
                             chatConnected = message.connected
                             canSend = message.canSend
+                            targets = message.targets ?: listOfNotNull(ChatTarget("Twitch").takeIf { message.canSend })
                             canModerate = message.canModerate
                             if (!message.canModerate) channel = null
                             chat = (chat + message.lines).distinctBy { it.id }
