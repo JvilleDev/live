@@ -35,8 +35,67 @@ pub struct ChatSource {
     pub connected: bool,
 }
 
+const STREAMING_HOST: &str = "streaming.api.restream.io";
+/// Restream takes a while to open its outputs after the signal arrives; nothing is said before.
+const SETTLE: Duration = Duration::from_secs(60);
+
+/// Where Restream is sending the stream that is on air.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestreamOutputs {
+    /// Platforms it reports as receiving the stream.
+    pub sending: Vec<String>,
+    /// Channels of the account that are not. Empty when the account does not list them.
+    pub missing: Vec<String>,
+    /// Long enough on air for what is missing to mean something.
+    pub settled: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct Outputs {
+    since: Option<Instant>,
+    /// Restream's channel id to (platform id, connected).
+    status: HashMap<u64, (u64, bool)>,
+    /// The account's channels: id, platform id and name.
+    channels: Vec<(u64, u64, String)>,
+    platforms: HashMap<u64, String>,
+    error: Option<String>,
+}
+
+impl Outputs {
+    fn receive(&mut self, v: &Value) {
+        let Some(channel) = v["channelId"].as_u64() else { return };
+        match v["action"].as_str() {
+            Some("updateOutgoing") => {
+                let connected = v["streaming"]["status"].as_str() == Some("CONNECTED");
+                self.status.insert(channel, (v["platformId"].as_u64().unwrap_or_default(), connected));
+            }
+            Some("deleteOutgoing") => {
+                self.status.remove(&channel);
+            }
+            _ => {}
+        }
+    }
+
+    fn name(&self, channel: u64, platform: u64) -> String {
+        let own = self.channels.iter().find(|c| c.0 == channel).map(|c| c.2.clone());
+        self.platforms.get(&platform).cloned().or(own).unwrap_or_else(|| format!("channel {channel}"))
+    }
+
+    fn report(&self) -> Option<RestreamOutputs> {
+        let since = self.since?;
+        let connected = |id: &u64| self.status.get(id).is_some_and(|s| s.1);
+        let mut sending: Vec<String> = self.status.iter().filter(|(_, s)| s.1).map(|(&id, s)| self.name(id, s.0)).collect();
+        let mut missing: Vec<String> = self.channels.iter().filter(|c| !connected(&c.0)).map(|c| self.name(c.0, c.1)).collect();
+        sending.sort();
+        missing.sort();
+        Some(RestreamOutputs { sending, missing, settled: since.elapsed() >= SETTLE, error: self.error.clone() })
+    }
+}
+
 #[derive(Default)]
 struct State {
+    outputs: Outputs,
     /// Messages with the platform's own id of each, to drop repeats.
     lines: VecDeque<(String, ChatMessage)>,
     restream_up: bool,
@@ -51,6 +110,8 @@ struct Shared {
     state: Mutex<State>,
     revision: AtomicU64,
     stop: AtomicBool,
+    /// The stream is on air and goes through Restream.
+    live: AtomicBool,
 }
 
 impl Shared {
@@ -95,7 +156,7 @@ pub(crate) struct SocialChat {
 impl SocialChat {
     pub(crate) fn start(accounts: Arc<Accounts>) -> Self {
         let shared = Arc::new(Shared::default());
-        for (name, run) in [("restream-chat", restream as fn(&Accounts, &Shared)), ("youtube-chat", youtube)] {
+        for (name, run) in [("restream-chat", restream as fn(&Accounts, &Shared)), ("youtube-chat", youtube), ("restream-outputs", outputs)] {
             let (accounts, shared) = (accounts.clone(), shared.clone());
             if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(move || run(&accounts, &shared)) {
                 tracing::warn!("could not start {name}: {e}");
@@ -110,6 +171,15 @@ impl SocialChat {
 
     pub(crate) fn messages(&self) -> Vec<ChatMessage> {
         self.shared.state.lock().unwrap().lines.iter().map(|(_, m)| m.clone()).collect()
+    }
+
+    /// Told by the engine all along.
+    pub(crate) fn set_streaming_through_restream(&self, live: bool) {
+        self.shared.live.store(live, Ordering::Relaxed);
+    }
+
+    pub(crate) fn restream_outputs(&self) -> Option<RestreamOutputs> {
+        self.shared.state.lock().unwrap().outputs.report()
     }
 
     pub(crate) fn sources(&self) -> Vec<ChatSource> {
@@ -182,20 +252,76 @@ fn restream(accounts: &Accounts, shared: &Shared) {
     }
 }
 
-fn open(token: &str) -> Result<WebSocket<native_tls::TlsStream<TcpStream>>, String> {
-    let addr = (RESTREAM_HOST, 443).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;
+// ---- where Restream is sending
+
+fn outputs(accounts: &Accounts, shared: &Shared) {
+    let on = || shared.live.load(Ordering::Relaxed) && !shared.stop.load(Ordering::Relaxed);
+    while !shared.stop.load(Ordering::Relaxed) {
+        let session = accounts.session(Service::Restream);
+        let Some(session) = session.filter(|_| on()) else {
+            shared.state.lock().unwrap().outputs = Outputs::default();
+            shared.sleep(Duration::from_millis(500));
+            continue;
+        };
+        shared.state.lock().unwrap().outputs.since.get_or_insert_with(Instant::now);
+        let watching = || on() && accounts.session(Service::Restream) == Some(session);
+        if let Err(e) = accounts.token(Service::Restream).and_then(|token| watch_outputs(&token, shared, &watching)) {
+            tracing::debug!("Restream outputs: {e}");
+            shared.state.lock().unwrap().outputs.error = Some(e);
+        }
+        let until = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < until && watching() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+fn watch_outputs(token: &str, shared: &Shared, watching: &dyn Fn() -> bool) -> Result<(), String> {
+    let get = |path: &str| platforms::call(Service::Restream, token, "GET", &format!("https://api.restream.io/v2/{path}"), &[], None);
+    // Only names: without them, or without the permission to list channels, the outputs still show.
+    let platforms: HashMap<u64, String> = get("platform/all").ok().and_then(|v| Some(v.as_array()?.iter().filter_map(|p| Some((p["id"].as_u64()?, p["name"].as_str()?.to_string()))).collect())).unwrap_or_default();
+    let channels = get("user/channels").ok().and_then(|v| {
+        let all = v["channels"].as_array()?;
+        Some(all.iter().filter_map(|c| Some((c["id"].as_u64()?, c["platformId"].as_u64()?, c["displayName"].as_str().unwrap_or_default().to_string()))).collect())
+    });
+    let mut socket = open(STREAMING_HOST, token)?;
+    {
+        let outputs = &mut shared.state.lock().unwrap().outputs;
+        outputs.platforms = platforms;
+        outputs.channels = channels.unwrap_or_default();
+        outputs.status.clear();
+        outputs.error = None;
+    }
+    while watching() {
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
+                    shared.state.lock().unwrap().outputs.receive(&v);
+                }
+            }
+            Ok(Message::Close(_)) => return Err("Restream closed the connection".into()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn open(host: &str, token: &str) -> Result<WebSocket<native_tls::TlsStream<TcpStream>>, String> {
+    let addr = (host, 443).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| e.to_string())?;
     tcp.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
     tcp.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
-    let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?.connect(RESTREAM_HOST, tcp).map_err(|_| "TLS failed".to_string())?;
+    let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?.connect(host, tcp).map_err(|_| "TLS failed".to_string())?;
     // The error is dropped: it may quote the address, which carries the token.
-    let (socket, _) = tungstenite::client(format!("wss://{RESTREAM_HOST}/ws?accessToken={token}"), tls).map_err(|_| "Restream refused the chat connection".to_string())?;
+    let (socket, _) = tungstenite::client(format!("wss://{host}/ws?accessToken={token}"), tls).map_err(|_| "Restream refused the connection".to_string())?;
     socket.get_ref().get_ref().set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| e.to_string())?;
     Ok(socket)
 }
 
 fn listen(accounts: &Accounts, session: u64, token: &str, shared: &Shared) -> Result<(), String> {
-    let mut socket = open(token)?;
+    let mut socket = open(RESTREAM_HOST, token)?;
     shared.change(|s| s.restream_up = true);
     let mut heard = Instant::now();
     while !shared.stop.load(Ordering::Relaxed) && accounts.session(Service::Restream) == Some(session) {
@@ -421,6 +547,16 @@ fn youtube_line(item: &Value) -> Option<(String, ChatMessage)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn restream_outputs_say_what_is_missing() {
+        let mut o = Outputs { since: Some(Instant::now()), channels: vec![(1, 1, "a".into()), (2, 73, "TikTok".into())], platforms: HashMap::from([(1, "Twitch".into())]), ..Default::default() };
+        o.receive(&serde_json::json!({ "action": "updateOutgoing", "channelId": 1, "platformId": 1, "streaming": { "status": "CONNECTED" } }));
+        let report = o.report().unwrap();
+        assert_eq!((report.sending, report.missing, report.settled), (vec!["Twitch".to_string()], vec!["TikTok".to_string()], false));
+        o.receive(&serde_json::json!({ "action": "deleteOutgoing", "channelId": 1 }));
+        assert!(o.report().unwrap().sending.is_empty());
+    }
 
     #[test]
     fn restream_events_become_chat_lines() {

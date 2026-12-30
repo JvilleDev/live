@@ -693,7 +693,7 @@ impl SettingsDialog {
                 let (address, steps): (&str, Vec<String>) = if service == Service::Restream {
                     ("https://developers.restream.io/apps", vec![
                         "1. In Restream's developer page, open your application or create one.".into(),
-                        format!("2. Add {} to its Redirect URIs and select the scopes chat.read, channels.read, profile.read and stream.read.", platforms::REDIRECT_URI),
+                        format!("2. Add {} to its Redirect URIs and select the scopes chat.read, channels.read, channels.write, profile.read and stream.read.", platforms::REDIRECT_URI),
                         "3. Copy its Client ID and Client Secret here, then accept in the browser.".into(),
                     ])
                 } else if service == Service::Youtube {

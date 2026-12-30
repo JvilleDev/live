@@ -1,3 +1,4 @@
+use crate::menu::Entry;
 use crate::components::{self, Help as _, ACCENT, AMBER,GREEN, HOVER, LINE, MUTED, PANEL, RAISED, TEXT, chip, control_button, icon, icon_button, list_row, muted_text, primary_button};
 use futures::StreamExt;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
@@ -144,6 +145,8 @@ pub struct LivePanel {
     channel_input: Option<Entity<InputState>>,
     chat_filter: Option<String>,
     message_input: Option<Entity<InputState>>,
+    /// The platform chosen to write in.
+    chat_to: Option<&'static str>,
     title_input: Option<Entity<InputState>>,
     category_input: Option<Entity<InputState>>,
     /// The category being typed, while suggestions for it are wanted.
@@ -199,6 +202,7 @@ impl LivePanel {
             channel_input: None,
             chat_filter: None,
             message_input: None,
+            chat_to: None,
             title_input: None,
             category_input: None,
             category_query: None,
@@ -1186,6 +1190,18 @@ impl LivePanel {
         let mut c = div().id("stream-panel").flex().flex_col().gap(px(8.)).p(px(10.)).size_full().overflow_y_scroll().child(main).child(
             div().flex().items_center().gap(px(8.)).child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(color))).child(div().child(label)).child(muted_text(up.unwrap_or_default())),
         );
+        if let Some(out) = &snap.restream_outputs {
+            let line = |color: u32, text: String| div().text_color(rgb(color)).text_size(px(11.)).child(text);
+            c = c.child(match () {
+                _ if out.error.is_some() => line(AMBER, format!("Could not check Restream's outputs: {}", out.error.as_deref().unwrap_or_default())),
+                _ if !out.sending.is_empty() => line(MUTED, format!("Restream is sending to {}", out.sending.join(", "))),
+                _ if out.settled => line(ACCENT, "Restream is not sending to any platform. Turn its channels on in Restream.".into()),
+                _ => line(MUTED, "Checking where Restream is sending\u{2026}".into()),
+            });
+            if out.settled && !out.sending.is_empty() && !out.missing.is_empty() {
+                c = c.child(line(AMBER, format!("Off or failing in Restream: {}", out.missing.join(", "))));
+            }
+        }
         c = c.child(div().flex().child(chip("stream-history", "Stream history").help("The summary of each stream, to compare them").on_click(|_, _, cx| crate::report::request(cx))));
         c = c.child(output.read(cx).record_button(&snap));
         if let Some(r) = &snap.recording {
@@ -1359,7 +1375,7 @@ impl LivePanel {
             let connect = primary_button("info-connect", "Connect an account\\u{2026}").on_click(|_, _, cx| crate::settings::request_connections(cx));
             col = col.child(
                 components::section("Stream information")
-                    .child(components::note("Sign in to Twitch or YouTube to change the title and category from here."))
+                    .child(components::note("Sign in to Twitch, YouTube or Restream to change the title from here."))
                     .child(div().flex().child(connect)),
             );
         }
@@ -1446,6 +1462,7 @@ impl LivePanel {
                 (platforms::Link::Connected { .. }, None) => match account.error.clone() {
                     Some(e) => (e, ACCENT),
                     None if *service == Service::Youtube => ("Title only: YouTube has its own categories".into(), GREEN),
+                    None if *service == Service::Restream => ("Title only, on each of its channels".into(), GREEN),
                     None => ("Title and category".into(), GREEN),
                 },
                 _ if wanted => (account.error.clone().unwrap_or_else(|| "Connect it in Settings".into()), AMBER),
@@ -1636,38 +1653,90 @@ impl LivePanel {
         if visible.peek().is_none() {
             lines = lines.child(div().flex_1().flex().items_center().justify_center().child(muted_text(if snap.chat_connected || snap.chat_sources.iter().any(|s| s.connected) { "No messages yet" } else { "Connecting\u{2026}" })));
         }
+        let targets = self.engine.chat_targets();
+        let to = chat_target(&targets, self.chat_to);
+        if to.is_some() && self.message_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Send a message"));
+            cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    if let Some(to) = chat_target(&this.engine.chat_targets(), this.chat_to) {
+                        match this.engine.say(to, &input.read(cx).value()) {
+                            Ok(()) => input.update(cx, |s, cx| s.set_value("", window, cx)),
+                            Err(e) => tracing::warn!("could not write in {to}: {e}"),
+                        }
+                    }
+                }
+            })
+            .detach();
+            self.message_input = Some(input);
+        }
         for m in visible {
             // The broadcaster cannot be moderated.
             let moderate = twitch.moderation.is_some() && !m.user_id.is_empty() && own.as_ref().is_some_and(|id| *id != m.user_id);
             // With several platforms together, each line says where it is from.
             let from = m.source.or(social.then_some("Twitch")).map(str::to_string);
             let room = m.origin.as_ref().and_then(|id| rooms.iter().find(|(room, _)| room == id).map(|r| r.1.clone()));
-            lines = lines.child(chat_message(m, room.or(from), moderate.then(|| self.engine.clone())));
+            let platform = m.source.unwrap_or("Twitch");
+            let ready = targets.iter().find(|t| t.platform == platform && t.blocked.is_none()).map(|t| t.platform);
+            let menu = {
+                let (m, engine, input, panel) = (m.clone(), self.engine.clone(), self.message_input.clone(), cx.entity().downgrade());
+                Rc::new(move || {
+                    // Moderating starts with whom it is about; the reply goes right under that.
+                    let mut entries = if moderate { crate::moderation::message_entries(&engine, &m) } else { vec![Entry::Header(m.user.clone().into()), Entry::Separator] };
+                    let reply = match (ready, input.clone()) {
+                        (Some(to), Some(input)) => {
+                            let (user, panel) = (m.user.clone(), panel.clone());
+                            crate::menu::item("Reply", move |window, cx| {
+                                input.update(cx, |s, cx| {
+                                    let draft = answering(&user, &s.value());
+                                    s.set_value(draft, window, cx);
+                                    s.focus(window, cx);
+                                });
+                                let _ = panel.update(cx, |this, cx| {
+                                    this.chat_to = Some(to);
+                                    cx.notify();
+                                });
+                            })
+                        }
+                        _ => Entry::Header(format!("Replying on {platform} is not available yet").into()),
+                    };
+                    entries.insert(2, reply);
+                    entries
+                }) as Rc<dyn Fn() -> Vec<Entry>>
+            };
+            lines = lines.child(chat_message(m, room.or(from), menu));
         }
         let mut col = div().size_full().flex().flex_col().child(header).children(sources).child(controls).child(lines);
-        if own.is_some() {
-            if shared {
-                col = col.child(muted_text("Filters only affect this view. Messages go to shared chat."));
+        if shared && own.is_some() {
+            col = col.child(muted_text("Filters only affect this view. Messages go to shared chat."));
+        }
+        // Where what is typed goes; only worth asking once there is more than one place.
+        if targets.len() > 1 {
+            let mut row = div().flex().flex_wrap().items_center().gap(px(4.)).px(px(8.)).pt(px(4.)).child(muted_text("Write in"));
+            for t in &targets {
+                let platform = t.platform;
+                let choice = chip(("chat-to", platform.len()), platform);
+                row = row.child(match t.blocked {
+                    Some(why) => choice.text_color(rgb(MUTED)).opacity(0.5).help(why),
+                    None => choice
+                        .when(to == Some(platform), |d| d.bg(rgb(ACCENT)))
+                        .help(format!("What you type goes to {platform}'s chat"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.chat_to = Some(platform);
+                            cx.notify();
+                        })),
+                });
             }
-            if self.message_input.is_none() {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Send a message"));
-                cx.subscribe_in(&input, window, |this, input, event, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.engine.twitch().send_chat(&input.read(cx).value());
-                        input.update(cx, |s, cx| s.set_value("", window, cx));
-                    }
-                })
-                .detach();
-                self.message_input = Some(input);
-            }
-            if let Some(input) = &self.message_input {
-                col = col.child(div().p(px(6.)).child(Input::new(input)));
-            }
-            if let Some(e) = twitch.error {
-                col = col.child(div().px(px(8.)).pb(px(4.)).text_color(rgb(ACCENT)).text_size(px(11.)).child(e));
-            } else if let Some(done) = twitch.notice {
-                col = col.child(div().px(px(8.)).pb(px(4.)).text_color(rgb(MUTED)).text_size(px(11.)).child(done));
-            }
+            col = col.child(row);
+        }
+        if let Some(input) = to.and(self.message_input.as_ref()) {
+            col = col.child(div().p(px(6.)).child(Input::new(input)));
+        }
+        let youtube = self.engine.accounts().state(Service::Youtube).said.and_then(|s| s.1.err());
+        if let Some(e) = twitch.error.filter(|_| own.is_some()).or(youtube) {
+            col = col.child(div().px(px(8.)).pb(px(4.)).text_color(rgb(ACCENT)).text_size(px(11.)).child(e));
+        } else if let Some(done) = twitch.notice.filter(|_| own.is_some()) {
+            col = col.child(div().px(px(8.)).pb(px(4.)).text_color(rgb(MUTED)).text_size(px(11.)).child(done));
         }
         col.into_any_element()
     }
@@ -1681,9 +1750,24 @@ fn readable(color: Option<[u8; 3]>) -> u32 {
     u32::from_be_bytes([0, lift(r), lift(g), lift(b)])
 }
 
-/// One message: the author's name, then the text. It slides in when it arrives. With `moderate`,
-/// clicking it offers what can be done about it.
-fn chat_message(m: &live_engine::ChatMessage, origin: Option<String>, moderate: Option<Arc<Engine>>) -> impl IntoElement {
+/// The chosen platform while it can be written to, else the first that can.
+fn chat_target(targets: &[live_engine::ChatTarget], chosen: Option<&str>) -> Option<&'static str> {
+    let ready = || targets.iter().filter(|t| t.blocked.is_none());
+    ready().find(|t| Some(t.platform) == chosen).or_else(|| ready().next()).map(|t| t.platform)
+}
+
+/// What is typed, turned into an answer to `user`.
+fn answering(user: &str, draft: &str) -> String {
+    let rest = match draft.strip_prefix('@') {
+        Some(named) => named.split_once(' ').map_or("", |(_, rest)| rest),
+        None => draft,
+    };
+    format!("@{user} {}", rest.trim_start())
+}
+
+/// One message: the author's name, then the text. It slides in when it arrives. Clicking it offers
+/// what can be done about it.
+fn chat_message(m: &live_engine::ChatMessage, origin: Option<String>, menu: Rc<dyn Fn() -> Vec<Entry>>) -> impl IntoElement {
     let color = readable(m.color);
     let words = div()
         .flex_1()
@@ -1714,14 +1798,9 @@ fn chat_message(m: &live_engine::ChatMessage, origin: Option<String>, moderate: 
         .border_color(rgb(color))
         .hover(|d| d.bg(rgb(HOVER)))
         .child(words);
-    if let Some(engine) = moderate {
-        let open = Rc::new({
-            let m = m.clone();
-            move |window: &mut Window, cx: &mut App| crate::menu::open(window.mouse_position(), crate::moderation::message_entries(&engine, &m), cx)
-        });
-        let right = open.clone();
-        row = row.cursor_pointer().on_click(move |_, window, cx| open(window, cx)).on_mouse_down(MouseButton::Right, move |_, window, cx| right(window, cx));
-    }
+    let open = Rc::new(move |window: &mut Window, cx: &mut App| crate::menu::open(window.mouse_position(), menu(), cx));
+    let right = open.clone();
+    row = row.cursor_pointer().on_click(move |_, window, cx| open(window, cx)).on_mouse_down(MouseButton::Right, move |_, window, cx| right(window, cx));
     row.with_animation(("chat-message", m.id as usize), Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()), |d, t| d.left(px((1.0 - t) * 40.)).opacity(t))
 }
 

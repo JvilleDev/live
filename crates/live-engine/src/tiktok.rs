@@ -65,9 +65,38 @@ struct Shared {
     /// Changes when the user asks for something else, which ends what is running.
     turn: AtomicU64,
     stop: AtomicBool,
+    times: Mutex<Times>,
+}
+
+#[derive(Default)]
+struct Times {
+    /// Since when Live has been streaming.
+    streaming: Option<Instant>,
+    /// When the live's room last sent something.
+    heard: Option<Instant>,
+    /// The stream just started: open the page again now.
+    reopen: bool,
+}
+
+/// Whether a page that has been `quiet` for that long is worth opening again from nothing. TikTok
+/// takes a moment to show a new live, so right after the stream starts it is tried often.
+fn stale(quiet: Duration, streaming: Option<Duration>) -> bool {
+    let limit = match streaming {
+        Some(for_) if for_ < Duration::from_secs(300) => 30,
+        Some(_) => 120,
+        None => 180,
+    };
+    quiet >= Duration::from_secs(limit)
 }
 
 impl Shared {
+    /// Whether the page opened at `opened` should be closed and opened again.
+    fn reopen(&self, opened: Instant) -> bool {
+        let mut times = self.times.lock().unwrap();
+        let since = times.heard.map_or(opened, |heard| heard.max(opened));
+        std::mem::take(&mut times.reopen) || stale(since.elapsed(), times.streaming.map(|at| at.elapsed()))
+    }
+
     fn change(&self, f: impl FnOnce(&mut Data)) {
         f(&mut self.data.lock().unwrap());
         self.revision.fetch_add(1, Ordering::Relaxed);
@@ -132,6 +161,18 @@ impl TikTok {
         });
     }
 
+    /// Told by the engine all along. A stream that starts is when the live can be found, so
+    /// the page is opened again unless it is already hearing it.
+    pub(crate) fn set_streaming(&self, streaming: bool) {
+        let mut times = self.shared.times.lock().unwrap();
+        if streaming && times.streaming.is_none() {
+            times.streaming = Some(Instant::now());
+            times.reopen = times.heard.is_none_or(|at| at.elapsed() > Duration::from_secs(10));
+        } else if !streaming {
+            times.streaming = None;
+        }
+    }
+
     /// The alerts that arrived since the last call.
     pub(crate) fn take_alerts(&self) -> Vec<Alert> {
         self.shared.data.lock().unwrap().alerts.drain(..).collect()
@@ -192,8 +233,16 @@ fn run(profile: &std::path::Path, shared: &Shared) {
                 });
             }
             TikTokLink::Connected if Instant::now() >= retry => {
-                let result = live_web::watch(profile, SITE, &|| shared.over(turn), &mut |visit| receive(visit, turn, shared));
-                retry = Instant::now() + RETRY;
+                let opened = Instant::now();
+                shared.times.lock().unwrap().reopen = false;
+                let again = std::cell::Cell::new(false);
+                let stop = || {
+                    again.set(again.get() || shared.reopen(opened));
+                    again.get() || shared.over(turn)
+                };
+                let result = live_web::watch(profile, SITE, &stop, &mut |visit| receive(visit, turn, shared));
+                // Closed to be opened again: no wait. A failure waits.
+                retry = if again.get() && result.is_ok() { Instant::now() } else { Instant::now() + RETRY };
                 if result == Err(VisitError::SignedOut) {
                     let _ = std::fs::remove_file(profile.join(SIGNED_IN));
                 }
@@ -219,8 +268,13 @@ fn receive(visit: Visit, turn: u64, shared: &Shared) {
                 shared.change_in(turn, |d| d.state.viewers = Some(n));
             }
         }
-        Visit::Frame(bytes) => {
-            let events = events(bytes);
+        Visit::Frame(frame) => {
+            // Only the live's room sends these; heartbeats and the rest do not count.
+            if bytes(frame, 7) != b"msg" {
+                return;
+            }
+            shared.times.lock().unwrap().heard = Some(Instant::now());
+            let events = events(frame);
             let news = !events.is_empty() || !shared.data.lock().unwrap().state.receiving;
             // Heartbeats arrive often and change nothing.
             if !news {
@@ -508,6 +562,14 @@ mod tests {
         data.raise(2, follow.clone());
         data.raise(3, Alert { kind: AlertKind::TikTokShare, ..follow });
         assert_eq!(data.alerts.len(), 2);
+    }
+
+    #[test]
+    fn a_quiet_page_is_opened_again_sooner_while_streaming() {
+        let secs = Duration::from_secs;
+        assert!(stale(secs(30), Some(secs(60))) && !stale(secs(29), Some(secs(60))));
+        assert!(!stale(secs(60), Some(secs(600))) && stale(secs(120), Some(secs(600))));
+        assert!(!stale(secs(120), None) && stale(secs(180), None));
     }
 
     #[test]

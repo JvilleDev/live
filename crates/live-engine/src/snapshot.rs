@@ -169,6 +169,8 @@ pub struct Snapshot {
     pub chat_connected: bool,
     /// Chats read through connected accounts.
     pub chat_sources: Vec<crate::ChatSource>,
+    /// Where Restream is sending, while the stream goes through it.
+    pub restream_outputs: Option<crate::RestreamOutputs>,
     pub tiktok_viewers: Option<u32>,
     /// The latest follows, gifts and the like from every platform, oldest first.
     pub alerts: Vec<(u64, crate::twitch::Alert)>,
@@ -242,6 +244,7 @@ impl Default for Snapshot {
             chat_channel: None,
             chat_connected: false,
             chat_sources: vec![],
+            restream_outputs: None,
             tiktok_viewers: None,
             alerts: vec![],
             chat: Arc::default(),

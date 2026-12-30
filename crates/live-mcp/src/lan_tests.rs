@@ -104,7 +104,9 @@ impl ws::Session for Still {
         false
     }
 
-    fn send_chat(&mut self, _: &str) {}
+    fn send_chat(&mut self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
 
     fn chat_sent(&mut self) -> Option<Value> {
         None

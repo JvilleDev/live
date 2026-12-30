@@ -61,8 +61,12 @@ pub trait Session {
     fn moderate(&mut self, action: Action);
     /// Whether this chat is the signed-in account's own, so a client may write in it.
     fn can_send(&mut self) -> bool;
-    /// Say it there, as the PC's account.
-    fn send_chat(&mut self, text: &str);
+    /// The chats a client may choose to write in: the platform, and why it cannot now.
+    fn targets(&mut self) -> Vec<(&'static str, Option<&'static str>)> {
+        Vec::new()
+    }
+    /// Say it in that platform's chat, as the PC's account.
+    fn send_chat(&mut self, platform: &str, text: &str) -> Result<(), String>;
     /// The `chat_sent` message for a chat message that ended since the last call.
     fn chat_sent(&mut self) -> Option<Value>;
     /// The `moderation` message for a request that ended since the last call.
@@ -140,12 +144,14 @@ pub fn channel_message(state: &Moderation) -> Value {
 }
 
 /// `{"type":"chat_send","text":"hello"}`.
-fn chat_request(text: &str) -> Option<String> {
+fn chat_request(text: &str) -> Option<(String, String)> {
     let message: Value = serde_json::from_str(text).ok()?;
     if message["type"] != "chat_send" {
         return None;
     }
-    message["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
+    // An app from before there was a choice writes in Twitch.
+    let platform = message["platform"].as_str().unwrap_or("Twitch").to_string();
+    message["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(|t| (platform, t.to_string()))
 }
 
 /// How fast one connection takes pictures. Each is followed by a ping; the answer says the client
@@ -306,11 +312,14 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
                         let refused = json!({ "type": "moderation", "ok": false, "text": "Connect this channel's Twitch account on the PC to moderate" });
                         send(&mut socket, Message::text(refused.to_string()))?;
                     }
-                } else if let Some(said) = chat_request(text.as_str()) {
-                    if session.can_send() {
-                        session.send_chat(&said);
+                } else if let Some((platform, said)) = chat_request(text.as_str()) {
+                    let sent = if platform == "Twitch" && !session.can_send() {
+                        Err("Connect this channel's Twitch account on the PC to chat".into())
                     } else {
-                        let refused = json!({ "type": "chat_sent", "ok": false, "text": "Connect this channel's Twitch account on the PC to chat" });
+                        session.send_chat(&platform, &said)
+                    };
+                    if let Err(why) = sent {
+                        let refused = json!({ "type": "chat_sent", "ok": false, "text": why });
                         send(&mut socket, Message::text(refused.to_string()))?;
                     }
                 }
@@ -369,12 +378,14 @@ pub fn run<S: Read + Write>(mut stream: S, key: &str, mut session: Box<dyn Sessi
             chat_due = now + Duration::from_millis(250);
             let (up, lines) = session.chat();
             let newest = lines.last().map_or(0, |m| m.id);
-            let can = (session.can_moderate(), session.can_send());
+            let targets = session.targets();
+            let can = (session.can_moderate(), session.can_send(), targets.clone());
             let gone = deleted_lines(&lines);
-            if connected != Some((up, can)) || newest > last_line || gone != deleted {
+            if connected.as_ref() != Some(&(up, can.clone())) || newest > last_line || gone != deleted {
                 deleted = gone;
-                let message = chat_message(up, can.0, can.1, &lines, last_line).to_string();
-                send(&mut socket, Message::text(message))?;
+                let mut message = chat_message(up, can.0, can.1, &lines, last_line);
+                message["targets"] = targets.iter().map(|(platform, blocked)| json!({ "platform": platform, "blocked": blocked })).collect();
+                send(&mut socket, Message::text(message.to_string()))?;
                 (connected, last_line) = (Some((up, can)), newest.max(last_line));
             }
             for outcome in [session.channel(), session.outcome(), session.chat_sent()].into_iter().flatten() {
@@ -471,7 +482,8 @@ mod tests {
 
     #[test]
     fn chat_requests_need_something_to_say() {
-        assert_eq!(chat_request(r#"{"type":"chat_send","text":" hi "}"#), Some("hi".into()));
+        assert_eq!(chat_request(r#"{"type":"chat_send","text":" hi "}"#), Some(("Twitch".into(), "hi".into())));
+        assert_eq!(chat_request(r#"{"type":"chat_send","platform":"YouTube","text":"hi"}"#), Some(("YouTube".into(), "hi".into())));
         for bad in [r#"{"type":"chat_send","text":"  "}"#, r#"{"type":"chat_send"}"#, r#"{"type":"preview","text":"hi"}"#] {
             assert_eq!(chat_request(bad), None, "{bad}");
         }

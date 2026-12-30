@@ -27,9 +27,11 @@ pub(crate) const GOOGLE_API: &str = "https://youtube.googleapis.com/youtube/v3";
 const RESTREAM_API: &str = "https://api.restream.io/v2";
 /// YouTube refuses longer titles.
 const YOUTUBE_TITLE: usize = 100;
+/// And longer chat messages.
+const YOUTUBE_MESSAGE: usize = 200;
 
 /// The platforms whose title can be changed.
-pub const PLATFORMS: [Service; 1] = [Service::Youtube];
+pub const PLATFORMS: [Service; 2] = [Service::Youtube, Service::Restream];
 /// The accounts that can be connected.
 pub const ACCOUNTS: [Service; 2] = [Service::Youtube, Service::Restream];
 
@@ -55,6 +57,8 @@ pub struct Account {
     pub has_keys: bool,
     /// Why the stream key could not be taken from the account (Restream).
     pub key_error: Option<String>,
+    /// How the last chat message ended, numbered so that each is told once (YouTube).
+    pub said: Option<(u64, Result<(), String>)>,
 }
 
 /// The application the program was built with, as ID and secret.
@@ -220,6 +224,19 @@ impl Accounts {
         *self.slots[i].state.lock().unwrap() = Account::default();
     }
 
+    /// Write in the chat of the YouTube broadcast on air; the outcome is left in
+    /// [`Account::said`].
+    pub(crate) fn youtube_say(&self, text: &str) {
+        let Some(i) = index(Service::Youtube) else { return };
+        let slot = self.slots[i].clone();
+        let text: String = text.chars().take(YOUTUBE_MESSAGE).collect();
+        spawn(move || {
+            let outcome = access(Service::Youtube, &slot).and_then(|token| youtube_message(&token, &text));
+            let mut account = slot.state.lock().unwrap();
+            account.said = Some((account.said.as_ref().map_or(0, |s| s.0) + 1, outcome));
+        });
+    }
+
     /// Change the title and, where the platform's categories can be searched by name, the category.
     /// The outcome is left in [`Account::result`].
     pub fn set_info(&self, service: Service, title: Option<String>, category: Option<String>) {
@@ -233,6 +250,7 @@ impl Accounts {
             let outcome = access(service, &slot).and_then(|token| {
                 let done = match service {
                     Service::Youtube => update_youtube(&token, title.as_deref())?,
+                    Service::Restream => update_restream(&token, title.as_deref())?,
                     _ => update_kick(&token, title.as_deref(), category.as_deref())?,
                 };
                 // Best effort: the change is already made.
@@ -462,6 +480,31 @@ fn read(service: Service, slot: &Slot, token: &str) -> Result<String, String> {
             account.category = channel["category"]["name"].as_str().filter(|c| !c.is_empty()).map(str::to_string);
             Ok(name)
         }
+    }
+}
+
+fn youtube_message(token: &str, text: &str) -> Result<(), String> {
+    let found = call(Service::Youtube, token, "GET", &format!("{GOOGLE_API}/liveBroadcasts"), &[("part", "snippet"), ("broadcastStatus", "active"), ("broadcastType", "all")], None)?;
+    let chat = found["items"].as_array().and_then(|all| all.iter().find_map(|b| b["snippet"]["liveChatId"].as_str())).ok_or("No YouTube broadcast is on air")?;
+    let body = serde_json::json!({ "snippet": { "liveChatId": chat, "type": "textMessageEvent", "textMessageDetails": { "messageText": text } } });
+    call(Service::Youtube, token, "POST", &format!("{GOOGLE_API}/liveChat/messages"), &[("part", "snippet")], Some(body))?;
+    Ok(())
+}
+
+/// Restream keeps a title on each channel. Needs the `channels.read` and `channels.write` scopes.
+fn update_restream(token: &str, title: Option<&str>) -> Result<String, String> {
+    let Some(title) = title else { return Ok("Nothing to change".into()) };
+    let explain = |e: String| format!("{e}. If it is about permissions, give your Restream application channels.read and channels.write, then connect it again.");
+    let v = call(Service::Restream, token, "GET", &format!("{RESTREAM_API}/user/channels"), &[], None).map_err(explain)?;
+    let ids: Vec<u64> = v["channels"].as_array().map(|all| all.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
+    if ids.is_empty() {
+        return Err("Restream listed no channels".into());
+    }
+    // Each channel is tried, so that one that refuses does not stop the others.
+    let failed: Vec<String> = ids.iter().filter_map(|id| call(Service::Restream, token, "PATCH", &format!("{RESTREAM_API}/user/channel-meta/{id}"), &[], Some(serde_json::json!({ "title": title }))).err()).collect();
+    match failed.first() {
+        None => Ok("Title updated".into()),
+        Some(e) => Err(explain(format!("{} of {} channels kept their title: {e}", failed.len(), ids.len()))),
     }
 }
 

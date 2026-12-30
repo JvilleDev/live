@@ -722,6 +722,8 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
                     alerts.remove(0);
                 }
             }
+            tiktok.set_streaming(streaming.is_some());
+            social.set_streaming_through_restream(streaming.is_some() && doc.available_destinations().any(|d| d.enabled && d.service == crate::Service::Restream));
             sources.set_viewers(audience(state.channel.as_ref().and_then(|c| c.viewers), tiktok.state().viewers));
             let login = match state.login {
                 Login::SignedIn(user) => Some(user.login),
@@ -1088,6 +1090,7 @@ fn run(rx: Receiver<Command>, snap: Arc<Mutex<Snapshot>>, studio: Arc<Mutex<Stud
             s.chat_channel = chat.as_ref().map(|c| c.channel.clone());
             s.chat_connected = chat.as_ref().is_some_and(|c| c.connected());
             s.chat_sources = social.sources();
+            s.restream_outputs = social.restream_outputs();
             let tiktok = tiktok.state();
             if tiktok.link == crate::tiktok::TikTokLink::Connected {
                 s.chat_sources.push(crate::ChatSource { name: "TikTok", connected: tiktok.receiving });

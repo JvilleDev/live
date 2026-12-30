@@ -11,7 +11,8 @@ impl Source for EngineSource {
     fn session(&self) -> Box<dyn Session> {
         let seen_moderation = self.0.twitch().state().moderated.map_or(0, |m| m.0);
         let seen_sent = self.0.twitch().state().chat_sent.map_or(0, |m| m.0);
-        Box::new(EngineSession { engine: self.0.clone(), watch: self.0.watch_program(), seen: 0, seen_edit: 0, pc: PcSampler::default(), seen_moderation, seen_sent, sent_channel: None })
+        let seen_youtube = self.0.accounts().state(live_engine::Service::Youtube).said.map_or(0, |s| s.0);
+        Box::new(EngineSession { engine: self.0.clone(), watch: self.0.watch_program(), seen: 0, seen_edit: 0, pc: PcSampler::default(), seen_moderation, seen_sent, seen_youtube, sent_channel: None })
     }
 }
 
@@ -23,6 +24,7 @@ struct EngineSession {
     pc: PcSampler,
     seen_moderation: u64,
     seen_sent: u64,
+    seen_youtube: u64,
     sent_channel: Option<Value>,
 }
 
@@ -94,16 +96,27 @@ impl Session for EngineSession {
         matches!(&self.engine.twitch().state().login, Login::SignedIn(u) if Some(&u.login) == channel.as_ref())
     }
 
-    fn send_chat(&mut self, text: &str) {
-        self.engine.twitch().send_chat(text);
+    fn targets(&mut self) -> Vec<(&'static str, Option<&'static str>)> {
+        self.engine.chat_targets().into_iter().map(|t| (t.platform, t.blocked)).collect()
+    }
+
+    fn send_chat(&mut self, platform: &str, text: &str) -> Result<(), String> {
+        self.engine.say(platform, text)
     }
 
     fn chat_sent(&mut self) -> Option<Value> {
-        let (number, result) = self.engine.twitch().state().chat_sent?;
-        if number <= self.seen_sent {
-            return None;
-        }
-        self.seen_sent = number;
+        let twitch = self.engine.twitch().state().chat_sent.filter(|s| s.0 > self.seen_sent);
+        let result = match twitch {
+            Some((number, result)) => {
+                self.seen_sent = number;
+                result
+            }
+            None => {
+                let (number, result) = self.engine.accounts().state(live_engine::Service::Youtube).said.filter(|s| s.0 > self.seen_youtube)?;
+                self.seen_youtube = number;
+                result
+            }
+        };
         Some(match result {
             Ok(()) => json!({ "type": "chat_sent", "ok": true }),
             Err(text) => json!({ "type": "chat_sent", "ok": false, "text": text }),
