@@ -24,12 +24,13 @@ use std::{
 
 pub const DEFAULT_PORT: u16 = 47800;
 
+/// What came up, or why it did not. Each one starts even if the other fails.
 #[derive(Debug, Clone)]
 pub struct ServerInfo {
-    pub url: String,
-    pub token: String,
-    /// Access from the local network; `None` if it could not be prepared.
-    pub lan: Option<Arc<Lan>>,
+    /// Address of the loopback MCP endpoint.
+    pub url: Result<String, String>,
+    /// Access from the local network.
+    pub lan: Result<Arc<Lan>, String>,
 }
 
 /// Token persisted in `mcp.json` next to the studio file, created on first run.
@@ -48,21 +49,30 @@ fn token() -> Result<String, String> {
     Ok(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()))
 }
 
-/// Start serving on a background thread. Returns where to connect.
-pub fn start(engine: Arc<Engine>) -> Result<ServerInfo, String> {
+/// Start serving on background threads.
+pub fn start(engine: Arc<Engine>) -> ServerInfo {
+    let source: Arc<dyn ws::Source> = Arc::new(remote::EngineSource(engine.clone()));
+    let url = start_local(engine.clone(), source.clone()).inspect_err(|e| tracing::warn!("MCP server not started: {e}"));
+    let lan = open_lan(engine, source).inspect_err(|e| tracing::warn!("network access unavailable: {e}"));
+    ServerInfo { url, lan }
+}
+
+fn open_lan(engine: Arc<Engine>, source: Arc<dyn ws::Source>) -> Result<Arc<Lan>, String> {
+    let dir = live_engine::config_dir().ok_or("no configuration directory")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Lan::open(&dir, (lan::PORT, lan::DISCOVERY_PORT), Box::new(move |msg| handle(&engine, msg)), source)
+}
+
+/// The loopback server. Returns where to connect.
+fn start_local(engine: Arc<Engine>, source: Arc<dyn ws::Source>) -> Result<String, String> {
     let port = std::env::var("LIVE_MCP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
-    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("MCP port {port}: {e}"))?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("port {port} is not available ({e})"))?;
     let token = token()?;
     let dir = live_engine::config_dir().ok_or("no configuration directory")?;
-    let shared = engine.clone();
-    let source: Arc<dyn ws::Source> = Arc::new(remote::EngineSource(engine.clone()));
-    let lan = Lan::open(&dir, (lan::PORT, lan::DISCOVERY_PORT), Box::new(move |msg| handle(&shared, msg)), source.clone())
-        .inspect_err(|e| tracing::warn!("network access unavailable: {e}"))
-        .ok();
-    let info = ServerInfo { url: format!("http://127.0.0.1:{port}/mcp"), token: token.clone(), lan };
+    let url = format!("http://127.0.0.1:{port}/mcp");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("mcp.json"), serde_json::to_vec_pretty(&json!({ "url": info.url, "token": info.token })).unwrap_or_default())
-        .map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("mcp.json"), serde_json::to_vec_pretty(&json!({ "url": url, "token": token })).unwrap_or_default())
+        .map_err(|e| format!("could not write mcp.json ({e})"))?;
     std::thread::Builder::new()
         .name("live-mcp".into())
         .spawn(move || {
@@ -72,8 +82,8 @@ pub fn start(engine: Arc<Engine>) -> Result<ServerInfo, String> {
             }
         })
         .map_err(|e| e.to_string())?;
-    tracing::info!(url = %info.url, "MCP server listening");
-    Ok(info)
+    tracing::info!(%url, "MCP server listening");
+    Ok(url)
 }
 
 fn serve(mut stream: TcpStream, engine: &Engine, token: &str, source: &dyn ws::Source) {

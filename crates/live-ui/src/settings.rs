@@ -7,7 +7,7 @@ const VOICES: u32 = 10;
 use live_engine::SpeechModel;
 use crate::menu::{Entry, dropdown, item};
 use crate::modal::{self, Frame, Modal, Motion};
-use crate::panels::{LAN, MCP_URL};
+use crate::panels::{LAN, LAN_ERROR, MCP_URL};
 use crate::updates::Updates;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -1214,13 +1214,18 @@ impl SettingsDialog {
             })
         }));
         let copy = button("set-copy-url", "Copy").help("Copy the address, to give it to an AI agent (MCP)").on_click(|_, _, cx| {
-            if let Some(url) = MCP_URL.get() {
+            if let Some(Ok(url)) = MCP_URL.get() {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url.clone()));
             }
         });
+        let (address, running) = match MCP_URL.get() {
+            Some(Ok(url)) => (url.clone(), true),
+            Some(Err(e)) => (format!("Not running: {e}. Close other copies of Live and open it again."), false),
+            None => ("Not running".into(), false),
+        };
         let mut cards = vec![
             card("Agent (MCP)", vec![
-                setting("Address", MCP_URL.get().cloned().unwrap_or_else(|| "Not running".into()), copy),
+                setting("Address", address, div().children(running.then_some(copy))),
                 setting("May start and stop the stream", "For agents and paired phones.", allow),
             ]),
         ];
@@ -1230,7 +1235,10 @@ impl SettingsDialog {
 
     /// Phones on the local network: the switch and who has been let in.
     fn remote_control(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let lan = LAN.get()?;
+        let Some(lan) = LAN.get() else {
+            let why = LAN_ERROR.get()?;
+            return Some(card("Remote control", vec![setting("Not available", why.clone(), div())]));
+        };
         let status = lan.status();
         let on = status.enabled;
         let allow = switch("set-lan", on).on_click(cx.listener(move |this, _, _, cx| {

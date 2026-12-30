@@ -357,14 +357,11 @@ impl Render for Workspace {
 pub fn run() {
     let engine = Arc::new(Engine::start());
     live_engine::hotkeys::start(&engine);
-    match live_mcp::start(engine.clone()) {
-        Ok(info) => {
-            let _ = crate::panels::MCP_URL.set(info.url);
-            if let Some(lan) = info.lan {
-                let _ = crate::panels::LAN.set(lan);
-            }
-        }
-        Err(e) => tracing::warn!("MCP server not started: {e}"),
+    let servers = live_mcp::start(engine.clone());
+    let _ = crate::panels::MCP_URL.set(servers.url);
+    match servers.lan {
+        Ok(lan) => drop(crate::panels::LAN.set(lan)),
+        Err(e) => drop(crate::panels::LAN_ERROR.set(e)),
     }
     gpui_kit::application().with_assets(crate::brands::Assets).run(move |cx| {
         gpui_kit::init(cx);

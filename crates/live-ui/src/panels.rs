@@ -28,10 +28,12 @@ pub(crate) fn selected(cx: &App) -> Option<live_engine::scene::ItemId> {
     cx.try_global::<SelectedItem>().and_then(|s| s.0)
 }
 
-/// MCP endpoint shown in Stream Info (set once at startup).
-pub static MCP_URL: OnceLock<String> = OnceLock::new();
+/// MCP endpoint, or why it is not running (set once at startup).
+pub static MCP_URL: OnceLock<Result<String, String>> = OnceLock::new();
 /// Access from the local network, when it could be prepared (set once at startup).
 pub static LAN: OnceLock<Arc<live_mcp::Lan>> = OnceLock::new();
+/// Why `LAN` is empty.
+pub static LAN_ERROR: OnceLock<String> = OnceLock::new();
 
 /// Every dockable panel kind. `name()` is persisted in layouts: never rename a variant's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
